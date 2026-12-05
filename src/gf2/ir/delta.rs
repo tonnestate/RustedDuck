@@ -448,6 +448,42 @@ impl DeltaPlan{
     pub fn apply(&mut self,edits:&[(NodeId,u128)],budget:UpdateBudget)
         ->Result<UpdateStats,Gf2Error>
     {
+        self.apply_with_chain_stats(edits,budget).map(|(stats,_)|stats)
+    }
+
+    /// The second result counts operator visits which bypassed the
+    /// dirty-map insertion and removal. Mathematical budget charges
+    /// remain identical to the ordinary topological queue.
+    pub fn apply_with_chain_stats(&mut self,edits:&[(NodeId,u128)],budget:UpdateBudget)
+        ->Result<(UpdateStats,usize),Gf2Error>
+    {
+        self.apply_mode(edits,budget,true)
+    }
+
+    fn evaluate_dirty(&self,i:usize,changes:&[Edge],journal:&mut BTreeMap<usize,State>,
+        m:&mut Meter)->Result<bool,Gf2Error>
+    {
+        m.node()?;
+        m.edges(changes.len())?;
+        let old=self.slots[i].state;
+        let next=match &self.slots[i].op{
+            Op::Sum(_)=>self.sum_delta(old.value,changes,journal,m)?,
+            Op::Product(edges)=>self.product_delta(old.product.ok_or(Gf2Error::NonIntegral)?,
+                edges,changes,journal,m)?,
+            _=>return Err(Gf2Error::NonIntegral),
+        };
+        // Preserve hidden product metadata even at a visible cutoff.
+        if next!=old{journal.insert(i,next);}
+        if next.value!=old.value{
+            m.stats.changed_nodes+=1;Ok(true)
+        }else{
+            m.stats.cutoff_nodes+=1;Ok(false)
+        }
+    }
+
+    fn apply_mode(&mut self,edits:&[(NodeId,u128)],budget:UpdateBudget,inline:bool)
+        ->Result<(UpdateStats,usize),Gf2Error>
+    {
         if edits.len()>budget.nodes{return Err(Gf2Error::StateBudget);}
         let mut m=Meter{budget,stats:UpdateStats::default()};
         let mut seen=BTreeSet::new();
@@ -465,24 +501,35 @@ impl DeltaPlan{
             m.stats.changed_nodes+=1;
             self.notify(i,&mut dirty,&mut m)?;
         }
-        while let Some((i,changes))=dirty.pop_first(){
-            m.node()?;
-            m.edges(changes.len())?;
-            let old=self.slots[i].state;
-            let next=match &self.slots[i].op{
-                Op::Sum(_)=>self.sum_delta(old.value,&changes,&journal,&mut m)?,
-                Op::Product(edges)=>self.product_delta(old.product.ok_or(Gf2Error::NonIntegral)?,
-                    edges,&changes,&journal,&mut m)?,
-                _=>return Err(Gf2Error::NonIntegral),
-            };
-            if next!=old{journal.insert(i,next);}
-            if next.value!=old.value{
-                m.stats.changed_nodes+=1;
+        let mut inline_steps=0usize;
+        while let Some((mut i,changes))=dirty.pop_first(){
+            if !self.evaluate_dirty(i,&changes,&mut journal,&mut m)?{continue;}
+            loop{
+                // Inline only when there is exactly one outgoing edge
+                // and its destination strictly precedes every pending
+                // dirty node. Topological ordering proves that no
+                // pending predecessor can contribute another change.
+                // A notification already at the destination prevents
+                // inlining, so joins retain complete batch semantics.
+                if inline{
+                    if let [parent]=self.slots[i].parents.as_slice(){
+                        if parent.slot<=i{return Err(Gf2Error::NonIntegral);}
+                        if dirty.first_key_value().map_or(true,|(&next,_)|parent.slot<next){
+                            m.edges(1)?;
+                            let change=[Edge{slot:i,multiplicity:parent.multiplicity}];
+                            i=parent.slot;
+                            inline_steps=inline_steps.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+                            if !self.evaluate_dirty(i,&change,&mut journal,&mut m)?{break;}
+                            continue;
+                        }
+                    }
+                }
                 self.notify(i,&mut dirty,&mut m)?;
-            }else{m.stats.cutoff_nodes+=1;}
+                break;
+            }
         }
         for (i,state) in journal{self.slots[i].state=state;}
-        Ok(m.stats)
+        Ok((m.stats,inline_steps))
     }
 }
 
@@ -728,5 +775,125 @@ mod tests{
         assert_eq!(p.value(root),Some(0));
         let stats=p.apply(&[(a,1),(b,5),(c,3)],update()).unwrap();
         assert_eq!(p.value(root),Some(15));assert_eq!(stats.rebuilt_products,1);
+    }
+
+    // Explicit topology prevents Program normalization from flattening
+    // the chains that these scheduling tests need to exercise.
+    fn explicit_graph(spec:Vec<(Op,u128)>,roots:Vec<usize>)->DeltaPlan{
+        let mut slots:Vec<Slot>=Vec::new();
+        let mut inputs=Vec::new();
+        let mut index=BTreeMap::new();
+        let mut original_edges=0usize;
+        let mut m=Meter{budget:update(),stats:UpdateStats::default()};
+        for (i,(op,v)) in spec.into_iter().enumerate(){
+            let state=match &op{
+                Op::Input=>{inputs.push(i);State::scalar(v)}
+                Op::Fixed=>State::scalar(v),
+                Op::Sum(c)=>State::scalar(c.iter().map(|e|
+                    slots[e.slot].state.value*e.multiplicity as u128).sum()),
+                Op::Product(c)=>rebuild_product(c,|j|slots[j].state.value,&mut m).unwrap(),
+            };
+            if let Op::Sum(c)|Op::Product(c)=&op{
+                for e in c{
+                    assert!(e.slot<i);
+                    slots[e.slot].parents.push(Edge{slot:i,multiplicity:e.multiplicity});
+                    original_edges+=e.multiplicity;
+                }
+            }
+            let id=NodeId(i);
+            index.insert(id,i);
+            slots.push(Slot{id,op,state,parents:Vec::new()});
+        }
+        DeltaPlan{slots,index,roots,inputs,original_edges}
+    }
+    fn edge(slot:usize,multiplicity:usize)->Edge{Edge{slot,multiplicity}}
+
+    #[test]
+    fn inline_chain_preserves_intermediates_and_budget_charges(){
+        let spec=vec![
+            (Op::Input,2),(Op::Fixed,3),
+            (Op::Sum(vec![edge(0,1),edge(1,1)]),0),
+            (Op::Product(vec![edge(2,2)]),0),
+            (Op::Sum(vec![edge(1,1),edge(3,1)]),0),
+            (Op::Product(vec![edge(1,1),edge(4,1)]),0),
+        ];
+        let mut queued=explicit_graph(spec.clone(),vec![3,5]);
+        let mut p=explicit_graph(spec,vec![3,5]);
+        let edits=[(NodeId(0),4)];
+        let (expected,steps)=queued.apply_mode(&edits,update(),false).unwrap();
+        assert_eq!(steps,0);
+        let (actual,steps)=p.apply_with_chain_stats(&edits,UpdateBudget{
+            nodes:expected.visited_nodes,edges:expected.edges,arithmetic:expected.arithmetic}).unwrap();
+        assert_eq!(actual,expected);assert_eq!(steps,3);
+        for (a,b) in p.slots.iter().zip(&queued.slots){assert_eq!(a.state,b.state);}
+        assert_eq!(p.value(NodeId(3)),Some(49));
+        assert_eq!(p.value(NodeId(5)),Some(156));
+    }
+
+    #[test]
+    fn pending_predecessor_and_existing_notification_block_inline_join(){
+        let spec=vec![
+            (Op::Input,2),(Op::Input,3),
+            (Op::Sum(vec![edge(0,2)]),0),
+            (Op::Product(vec![edge(1,2)]),0),
+            (Op::Sum(vec![edge(2,1),edge(3,1)]),0),
+            (Op::Product(vec![edge(4,2)]),0),
+        ];
+        let mut queued=explicit_graph(spec.clone(),vec![5]);
+        let mut p=explicit_graph(spec,vec![5]);
+        let edits=[(NodeId(0),4),(NodeId(1),5)];
+        let (expected,_)=queued.apply_mode(&edits,update(),false).unwrap();
+        let (stats,inline)=p.apply_with_chain_stats(&edits,update()).unwrap();
+        assert_eq!(inline,1);assert_eq!(stats,expected);
+        for (a,b) in p.slots.iter().zip(&queued.slots){assert_eq!(a.state,b.state);}
+        assert_eq!(p.value(NodeId(5)),Some(1089));
+    }
+
+    #[test]
+    fn chain_cutoff_preserves_hidden_metadata_and_later_recovers(){
+        let mut p=explicit_graph(vec![
+            (Op::Input,0),(Op::Input,3),(Op::Fixed,7),
+            (Op::Product(vec![edge(0,1),edge(1,1)]),0),
+            (Op::Sum(vec![edge(2,1),edge(3,1)]),0),
+        ],vec![4]);
+        let (s,inline)=p.apply_with_chain_stats(&[(NodeId(1),5)],update()).unwrap();
+        assert_eq!(s.cutoff_nodes,1);assert_eq!(inline,0);
+        assert_eq!(p.slots[3].state.product.unwrap().nonzero,Some(5));
+        assert_eq!(p.value(NodeId(4)),Some(7));
+        let (_,inline)=p.apply_with_chain_stats(&[(NodeId(0),2)],update()).unwrap();
+        assert_eq!(inline,1);assert_eq!(p.value(NodeId(4)),Some(17));
+    }
+
+    #[test]
+    fn inline_overflow_and_budget_exhaustion_are_atomic(){
+        let mut p=explicit_graph(vec![
+            (Op::Input,2),(Op::Fixed,1),(Op::Fixed,0),
+            (Op::Sum(vec![edge(0,1),edge(1,1)]),0),
+            (Op::Product(vec![edge(3,2)]),0),
+            (Op::Product(vec![edge(2,1),edge(4,1)]),0),
+        ],vec![5]);
+        let old:Vec<_>=p.slots.iter().map(|s|s.state).collect();
+        assert_eq!(p.apply_with_chain_stats(&[(NodeId(0),u128::MAX/2)],update()),
+            Err(Gf2Error::Overflow));
+        assert_eq!(p.slots.iter().map(|s|s.state).collect::<Vec<_>>(),old);
+        assert_eq!(p.apply_with_chain_stats(&[(NodeId(0),4)],UpdateBudget{nodes:2,..update()}),
+            Err(Gf2Error::StateBudget));
+        assert_eq!(p.slots.iter().map(|s|s.state).collect::<Vec<_>>(),old);
+    }
+
+    #[test]
+    fn long_chain_execution_is_iterative_and_queue_equivalent(){
+        let mut spec=vec![(Op::Input,1),(Op::Fixed,1)];
+        for i in 2..258{
+            spec.push((Op::Sum(vec![edge(if i==2{0}else{i-1},1),edge(1,1)]),0));
+        }
+        let mut queued=explicit_graph(spec.clone(),vec![257]);
+        let mut p=explicit_graph(spec,vec![257]);
+        let edits=[(NodeId(0),9)];
+        let (expected,_)=queued.apply_mode(&edits,update(),false).unwrap();
+        let (stats,inline)=p.apply_with_chain_stats(&edits,update()).unwrap();
+        assert_eq!(stats,expected);assert_eq!(inline,255);
+        assert_eq!(p.value(NodeId(257)),Some(265));
+        for (a,b) in p.slots.iter().zip(&queued.slots){assert_eq!(a.state,b.state);}
     }
 }
