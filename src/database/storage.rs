@@ -717,9 +717,9 @@ pub(crate) const MAX_PAIRED_BLOCK_PINS:usize=4096;
 const MAX_PAIRED_CACHE_BYTES:usize=32*1024*1024;
 /// Derived lane cache. The unified coordinator alone binds it to a
 /// verified SQL generation. The codec is bounded and deterministic.
-#[derive(Default,PartialEq,Eq)]
+#[derive(Clone,Default,PartialEq,Eq)]
 pub(crate) struct PairedLaneMemo{
-    lanes:BTreeMap<(String,String),Arc<Vec<[u8;32]>>>,
+    lanes:BTreeMap<(String,String),Arc<Vec<Option<[u8;32]>>>>,
 }
 impl PairedLaneMemo{
 
@@ -729,6 +729,8 @@ impl PairedLaneMemo{
     pub(crate) fn encode_memo(&self)->io::Result<Vec<u8>>{
         let mut bytes=Vec::new();
         let count=u32::try_from(self.lanes.len()).map_err(|_|invalid("lane memo count"))?;
+        // Reserved count marker distinguishes sparse payloads from V1.
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
         bytes.extend_from_slice(&count.to_le_bytes());
         let mut retained=0usize;
         for ((table,column),pins) in &self.lanes{
@@ -736,7 +738,7 @@ impl PairedLaneMemo{
                 return Err(invalid("lane memo key or pins"));
             }
             let charge=table.len().checked_add(column.len()).and_then(|n|n.checked_add(96))
-                .and_then(|n|n.checked_add(pins.len().checked_mul(32)?))
+                .and_then(|n|n.checked_add(pins.len().checked_mul(33)?))
                 .ok_or_else(||invalid("lane memo bytes"))?;
             retained=retained.checked_add(charge).ok_or_else(||invalid("lane memo bytes"))?;
             if retained>MAX_PAIRED_CACHE_BYTES{return Err(invalid("lane memo limit"));}
@@ -745,7 +747,12 @@ impl PairedLaneMemo{
                 bytes.extend_from_slice(name.as_bytes());
             }
             bytes.extend_from_slice(&(pins.len() as u32).to_le_bytes());
-            for pin in pins.iter(){bytes.extend_from_slice(pin);}
+            for pin in pins.iter(){
+                match pin{
+                    Some(digest)=>{bytes.push(1);bytes.extend_from_slice(digest);}
+                    None=>bytes.push(0),
+                }
+            }
         }
         Ok(bytes)
     }
@@ -764,22 +771,31 @@ impl PairedLaneMemo{
             if !identifier(s){return Err(invalid("lane memo name"));}
             Ok(s)
         }
-        let count=number(&mut bytes)?;
+        let marker=number(&mut bytes)?;
+        let sparse=marker==u32::MAX as usize;
+        let count=if sparse{number(&mut bytes)?}else{marker};
         if count>MAX_PAIRED_CACHE_BYTES/96{return Err(invalid("lane memo entry limit"));}
         let mut lanes=BTreeMap::new();let mut retained=0usize;
         for _ in 0..count{
             let table=name(&mut bytes)?;let column=name(&mut bytes)?;
             let n=number(&mut bytes)?;
             if n>MAX_PAIRED_BLOCK_PINS{return Err(invalid("lane memo block limit"));}
-            let raw=take(&mut bytes,n*32)?;
-            retained=retained.checked_add(table.len()+column.len()+96+n*32)
+            retained=retained.checked_add(table.len()+column.len()+96+n*33)
                 .ok_or_else(||invalid("lane memo size"))?;
             if retained>MAX_PAIRED_CACHE_BYTES{return Err(invalid("lane memo limit"));}
             let key=(table.to_owned(),column.to_owned());
             if lanes.last_key_value().is_some_and(|(previous,_)|previous>=&key){
                 return Err(invalid("noncanonical or duplicate lane memo key"));
             }
-            let pins=raw.chunks_exact(32).map(|p|<[u8;32]>::try_from(p).unwrap()).collect::<Vec<_>>();
+            let mut pins=Vec::with_capacity(n);
+            for _ in 0..n{
+                let tag=if sparse{take(&mut bytes,1)?[0]}else{1};
+                pins.push(match tag{
+                    0=>None,
+                    1=>Some(<[u8;32]>::try_from(take(&mut bytes,32)?).unwrap()),
+                    _=>return Err(invalid("invalid lane memo pin tag")),
+                });
+            }
             lanes.insert(key,Arc::new(pins));
         }
         if !bytes.is_empty(){return Err(invalid("trailing lane memo bytes"));}
@@ -812,7 +828,9 @@ impl<'a> PairedBlockCache<'a>{
         let mut cache=Self::new(db);cache.warm=Some(warm);cache
     }
     pub(crate) fn into_memo(self)->PairedLaneMemo{
-        PairedLaneMemo{lanes:self.lanes}
+        PairedLaneMemo{lanes:self.lanes.into_iter().map(|(key,pins)|{
+            (key,Arc::new(pins.iter().copied().map(Some).collect()))
+        }).collect()}
     }
     fn retain(&mut self,n:usize)->Result<(),DatabaseError>{
         let next=self.retained.checked_add(n).ok_or_else(||invalid("block fingerprint cache size"))?;
@@ -866,9 +884,10 @@ impl<'a> PairedBlockCache<'a>{
             if self.lanes.contains_key(&key){
                 self.reused_lane_blocks=self.reused_lane_blocks.saturating_add(blocks);continue;
             }
-            self.retain(blocks.saturating_mul(32).saturating_add(name.len()).saturating_add(column.len()).saturating_add(96))?;
-            if let Some(pins)=self.warm.and_then(|m|m.lanes.get(&key)).filter(|p|p.len()==blocks){
-                self.lanes.insert(key,Arc::clone(pins));
+            self.retain(blocks.saturating_mul(33).saturating_add(name.len()).saturating_add(column.len()).saturating_add(96))?;
+            let warm=self.warm.and_then(|m|m.lanes.get(&key)).filter(|p|p.len()==blocks);
+            if let Some(pins)=warm.filter(|p|p.iter().all(Option::is_some)){
+                self.lanes.insert(key,Arc::new(pins.iter().map(|p|p.expect("complete pins")).collect()));
                 self.warm_lane_blocks=self.warm_lane_blocks.saturating_add(blocks);
                 continue;
             }
@@ -880,6 +899,9 @@ impl<'a> PairedBlockCache<'a>{
                     return Err(invalid("invalid fingerprint block shape").into());
                 }
                 observed=observed.checked_add(n).ok_or_else(||invalid("row count overflow"))?;
+                if let Some(digest)=warm.and_then(|p|p[id]){
+                    pins.push(digest);self.warm_lane_blocks=self.warm_lane_blocks.saturating_add(1);continue;
+                }
                 let (digest,bytes)=paired_digest(limit.saturating_sub(self.bytes),|sink|{
                     let mut e=Encoder::new(sink);
                     e.put(b"RDBLAN01")?;e.count(id)?;e.count(n)?;
@@ -1103,17 +1125,17 @@ mod paired_lane_memo_tests{
     #[test]
     fn bounded_lane_memo_codec_rejects_truncation_duplicate_keys_and_trailing_bytes(){
         let key=("t".to_owned(),"x".to_owned());
-        let memo=PairedLaneMemo{lanes:BTreeMap::from([(key,Arc::new(vec![[1u8;32],[2u8;32]]))])};
+        let memo=PairedLaneMemo{lanes:BTreeMap::from([(key,Arc::new(vec![Some([1u8;32]),None]))])};
         let bytes=memo.encode_memo().unwrap();
         assert!(PairedLaneMemo::decode_memo(&bytes).unwrap()==memo);
         for n in 0..bytes.len(){assert!(PairedLaneMemo::decode_memo(&bytes[..n]).is_err());}
         let mut trailing=bytes.clone();trailing.push(0);
         assert!(PairedLaneMemo::decode_memo(&trailing).is_err());
-        let mut duplicate=2u32.to_le_bytes().to_vec();
-        duplicate.extend_from_slice(&bytes[4..]);duplicate.extend_from_slice(&bytes[4..]);
+        let mut duplicate=u32::MAX.to_le_bytes().to_vec();duplicate.extend_from_slice(&2u32.to_le_bytes());
+        duplicate.extend_from_slice(&bytes[8..]);duplicate.extend_from_slice(&bytes[8..]);
         assert!(PairedLaneMemo::decode_memo(&duplicate).is_err());
         let mut oversized=bytes.clone();
-        let pins_at=4+4+1+4+1;
+        let pins_at=8+4+1+4+1;
         oversized[pins_at..pins_at+4].copy_from_slice(&4097u32.to_le_bytes());
         assert!(PairedLaneMemo::decode_memo(&oversized).is_err());
     }
