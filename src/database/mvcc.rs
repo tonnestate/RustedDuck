@@ -935,6 +935,31 @@ impl SqlConnection{
                         copy_entry(reg.entry(name,view.limits)?)
                     }else{copy_entry(view.catalog.get(name).ok_or_else(||error("unknown Arrow JOIN table"))?)}
                 }
+                // Large native or repeatable external build sides use
+                // the partitioned equijoin path whenever key domains
+                // admit exact shared hashing. Unsupported comparisons
+                // retain the existing bounded native build snapshot.
+                let threshold=view.limits.max_factor_rows.min(65_536).max(1);
+                let spill=super::arrow::scan::partition_join_candidate(&source)&&build.iter().any(|name|{
+                    match registered.get(*name){
+                        Some(RegisteredArrow::Source{..})=>true,
+                        Some(RegisteredArrow::Ready(e))=>e.rows>threshold,
+                        _=>view.catalog.get(*name).is_some_and(|e|e.rows>threshold),
+                    }
+                });
+                if spill{
+                    fn provider(view:&Database,registered:&mut BTreeMap<String,RegisteredArrow>,name:&str)->Result<Arc<dyn ArrowScanSource>,DatabaseError>{
+                        if let Some(RegisteredArrow::Source{source,schema,..})=registered.get(name){
+                            if view.catalog.contains_key(name){return Err(error(format!("registered Arrow name conflicts with catalog: {name}")));}
+                            if source.schema().as_ref()!=schema.as_ref(){return Err(error("Arrow JOIN source schema changed"));}
+                            return Ok(source.clone());
+                        }
+                        Ok(Arc::new(NativeScanSource::new(&entry(view,registered,name)?)?))
+                    }
+                    let left=provider(view,registered,sql::base_relation_name(&source.relations[0].table))?;
+                    let right=provider(view,registered,sql::base_relation_name(&source.relations[1].table))?;
+                    if let Some(scan)=ArrowSqlScan::open_partition_join(left.as_ref(),right.as_ref(),&source,view.limits)?{return Ok(scan);}
+                }
                 let build=build.into_iter().map(|name|entry(view,registered,name)).collect::<Result<Vec<_>,_>>()?;
                 if let Some(RegisteredArrow::Source{source:provider,schema,..})=registered.get(probe){
                     if view.catalog.contains_key(probe){return Err(error(format!("registered Arrow name conflicts with catalog: {probe}")));}
