@@ -135,6 +135,10 @@ pub struct ReachStats{
     pub normal_basis_frames:usize,
     /// Repeated projective occurrences not enumerated as separate frames.
     pub normal_basis_projective_copies:usize,
+    /// Completed dual affine normal forms (nullity at most four).
+    pub normal_dual_forms:usize,
+    pub normal_dual_frames:usize,
+    pub normal_dual_twins:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
