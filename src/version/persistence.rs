@@ -13,6 +13,8 @@ use std::path::Path;
 #[cfg(unix)]
 mod durable;
 #[cfg(unix)]
+pub(super) use durable::{encode_paired_delta, PairedDeltaBudget};
+#[cfg(unix)]
 pub use durable::{DurableVersionStore, DurableVersionLimits, DurableVersionError,
     DurableRevision, AgentReadView, SharedDurableVersionStore, DurableObjectTransaction};
 
