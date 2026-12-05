@@ -94,6 +94,24 @@ pub unsafe extern "C" fn rd_execute_prepared(id:u64,out:*mut u64)->i32{
 pub unsafe extern "C" fn rd_execute_prepared_typed(id:u64,out:*mut u64)->i32{
     unsafe{execute_prepared_mode(id,out,true)}
 }
+/// Affected-row-only prepared execution. No result-handle allocation;
+/// row-producing statements are rejected by the native AST guard.
+#[no_mangle]
+pub unsafe extern "C" fn rd_execute_prepared_affected(id:u64,out:*mut u64)->i32{
+    boundary(||{
+        unsafe{put(out,0)?;}
+        let s=statement(id)?;
+        let (connection_id,template,values)={
+            let s=s.lock().map_err(|_|poisoned())?;
+            let values=s.values.iter().cloned().collect::<Option<Vec<_>>>()
+                .ok_or_else(||argument("not all parameters are bound"))?;
+            (s.connection,s.template.clone(),values)
+        };
+        let c=connection(connection_id)?;
+        let n=c.lock().map_err(|_|poisoned())?.execute_prepared_affected(&template,&values).map_err(db_fault)?;
+        unsafe{put(out,n as u64)?;}Ok(OK)
+    })
+}
 unsafe fn execute_prepared_mode(id:u64,out:*mut u64,typed:bool)->i32{
     boundary(||{
         unsafe{put(out,0)?;}

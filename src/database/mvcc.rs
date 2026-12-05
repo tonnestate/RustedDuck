@@ -1139,6 +1139,19 @@ impl SqlConnection{
     pub fn execute_prepared(&mut self,statement:&sql::PreparedSql,values:&[sql::ParameterValue])->Result<ResultSet,DatabaseError>{
         self.execute_parsed("",false,|aliases|statement.parse(values,aliases)).map(|(_,result)|result)
     }
+    /// Execute a non-RETURNING mutation. Check the bound AST before
+    /// any SQL write, in the same snapshot used for actual execution.
+    /// Used by clients that cannot accept result sets in parameter arrays.
+    pub fn execute_prepared_affected(&mut self,statement:&sql::PreparedSql,values:&[sql::ParameterValue])->Result<usize,DatabaseError>{
+        let (_,result)=self.execute_parsed("",false,|aliases|{
+            let stmt=statement.parse(values,aliases)?;
+            if !matches!(&stmt,Statement::Insert(..)|Statement::InsertSelect(..)|Statement::Update(..)|Statement::Delete(..)){
+                return Err("parameter arrays require INSERT, UPDATE or DELETE without RETURNING".into());
+            }
+            Ok(stmt)
+        })?;
+        match result{ResultSet::Affected(n)=>Ok(n),_=>Err(error("mutation unexpectedly returned rows"))}
+    }
     pub fn execute_prepared_typed(&mut self,statement:&sql::PreparedSql,values:&[sql::ParameterValue])
         ->Result<(Vec<super::LogicalType>,ResultSet),DatabaseError>{
         self.execute_parsed("",true,|aliases|statement.parse(values,aliases))

@@ -4,6 +4,7 @@
 use rd::bindings::*;
 use std::{collections::BTreeMap,ffi::c_void,path::{Path,PathBuf},sync::{Arc,Mutex,OnceLock,Weak},panic::{catch_unwind,AssertUnwindSafe}};
 mod wire;
+mod array;
 mod api;
 pub use api::*;
 
@@ -20,8 +21,8 @@ const STMT:i16=3;
 const MAX_INPUT:usize=16*1024*1024;
 type R<T>=Result<T,Fault>;
 #[derive(Clone,Debug)]
-struct Fault{state:&'static str,message:String}
-fn fault(state:&'static str,message:impl Into<String>)->Fault{Fault{state,message:message.into()}}
+struct Fault{state:&'static str,message:String,row:Option<usize>}
+fn fault(state:&'static str,message:impl Into<String>)->Fault{Fault{state,message:message.into(),row:None}}
 fn unsupported(message:impl Into<String>)->Fault{fault("HYC00",message)}
 fn lock_error()->Fault{fault("HY000","driver lock poisoned")}
 fn native(code:i32)->R<()>{
@@ -92,9 +93,10 @@ impl Rows{
     }
 }
 impl Drop for Rows{fn drop(&mut self){let _=rd_result_close(self.id);}}
-struct Statement{parent:usize,prepared:Option<u64>,result:Option<Rows>,params:BTreeMap<u16,Binding>,cols:BTreeMap<u16,Binding>,fetched:usize,row_status:usize,max_rows:usize}
+struct Statement{parent:usize,prepared:Option<u64>,result:Option<Rows>,params:BTreeMap<u16,Binding>,cols:BTreeMap<u16,Binding>,fetched:usize,row_status:usize,max_rows:usize,param_array:array::ParamArray,array_affected:Option<u64>}
 impl Statement{
-    fn new(parent:usize)->Self{Self{parent,prepared:None,result:None,params:BTreeMap::new(),cols:BTreeMap::new(),fetched:0,row_status:0,max_rows:0}}
+    fn new(parent:usize)->Self{Self{parent,prepared:None,result:None,params:BTreeMap::new(),cols:BTreeMap::new(),fetched:0,row_status:0,max_rows:0,param_array:array::ParamArray::default(),array_affected:None}}
+    fn clear_result(&mut self){self.result=None;self.array_affected=None;}
     fn clear_prepared(&mut self){if let Some(p)=self.prepared.take(){let _=rd_statement_close(p);}self.params.clear();}
     fn with_conn<T>(&self,f:impl FnOnce(&mut Connection)->R<T>)->R<T>{
         let parent=lookup(self.parent,DBC).ok_or_else(||fault("08003","parent connection closed"))?;
@@ -103,36 +105,85 @@ impl Statement{
         match &mut state.data{Data::Dbc(c)=>f(c),_=>Err(fault("HY000","invalid parent"))}
     }
     fn prepare(&mut self,sql:&str)->R<()>{
-        self.result=None;self.clear_prepared();
+        self.clear_result();self.clear_prepared();
         let p=self.with_conn(|c|{let h=c.id()?;handle(|out|unsafe{rd_prepare(h,sql.as_ptr(),sql.len(),out)})})?;
         self.prepared=Some(p);Ok(())
     }
     fn direct(&mut self,sql:&str)->R<()>{
-        self.result=None;self.clear_prepared();
+        self.clear_result();self.clear_prepared();
         let id=self.with_conn(|c|{let h=c.id()?;c.before()?;handle(|out|unsafe{rd_execute_typed(h,sql.as_ptr(),sql.len(),out)})})?;
         self.result=Some(Rows::new(id)?);Ok(())
     }
-    fn execute(&mut self)->R<()>{
-        self.result=None;
+    fn execute(&mut self)->R<Option<Fault>>{
+        self.clear_result();
+        let config=self.param_array;
+        unsafe{config.initialize()?;}
         let p=self.prepared.ok_or_else(||fault("HY010","statement not prepared"))?;
         let mut count=0;native(unsafe{rd_parameter_count(p,&mut count)})?;
         if self.params.len()!=count{return Err(fault("07002","wrong number of bound parameters"));}
-        // Read application pointers only on execution, not on binding.
-        let mut payloads=Vec::with_capacity(count);
-        let mut budget=0usize;
-        for i in 1..=count{
-            let b=self.params.get(&(i as u16)).ok_or_else(||fault("07002","unbound parameter"))?;
-            let payload=unsafe{wire::parameter(*b)}?;
-            budget=budget.checked_add(payload.1.len().saturating_mul(2).max(128)).ok_or_else(||fault("HY001","parameter budget overflow"))?;
-            if budget>1_048_576{return Err(fault("HY001","parameter byte limit"));}
-            payloads.push(payload);
-        }
-        let id=self.with_conn(|c|{
-            c.id()?;native(rd_clear_bindings(p))?;
-            for (i,(kind,bytes)) in payloads.iter().enumerate(){native(unsafe{rd_bind(p,i+1,*kind,bytes.as_ptr(),bytes.len())})?;}
-            c.before()?;handle(|out|unsafe{rd_execute_prepared_typed(p,out)})
+        for i in 1..=count{if !self.params.contains_key(&(i as u16)){return Err(fault("07002","unbound parameter"));}}
+        let offset=unsafe{config.offset()?};
+        let sets=if count==0{1}else{config.size};
+        let batch=sets>1;
+        let (rows,total,success,diagnostic)=self.with_conn(|c|{
+            c.id()?;
+            let mut rows=None;let mut total=0u64;let mut success=0usize;let mut diagnostic=None;
+            for row in 0..sets{
+                let operation=if count==0{Ok(true)}else{unsafe{config.proceed(row)}};
+                let executed=matches!(&operation,Ok(true));
+                let run=(||->R<Option<Rows>>{
+                    if !operation?{return Ok(None);}
+                    // Read and copy a single set only. No array-wide
+                    // allocation or stale dereference between executes.
+                    let mut payloads=Vec::with_capacity(count);
+                    let mut budget=0usize;
+                    for i in 1..=count{
+                        let b=self.params[&(i as u16)];
+                        let b=config.at(b,row,offset)?;
+                        let payload=unsafe{wire::parameter(b)}?;
+                        budget=budget.checked_add(payload.1.len().saturating_mul(2).saturating_add(2).max(128))
+                            .ok_or_else(||fault("HY001","parameter budget overflow"))?;
+                        if budget>1_048_576{return Err(fault("HY001","parameter byte limit"));}
+                        payloads.push(payload);
+                    }
+                    native(rd_clear_bindings(p))?;
+                    for (i,(kind,bytes)) in payloads.iter().enumerate(){
+                        native(unsafe{rd_bind(p,i+1,*kind,bytes.as_ptr(),bytes.len())})?;
+                    }
+                    c.before()?;
+                    if batch{
+                        let mut n=0;native(unsafe{rd_execute_prepared_affected(p,&mut n)})?;
+                        total=total.checked_add(n).ok_or_else(||fault("22003","affected row count overflow"))?;
+                        Ok(None)
+                    }else{
+                        let id=handle(|out|unsafe{rd_execute_prepared_typed(p,out)})?;
+                        Ok(Some(Rows::new(id)?))
+                    }
+                })();
+                unsafe{config.processed(row+1);}
+                match run{
+                    Ok(r)=>{
+                        // Ignored rows stay UNUSED, including when
+                        // no payload for that row is a valid address.
+                        if executed{
+                            success+=1;rows=r;unsafe{config.status(row,0)?;}
+                        }
+                    }
+                    Err(mut e)=>{
+                        e.row=Some(row+1);unsafe{config.status(row,5)?;}
+                        diagnostic=Some(e);break;
+                    }
+                }
+            }
+            Ok((rows,total,success,diagnostic))
         })?;
-        self.result=Some(Rows::new(id)?);Ok(())
+        self.result=rows;
+        if batch||success==0{self.array_affected=Some(total);}
+        match diagnostic{
+            Some(e) if success==0=>Err(e),
+            Some(e)=>Ok(Some(e)),
+            None=>Ok(None),
+        }
     }
     fn rows(&self)->R<&Rows>{self.result.as_ref().ok_or_else(||fault("HY010","no result"))}
 }

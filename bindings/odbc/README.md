@@ -53,7 +53,7 @@ SQLGetData reports remaining byte length, preserves UTF-8 and UTF-16
 boundaries, and reports 01004 on truncation.
 
 Current explicit limits: 4096 driver handles; one row per fetch;
-no rowsets, parameter arrays, data-at-execution, output parameters,
+no rowsets, data-at-execution, output parameters,
 SQL_C_NUMERIC/date/time struct conversions, cancellation, scrollable
 or updatable cursors, descriptor handles, SQLColumns/SQLTables/
 SQLGetTypeInfo catalog APIs, complete SQLGetInfo, full ODBC 2 compatibility, Windows registration
@@ -103,3 +103,33 @@ SQLForeignKeys and SQLStatistics (ANSI/A/W) expose immediate referential constra
 ## Built-in type discovery
 
 The driver exposes the standard type-info result shape for built-in scalar SQL domains, including the native DECIMAL precision ceiling of 38. Unknown lengths and unsupported or inapplicable attributes are not guessed. ODBC supports exact SQL-type filtering and returns an empty typed cursor for unsupported types. User-defined types, arbitrary nested domains, full conversion parity and runtime verification remain open.
+
+
+## Parameter arrays
+
+SQL_ATTR_PARAMSET_SIZE (1..4096), SQL_ATTR_PARAM_BIND_TYPE (column-wise
+or row-wise stride up to 16 MiB), SQL_ATTR_PARAM_BIND_OFFSET_PTR,
+SQL_ATTR_PARAM_OPERATION_PTR, SQL_ATTR_PARAM_STATUS_PTR and
+SQL_ATTR_PARAMS_PROCESSED_PTR are supported for SQLExecute. Application
+buffers remain caller-owned; the driver checks arithmetic, not allocation
+validity. All arrays must be disjoint where the driver writes status.
+Only the current set is copied into Rust. Ignored sets are not read and
+retain SQL_PARAM_UNUSED. Processing stops on the first failure; processed
+count includes the examined positions including the failing/ignored set.
+SQLGetDiagField(SQL_DIAG_ROW_NUMBER) reports the one-based failing set.
+SQL_SUCCESS_WITH_INFO is returned after a partially successful array;
+SQL_ERROR if no set succeeded. Subsequent sets remain unused.
+
+SQLRowCount reports the cumulative affected count. In autocommit mode
+each successful set commits independently; in manual mode all sets use
+the current native transaction, which may need rollback after an error.
+No automatic retry, implicit savepoint or compensation is performed.
+SQLGetInfo reports SQL_PARC_NO_BATCH and SQL_PAS_NO_SELECT. The bound
+native AST rejects array SELECT and RETURNING before any mutation.
+Statements without markers execute once. A single parameter set can
+still return rows. Direct execution with arrays, data-at-execution,
+output parameters and rowset fetching remain unsupported.
+
+Regression fixtures cover column/row layouts, offsets, skipped/error
+status, rollback, and rejection of result-producing arrays. Neither
+compilation nor driver-manager execution is claimed.

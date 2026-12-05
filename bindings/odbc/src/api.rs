@@ -192,7 +192,9 @@ pub unsafe extern "system" fn SQLPrepareW(h:H,p:*const u16,n:i32)->Ret{
     call(h,STMT,|s|{stmt(s)?.prepare(&unsafe{wide(p,n as isize)}?)?;Ok(SUCCESS)})
 }
 #[no_mangle]
-pub extern "system" fn SQLExecute(h:H)->Ret{call(h,STMT,|s|{stmt(s)?.execute()?;Ok(SUCCESS)})}
+pub extern "system" fn SQLExecute(h:H)->Ret{call(h,STMT,|s|{
+    match stmt(s)?.execute()?{Some(d)=>{s.diag=Some(d);Ok(INFO)},None=>Ok(SUCCESS)}
+})}
 #[no_mangle]
 pub unsafe extern "system" fn SQLNumParams(h:H,out:*mut i16)->Ret{
     call(h,STMT,|s|{let p=stmt(s)?.prepared.ok_or_else(||fault("HY010","statement not prepared"))?;
@@ -259,7 +261,9 @@ pub unsafe extern "system" fn SQLNumResultCols(h:H,out:*mut i16)->Ret{
 #[no_mangle]
 pub unsafe extern "system" fn SQLRowCount(h:H,out:*mut isize)->Ret{
     call(h,STMT,|s|{
-        let n=stmt(s)?.result.as_ref().map_or(-1,|r|if r.kind==0{r.affected.min(isize::MAX as u64) as isize}else{-1});
+        let st=stmt(s)?;
+        let n=if let Some(n)=st.array_affected{isize::try_from(n).map_err(|_|fault("22003","row count overflow"))?}
+            else{st.result.as_ref().map_or(-1,|r|if r.kind==0{r.affected.min(isize::MAX as u64) as isize}else{-1})};
         unsafe{put(out,n);}Ok(SUCCESS)
     })
 }
@@ -290,19 +294,26 @@ pub extern "system" fn SQLCloseCursor(h:H)->Ret{call(h,STMT,|s|{
     st.result=None;Ok(SUCCESS)
 })}
 #[no_mangle]
-pub extern "system" fn SQLMoreResults(h:H)->Ret{call(h,STMT,|s|{stmt(s)?.result=None;Ok(NO_DATA)})}
+pub extern "system" fn SQLMoreResults(h:H)->Ret{call(h,STMT,|s|{stmt(s)?.clear_result();Ok(NO_DATA)})}
 #[no_mangle]
 pub extern "system" fn SQLFreeStmt(h:H,option:u16)->Ret{
     if option==1{return SQLFreeHandle(STMT,h);}
     call(h,STMT,|s|{let st=stmt(s)?;match option{
-        0=>st.result=None,2=>st.cols.clear(),3=>{st.params.clear();if let Some(p)=st.prepared{native(rd_clear_bindings(p))?;}},
+        0=>st.clear_result(),2=>st.cols.clear(),3=>{st.params.clear();if let Some(p)=st.prepared{native(rd_clear_bindings(p))?;}},
         _=>return Err(fault("HY092","invalid free statement option")),
     }Ok(SUCCESS)})
 }
 #[no_mangle]
 pub extern "system" fn SQLSetStmtAttr(h:H,a:i32,v:H,_n:i32)->Ret{
     call(h,STMT,|s|{let st=stmt(s)?;let n=v as usize;match a{
-        0|6 if n==0=>{},7 if n==1=>{},22|27 if n==1=>{},
+        0|6 if n==0=>{},7|27 if n==1=>{},
+        17=>st.param_array.offset_ptr=n,
+        18 if n<=array::MAX_STRIDE=>st.param_array.stride=n,
+        19=>st.param_array.operation_ptr=n,
+        20=>st.param_array.status_ptr=n,
+        21=>st.param_array.processed_ptr=n,
+        22 if (1..=array::MAX_SETS).contains(&n)=>st.param_array.size=n,
+        18|22=>return Err(fault("HY024","parameter array attribute out of range")),
         1=>st.max_rows=n,25=>st.row_status=n,26=>st.fetched=n,
         _=>return Err(unsupported("statement attribute value")),
     }Ok(SUCCESS)})
@@ -310,7 +321,9 @@ pub extern "system" fn SQLSetStmtAttr(h:H,a:i32,v:H,_n:i32)->Ret{
 #[no_mangle]
 pub unsafe extern "system" fn SQLGetStmtAttr(h:H,a:i32,v:H,_n:i32,len:*mut i32)->Ret{
     call(h,STMT,|s|{let st=stmt(s)?;let n=match a{
-        0|6=>0,7|22|27=>1,1=>st.max_rows,25=>st.row_status,26=>st.fetched,
+        0|6=>0,7|27=>1,1=>st.max_rows,25=>st.row_status,26=>st.fetched,
+        17=>st.param_array.offset_ptr,18=>st.param_array.stride,19=>st.param_array.operation_ptr,
+        20=>st.param_array.status_ptr,21=>st.param_array.processed_ptr,22=>st.param_array.size,
         _=>return Err(unsupported("statement attribute")),
     };unsafe{put(v as *mut usize,n);put(len,std::mem::size_of::<usize>() as i32);}Ok(SUCCESS)})
 }
@@ -344,6 +357,10 @@ pub unsafe extern "system" fn SQLGetDiagField(kind:i16,h:H,record:i16,field:i16,
     unsafe{match field{
         1=>{put(out as *mut i16,ret);SUCCESS},
         2=>{put(out as *mut i32,i32::from(d.is_some()));SUCCESS},
+        -1248=>{
+            let Some(d)=d.filter(|_|record==1)else{return NO_DATA;};
+            put(out as *mut isize,d.row.map_or(-1,|n|n as isize));SUCCESS
+        },
         4|5|6=>{
             let Some(d)=d.filter(|_|record==1)else{return NO_DATA;};
             if field==5{put(out as *mut i32,0);return SUCCESS;}
@@ -382,6 +399,7 @@ fn info(a:u16)->R<InfoValue>{
         25|111|10002|10003=>Text("N"),29=>Text("\""),14=>Text("\\"),
         23|24=>Short(2),26|72=>Long(4),46=>Short(2),
         30|35=>Short(255),1=>Short(0),81=>Long(3),
+        153=>Long(2),154=>Long(3),
         _=>return Err(unsupported(format!("SQLGetInfo type {a}"))),
     })
 }
@@ -584,7 +602,7 @@ fn catalog(st:&mut Statement,kind:u32,filters:[Option<String>;4],include:bool)->
             packet.extend_from_slice(&(p.len() as u32).to_le_bytes());packet.extend_from_slice(p.as_bytes());
         }else{packet.extend_from_slice(&u32::MAX.to_le_bytes());}
     }
-    st.result=None;
+    st.clear_result();
     let id=st.with_conn(|c|{
         let id=c.id()?;handle(|out|unsafe{rd_catalog(id,kind,packet.as_ptr(),packet.len(),out)})
     })?;
@@ -707,3 +725,73 @@ pub extern "system" fn SQLGetTypeInfo(h:H,ty:i16)->Ret{
 pub extern "system" fn SQLGetTypeInfoA(h:H,ty:i16)->Ret{SQLGetTypeInfo(h,ty)}
 #[no_mangle]
 pub extern "system" fn SQLGetTypeInfoW(h:H,ty:i16)->Ret{SQLGetTypeInfo(h,ty)}
+
+
+#[cfg(test)]
+mod parameter_array_tests{
+    use super::*;
+    unsafe fn open()->(H,H,H){
+        let(mut e,mut c,mut s)=(std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut());
+        assert_eq!(unsafe{SQLAllocHandle(ENV,std::ptr::null_mut(),&mut e)},SUCCESS);
+        assert_eq!(unsafe{SQLAllocHandle(DBC,e,&mut c)},SUCCESS);
+        let cs=b"Database=:memory:";
+        assert_eq!(unsafe{SQLDriverConnect(c,std::ptr::null_mut(),cs.as_ptr(),cs.len() as i16,std::ptr::null_mut(),0,std::ptr::null_mut(),0)},SUCCESS);
+        assert_eq!(unsafe{SQLAllocHandle(STMT,c,&mut s)},SUCCESS);(e,c,s)
+    }
+    unsafe fn direct(s:H,q:&str)->Ret{unsafe{SQLExecDirect(s,q.as_ptr(),q.len() as i32)}}
+    unsafe fn prepare(s:H,q:&str)->Ret{unsafe{SQLPrepare(s,q.as_ptr(),q.len() as i32)}}
+    fn close(e:H,c:H,s:H){assert_eq!(SQLFreeHandle(STMT,s),SUCCESS);assert_eq!(SQLDisconnect(c),SUCCESS);assert_eq!(SQLFreeHandle(DBC,c),SUCCESS);assert_eq!(SQLFreeHandle(ENV,e),SUCCESS);}
+    #[test]fn columnwise_skip_and_partial_failure(){unsafe{
+        let(e,c,s)=open();
+        assert_eq!(direct(s,"CREATE TABLE t(x BIGINT PRIMARY KEY)"),SUCCESS);
+        assert_eq!(prepare(s,"INSERT INTO t VALUES (?)"),SUCCESS);
+        let mut values=[7i64,8,7,9];let mut op=[0u16,1,0,0];let mut status=[99u16;4];let mut processed=0usize;
+        assert_eq!(SQLSetStmtAttr(s,22,4usize as H,0),SUCCESS);
+        assert_eq!(SQLSetStmtAttr(s,19,op.as_mut_ptr().cast(),0),SUCCESS);
+        assert_eq!(SQLSetStmtAttr(s,20,status.as_mut_ptr().cast(),0),SUCCESS);
+        assert_eq!(SQLSetStmtAttr(s,21,(&mut processed as *mut usize).cast(),0),SUCCESS);
+        assert_eq!(SQLBindParameter(s,1,1,-25,-5,19,0,values.as_mut_ptr().cast(),0,std::ptr::null_mut()),SUCCESS);
+        assert_eq!(SQLExecute(s),INFO);
+        assert_eq!(processed,3);assert_eq!(status,[0,7,5,7]);
+        let mut row=0isize;assert_eq!(SQLGetDiagField(STMT,s,1,-1248,(&mut row as *mut isize).cast(),0,std::ptr::null_mut()),SUCCESS);assert_eq!(row,3);
+        let mut affected=0;assert_eq!(SQLRowCount(s,&mut affected),SUCCESS);assert_eq!(affected,1);
+        assert_eq!(direct(s,"SELECT COUNT(*) FROM t"),SUCCESS);assert_eq!(SQLFetch(s),SUCCESS);
+        let mut n=0i64;assert_eq!(SQLGetData(s,1,-25,(&mut n as *mut i64).cast(),8,std::ptr::null_mut()),SUCCESS);assert_eq!(n,1);
+        close(e,c,s);
+    }}
+    #[test]fn rowwise_offset_and_rollback(){unsafe{
+        #[repr(C)]struct Row{x:i64,ind:isize}
+        let(e,c,s)=open();
+        assert_eq!(direct(s,"CREATE TABLE t(x BIGINT)"),SUCCESS);
+        assert_eq!(prepare(s,"INSERT INTO t VALUES (?)"),SUCCESS);
+        let mut values=[Row{x:99,ind:0},Row{x:3,ind:0},Row{x:4,ind:-1}];
+        let mut offset=std::mem::size_of::<Row>();let mut status=[99u16;2];let mut processed=0usize;
+        assert_eq!(SQLSetConnectAttr(c,102,0usize as H,0),SUCCESS);
+        for (attr,value) in [(17,(&mut offset as *mut usize).cast()),(18,std::mem::size_of::<Row>() as H),(20,status.as_mut_ptr().cast()),(21,(&mut processed as *mut usize).cast()),(22,2usize as H)]{
+            assert_eq!(SQLSetStmtAttr(s,attr,value,0),SUCCESS);
+        }
+        let base=values.as_mut_ptr();
+        assert_eq!(SQLBindParameter(s,1,1,-25,-5,19,0,(&raw mut (*base).x).cast(),0,&raw mut (*base).ind),SUCCESS);
+        assert_eq!(SQLExecute(s),SUCCESS);assert_eq!(status,[0,0]);assert_eq!(processed,2);
+        let mut n=0;assert_eq!(SQLRowCount(s,&mut n),SUCCESS);assert_eq!(n,2);
+        assert_eq!(SQLEndTran(DBC,c,1),SUCCESS);
+        assert_eq!(SQLSetConnectAttr(c,102,1usize as H,0),SUCCESS);
+        assert_eq!(direct(s,"SELECT COUNT(*) FROM t"),SUCCESS);assert_eq!(SQLFetch(s),SUCCESS);
+        let mut count=99i64;assert_eq!(SQLGetData(s,1,-25,(&mut count as *mut i64).cast(),8,std::ptr::null_mut()),SUCCESS);assert_eq!(count,0);
+        close(e,c,s);
+    }}
+    #[test]fn returning_and_select_arrays_rejected_before_write(){unsafe{
+        let(e,c,s)=open();assert_eq!(direct(s,"CREATE TABLE t(x BIGINT)"),SUCCESS);
+        let mut values=[1i64,2];let mut status=[99u16;2];
+        assert_eq!(SQLSetStmtAttr(s,22,2usize as H,0),SUCCESS);
+        assert_eq!(SQLSetStmtAttr(s,20,status.as_mut_ptr().cast(),0),SUCCESS);
+        for q in ["INSERT INTO t VALUES (?) RETURNING x","SELECT ?"]{
+            assert_eq!(prepare(s,q),SUCCESS);
+            assert_eq!(SQLBindParameter(s,1,1,-25,-5,19,0,values.as_mut_ptr().cast(),0,std::ptr::null_mut()),SUCCESS);
+            assert_eq!(SQLExecute(s),ERROR);assert_eq!(status,[5,7]);
+        }
+        assert_eq!(direct(s,"SELECT COUNT(*) FROM t"),SUCCESS);assert_eq!(SQLFetch(s),SUCCESS);
+        let mut count=99i64;assert_eq!(SQLGetData(s,1,-25,(&mut count as *mut i64).cast(),8,std::ptr::null_mut()),SUCCESS);assert_eq!(count,0);
+        close(e,c,s);
+    }}
+}
