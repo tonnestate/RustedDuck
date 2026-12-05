@@ -328,3 +328,83 @@ impl Iterator for ArrowSqlScan{
     }
 }
 impl RecordBatchReader for ArrowSqlScan{fn schema(&self)->SchemaRef{self.output.clone()}}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::database::{MvccDatabase,Value};
+    use std::sync::{Mutex,atomic::{AtomicUsize,Ordering}};
+    struct Source{
+        schema:SchemaRef,batches:Vec<RecordBatch>,
+        requests:Arc<Mutex<Vec<ArrowScanRequest>>>,reads:Arc<AtomicUsize>,
+    }
+    impl ArrowScanSource for Source{
+        fn schema(&self)->SchemaRef{self.schema.clone()}
+        fn scan(&self,request:&ArrowScanRequest)->Result<Box<dyn RecordBatchReader+Send>,ArrowError>{
+            self.requests.lock().unwrap().push(request.clone());
+            let schema=project_schema(self.schema.as_ref(),&request.projection);
+            let batches=self.batches.iter().map(|b|b.project(&request.projection)).collect::<Vec<_>>();
+            let reads=self.reads.clone();
+            // Deliberately ignore the predicate: correctness depends on
+            // the native residual, not the external provider.
+            Ok(Box::new(RecordBatchIterator::new(batches.into_iter().map(move|b|{reads.fetch_add(1,Ordering::SeqCst);b}),schema)))
+        }
+    }
+    fn fixture()->(SchemaRef,Vec<RecordBatch>){
+        let schema=Arc::new(Schema::new(vec![Field::new("x",DataType::Int64,true),Field::new("label",DataType::Utf8,true),Field::new("unused",DataType::Int32,true)]));
+        let batch=|keys:Vec<Option<i64>>,labels:Vec<&str>|{
+            RecordBatch::try_new(schema.clone(),vec![Arc::new(Int64Array::from(keys)),Arc::new(StringArray::from(labels)),Arc::new(Int32Array::from(vec![99,98,97]))]).unwrap()
+        };
+        let a=batch(vec![Some(1),None,Some(3)],vec!["a","b","c"]);
+        let b=batch(vec![Some(4),Some(5),Some(6)],vec!["d","e","f"]);
+        (schema,vec![a,b])
+    }
+    #[test]
+    fn projection_predicate_residual_limit_offset_and_independent_lifetime(){
+        let (schema,batches)=fixture();
+        let requests=Arc::new(Mutex::new(Vec::new()));let reads=Arc::new(AtomicUsize::new(0));
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.register_arrow_source("input",Arc::new(Source{schema,batches,requests:requests.clone(),reads:reads.clone()})).unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst),0);
+        let mut reader=c.query_arrow_stream("SELECT label AS name FROM input WHERE x>=3 LIMIT 2 OFFSET 1").unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst),0);
+        assert_eq!(reader.schema().field(0).name(),"name");
+        let req=&requests.lock().unwrap()[0];
+        assert_eq!(req.projection,vec![0,1]);
+        assert_eq!(req.predicate,Some(ArrowScanPredicate::Integer{column:0,op:Compare::Ge,value:Some(3)}));
+        drop(c);drop(db);
+        let out=reader.next().unwrap().unwrap();
+        let a=out.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(a.value(0),"d");assert_eq!(a.value(1),"e");
+        assert!(reader.next().is_none());assert_eq!(reads.load(Ordering::SeqCst),2);
+    }
+    #[test]
+    fn ipc_source_applies_three_valued_filter_before_native_residual(){
+        let (schema,batches)=fixture();
+        let mut ipc=Vec::new();
+        write_arrow_stream(&mut ipc,RecordBatchIterator::new(batches.into_iter().map(Ok),schema)).unwrap();
+        let source=Arc::new(IpcScanSource::try_new(ipc).unwrap());
+        let request=ArrowScanRequest{projection:vec![0,1],predicate:Some(ArrowScanPredicate::Not(Box::new(
+            ArrowScanPredicate::Integer{column:0,op:Compare::Lt,value:Some(4)})))};
+        let batches=source.scan(&request).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(),3);
+        assert!(batches.iter().all(|b|b.num_columns()==2));
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.register_arrow_source("input",source).unwrap();
+        let ResultSet::Rows{rows,..}=c.execute("SELECT label FROM input WHERE NOT (x<4) LIMIT 2").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Text("d".into())],vec![Value::Text("e".into())]]);
+        // Complex aggregates still use the full independent snapshot.
+        let ResultSet::Rows{rows,..}=c.execute("SELECT COUNT(*) FROM input").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Count(6)]]);
+    }
+    #[test]
+    fn streaming_scalar_output_retains_contiguous_producer_values(){
+        let (schema,batches)=fixture();
+        let ptr=batches[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ptr();
+        let source=Arc::new(Source{schema,batches,requests:Arc::new(Mutex::new(Vec::new())),reads:Arc::new(AtomicUsize::new(0))});
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.register_arrow_source("input",source).unwrap();
+        let batch=c.query_arrow_stream("SELECT x FROM input LIMIT 1").unwrap().next().unwrap().unwrap();
+        assert_eq!(batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ptr(),ptr);
+    }
+}
