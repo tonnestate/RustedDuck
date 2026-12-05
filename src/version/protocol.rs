@@ -859,6 +859,46 @@ pub(super) fn sql_observation_reply(at:CommitId,revision:&Revision,created:bool,
     w.raw(",\"assurance\":\"captured_sql_result\"}")?;Ok(w.out)
 }
 
+#[cfg(unix)]
+pub(super) struct SqlRefreshRequest{
+    pub(super) branch:String,
+    pub(super) expected:CommitId,
+    pub(super) sql:String,
+    pub(super) source:Revision,
+    pub(super) targets:Vec<Revision>,
+}
+#[cfg(unix)]
+pub(super) fn decode_sql_refresh_request(input:&str,limits:MemoryJsonLimits)->Result<SqlRefreshRequest>{
+    if input.len()>limits.max_request_bytes{return Err(MemoryJsonError::Limit("SQL refresh request bytes"));}
+    let node=json::parse(input).map_err(|e|match e{
+        json::Error::Limit=>MemoryJsonError::Limit("SQL refresh parser"),
+        _=>MemoryJsonError::Invalid("SQL refresh JSON"),
+    })?;
+    let f=Fields::parse(&node)?;
+    f.allow(&["branch","expected","sql","source","targets"])?;
+    let targets=array(f.required("targets")?,limits.max_edits)?
+        .iter().map(revision).collect::<Result<Vec<_>>>()?;
+    let mut keys=BTreeSet::new();
+    if targets.iter().any(|r|!keys.insert(&r.key)){
+        return Err(MemoryJsonError::Invalid("duplicate SQL refresh target"));
+    }
+    Ok(SqlRefreshRequest{branch:f.text("branch")?.to_owned(),expected:f.id("expected")?,
+        sql:f.text("sql")?.to_owned(),source:revision(f.required("source")?)?,targets})
+}
+#[cfg(unix)]
+pub(super) fn sql_refresh_reply(at:CommitId,previous:&Revision,source:&Revision,
+    result_matches:bool,rebound:&[Revision],created:bool,max:usize)->Result<String>{
+    let mut w=Writer::new(max);
+    w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+    w.raw(",\"previous_source\":")?;w.revision(previous)?;
+    w.raw(",\"source\":")?;w.revision(source)?;
+    w.raw(",\"result_matches\":")?;w.raw(if result_matches{"true"}else{"false"})?;
+    w.raw(",\"created\":")?;w.raw(if created{"true"}else{"false"})?;
+    w.raw(",\"rebound\":[")?;
+    for (i,target) in rebound.iter().enumerate(){if i>0{w.raw(",")?;}w.revision(target)?;}
+    w.raw("],\"assurance\":\"explicit_exact_result_rebind\"}")?;Ok(w.out)
+}
+
 fn acknowledgement(id:CommitId,max:usize)->Result<String>{
     let mut w=Writer::new(max);
     w.raw("{\"ok\":true,\"commit\":")?;w.string(&id.0.to_string())?;w.raw("}")?;
