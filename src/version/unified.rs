@@ -934,4 +934,74 @@ mod tests{
         assert!(after.observations.iter().all(|o|o.table_scoped));
     }
 
+
+    #[test]
+    fn column_scopes_ignore_unreferenced_values_but_detect_filter_order_and_rows(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let sql="SELECT x FROM t WHERE predicate = 1 ORDER BY ordering";
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE t(x BIGINT, predicate BIGINT, ordering BIGINT, noise BIGINT)"),
+            UnifiedCommand::Sql("INSERT INTO t VALUES (7,1,1,100),(8,1,2,200)"),
+            UnifiedCommand::CaptureSql{sql,branch:"main",expected:CommitId(0)},
+            UnifiedCommand::CaptureSql{sql:"SELECT x FROM t WHERE predicate = 1 ORDER BY ordering DESC",branch:"main",expected:CommitId(1)},
+            UnifiedCommand::CaptureSql{sql:"SELECT * FROM t ORDER BY ordering",branch:"main",expected:CommitId(2)}
+        ]).unwrap();
+        let at=CommitId(3);
+        let before=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(before.observations.len(),3);
+        assert_eq!(before.observations.iter().filter(|o|o.column_scoped).count(),2);
+        assert!(before.observations.iter().filter(|o|o.column_scoped).all(|o|o.column_count==3));
+        assert_eq!(before.checked_column_scopes,1);
+        assert_eq!(before.checked_tables,1);
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql("UPDATE t SET noise = 999")]).unwrap();
+        let report=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(report.affected.len(),1);
+        assert!(report.observations.iter().filter(|o|o.column_scoped).all(|o|o.dependencies_match));
+        assert!(report.observations.iter().filter(|o|!o.column_scoped).all(|o|!o.dependencies_match));
+        let third=db.execute(second.revision,&[UnifiedCommand::Sql("UPDATE t SET ordering = 3 WHERE x = 7")]).unwrap();
+        assert_eq!(db.audit_sql_freshness(at,10).unwrap().affected.len(),3);
+        let fourth=db.execute(third.revision,&[UnifiedCommand::Sql("UPDATE t SET ordering = 1 WHERE x = 7")]).unwrap();
+        assert!(db.audit_sql_freshness(at,10).unwrap().observations.iter().filter(|o|o.column_scoped).all(|o|o.dependencies_match));
+        let fifth=db.execute(fourth.revision,&[UnifiedCommand::Sql("UPDATE t SET predicate = NULL WHERE x = 7")]).unwrap();
+        assert_eq!(db.audit_sql_freshness(at,10).unwrap().affected.len(),3);
+        let sixth=db.execute(fifth.revision,&[UnifiedCommand::Sql("UPDATE t SET predicate = 1 WHERE x = 7")]).unwrap();
+        let seventh=db.execute(sixth.revision,&[UnifiedCommand::Sql("INSERT INTO t VALUES (9,0,3,300)")]).unwrap();
+        assert_eq!(db.audit_sql_freshness(at,10).unwrap().affected.len(),3);
+        drop(db);
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert_eq!(db.revision().unwrap(),seventh.revision);
+        assert_eq!(db.audit_sql_freshness(at,10).unwrap().affected.len(),3);
+    }
+
+    #[test]
+    fn column_scope_keeps_exact_observation_recheck_and_schema_fallback(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let sql="SELECT x FROM t ORDER BY x";
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE t(x BIGINT, y BIGINT)"),
+            UnifiedCommand::Sql("INSERT INTO t VALUES (7,1)"),
+            UnifiedCommand::CaptureSql{sql,branch:"main",expected:CommitId(0)}
+        ]).unwrap();
+        let at=CommitId(1);
+        let before=db.audit_sql_freshness(at,10).unwrap();
+        assert!(before.observations[0].column_scoped);
+        let source=before.observations[0].source.clone();
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql("UPDATE t SET y = 2")]).unwrap();
+        assert!(db.audit_sql_freshness(at,10).unwrap().observations[0].dependencies_match);
+        assert!(db.recheck_sql_observation(at,&source,sql).unwrap().result_matches);
+        let third=db.execute(second.revision,&[UnifiedCommand::Sql("ALTER TABLE t ADD COLUMN z VARCHAR")]).unwrap();
+        assert!(!db.audit_sql_freshness(at,10).unwrap().observations[0].dependencies_match);
+        assert!(db.recheck_sql_observation(at,&source,sql).unwrap().result_matches);
+        let request=format!(r#"{{"branch":"main","expected":"1","sql":"{sql}","source":{{"key":{{"kind":"source","name":"{}"}},"digest":"{}"}},"targets":[]}}"#,source.key.name,hex(&source.digest));
+        let fourth=db.execute(third.revision,&[UnifiedCommand::RefreshSql(&request)]).unwrap();
+        let UnifiedReply::Knowledge(reply)=&fourth.replies[0]else{panic!("refresh reply")};
+        assert!(reply.contains(r#""result_matches":true"#));
+        let after=db.audit_sql_freshness(CommitId(2),10).unwrap();
+        assert_eq!(after.observations.len(),2);
+        assert_eq!(after.observations.iter().filter(|o|o.column_scoped).count(),1);
+        assert!(after.observations.iter().any(|o|o.table_scoped&&!o.column_scoped&&o.dependencies_match));
+    }
+
 }
