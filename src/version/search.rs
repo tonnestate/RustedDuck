@@ -284,3 +284,146 @@ mod tests{
         assert!(matches!(new.search(&s,q(),Some(&ax)),Err(KnowledgeSearchError::ForeignSnapshot)));
     }
 }
+
+
+/// Search and compilation share one immutable snapshot. The caller must
+/// explicitly supply protected material; ranking never assigns authority.
+#[derive(Clone,Copy,Debug)]
+pub struct SearchCompileLimits{
+    pub cognitive:CognitiveLimits,
+    pub max_path_edges:usize,
+    pub max_receipt_key_bytes:usize,
+}
+#[derive(Debug)]
+pub enum SearchCompileError{
+    Search(KnowledgeSearchError),Cognitive(CognitiveError),
+    Invalid(&'static str),Limit(&'static str),
+}
+impl From<KnowledgeSearchError> for SearchCompileError{
+    fn from(e:KnowledgeSearchError)->Self{Self::Search(e)}
+}
+impl From<CognitiveError> for SearchCompileError{
+    fn from(e:CognitiveError)->Self{Self::Cognitive(e)}
+}
+#[derive(Debug)]
+pub struct SearchCompileResult{
+    pub search:KnowledgeSearchResult,
+    pub cognitive:CognitivePlan,
+    pub receipt_path_edges:usize,
+    pub receipt_key_bytes:usize,
+}
+impl KnowledgeSearchIndex{
+    /// Compose the existing search and exact cognitive planner. Hits are
+    /// optional C2 (lexical) or C3 (graph-only). Explicit candidates override
+    /// defaults even if classified C5, whether or not they match the query.
+    /// Paths are source handles in the receipt, not claims that the entire
+    /// path was admitted into the working context.
+    pub fn compile_context(&self,store:&VersionStore,query:KnowledgeSearchQuery<'_>,
+        associations:Option<&AssociationIndex>,profile:&str,explicit:&[CognitiveCandidate],
+        known:&BTreeSet<VersionDigest>,limits:SearchCompileLimits)
+        ->std::result::Result<SearchCompileResult,SearchCompileError>{
+        let cap=limits.cognitive.plan.max_candidates;
+        if explicit.len()>cap{return Err(SearchCompileError::Limit("explicit candidates"));}
+        let mut candidates=BTreeMap::<ObjectKey,CognitiveCandidate>::new();
+        for candidate in explicit{
+            if candidates.insert(candidate.revision.key.clone(),candidate.clone()).is_some(){
+                return Err(SearchCompileError::Invalid("duplicate explicit candidate"));
+            }
+        }
+        let search=self.search(store,query,associations)?;
+        let mut path_edges=0usize;
+        let mut key_bytes=0usize;
+        let charge_receipt=|total:&mut usize,n:usize,max:usize,label:&'static str|
+            ->std::result::Result<(),SearchCompileError>{
+            let next=total.checked_add(n).ok_or(SearchCompileError::Limit(label))?;
+            if next>max{return Err(SearchCompileError::Limit(label));}
+            *total=next;Ok(())
+        };
+        for candidate in explicit{
+            charge_receipt(&mut key_bytes,candidate.revision.key.name.len(),
+                limits.max_receipt_key_bytes,"search receipt keys")?;
+        }
+        for (rank,hit) in search.hits.iter().enumerate(){
+            charge_receipt(&mut key_bytes,hit.revision.key.name.len(),
+                limits.max_receipt_key_bytes,"search receipt keys")?;
+            if let Some(path)=&hit.path{
+                charge_receipt(&mut path_edges,path.edges.len(),limits.max_path_edges,"search receipt paths")?;
+                charge_receipt(&mut key_bytes,path.seed.key.name.len(),limits.max_receipt_key_bytes,"search receipt keys")?;
+                for edge in &path.edges{
+                    for key in [&edge.revision.key,&edge.parent,&edge.relation.key]{
+                        charge_receipt(&mut key_bytes,key.name.len(),limits.max_receipt_key_bytes,"search receipt keys")?;
+                    }
+                }
+            }
+            if let Some(old)=candidates.get(&hit.revision.key){
+                if old.revision!=hit.revision{
+                    return Err(CognitiveError::StaleRevision(hit.revision.key.clone()).into());
+                }
+                continue;
+            }
+            if candidates.len()>=cap{return Err(SearchCompileError::Limit("combined candidates"));}
+            let criticality=if hit.matched_terms>0||hit.explicit_seed{Criticality::C2}else{Criticality::C3};
+            let relevance=u32::MAX.saturating_sub(u32::try_from(rank).unwrap_or(u32::MAX));
+            candidates.insert(hit.revision.key.clone(),CognitiveCandidate{
+                revision:hit.revision.clone(),criticality,relevance,
+            });
+        }
+        let candidates:Vec<_>=candidates.into_values().collect();
+        let cognitive=store.plan_cognitive_context(self.at,profile,&candidates,known,limits.cognitive)?;
+        Ok(SearchCompileResult{search,cognitive,receipt_path_edges:path_edges,receipt_key_bytes:key_bytes})
+    }
+}
+
+#[cfg(test)]
+mod compile_tests{
+    use super::*;
+    fn k(s:&str)->ObjectKey{ObjectKey::new(ObjectKind::Fact,s)}
+    fn caps(bytes:usize)->SearchCompileLimits{
+        SearchCompileLimits{cognitive:CognitiveLimits{plan:ContextPlanLimits::default(),max_expanded_payload_bytes:bytes},
+            max_path_edges:1024,max_receipt_key_bytes:1024*1024}
+    }
+    fn query()->KnowledgeSearchQuery<'static>{
+        KnowledgeSearchQuery{text:"needle",matching:SearchMatch::All,kind:None,seed:None,
+            graph_depth:0,graph_neighbors:0,direction:AssociationDirection::Both,label:None,limit:10}
+    }
+    #[test]
+    fn protected_nonmatches_and_explicit_noise_override_search(){
+        let mut s=VersionStore::new();
+        let at=s.commit("main",s.genesis(),vec![
+            Edit::Put(k("constraint"),b"must".to_vec()),
+            Edit::Put(k("a"),b"needle".to_vec()),
+            Edit::Put(k("b"),b"needle".to_vec())],"facts").unwrap();
+        let index=s.knowledge_search_index(at,KnowledgeSearchLimits::default()).unwrap();
+        let explicit=[
+            CognitiveCandidate{revision:s.revision(at,&k("constraint")).unwrap(),criticality:Criticality::C0,relevance:0},
+            CognitiveCandidate{revision:s.revision(at,&k("a")).unwrap(),criticality:Criticality::C5,relevance:u32::MAX},
+        ];
+        let result=index.compile_context(&s,query(),None,"worker",&explicit,&BTreeSet::new(),caps(10)).unwrap();
+        assert_eq!(result.search.hits.len(),2);
+        assert_eq!(result.cognitive.plan.package.manifest().roots(),&BTreeSet::from([k("constraint"),k("b")]));
+        assert!(result.cognitive.receipt.iter().any(|r|r.candidate.revision.key==k("a")&&r.disposition==CognitiveDisposition::Noise));
+        assert!(index.compile_context(&s,query(),None,"worker",&explicit,&BTreeSet::new(),caps(3)).is_err());
+    }
+    #[test]
+    fn historical_path_handles_survive_budget_folding(){
+        let mut s=VersionStore::new();
+        let at=s.commit("main",s.genesis(),vec![Edit::Put(k("a"),b"needle".to_vec()),
+            Edit::Put(k("b"),b"other".to_vec())],"facts").unwrap();
+        let a=Association{source:s.revision(at,&k("a")).unwrap(),target:s.revision(at,&k("b")).unwrap(),label:"related".into()};
+        let head=s.write_association("main",at,&a,AssociationLimits::default()).unwrap().commit;
+        let l=KnowledgeSearchLimits::default();
+        let index=s.knowledge_search_index(head,l).unwrap();
+        let associations=s.association_index(head,l.association).unwrap();
+        let q=||KnowledgeSearchQuery{graph_depth:1,graph_neighbors:10,..query()};
+        let result=index.compile_context(&s,q(),Some(&associations),"worker",&[],&BTreeSet::new(),caps(6)).unwrap();
+        assert_eq!(result.receipt_path_edges,1);
+        assert_eq!(result.cognitive.plan.package.manifest().roots(),&BTreeSet::from([k("a")]));
+        let path=result.search.hits[1].path.as_ref().unwrap();
+        let relation=&path.edges[0].relation;
+        assert_eq!(&s.revision(head,&relation.key).unwrap(),relation);
+        let mut tight=caps(6);tight.max_path_edges=0;
+        assert!(matches!(index.compile_context(&s,q(),Some(&associations),"worker",&[],&BTreeSet::new(),tight),
+            Err(SearchCompileError::Limit(_))));
+        assert_eq!(s.head("main").unwrap(),head);
+    }
+}
