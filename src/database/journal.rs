@@ -781,6 +781,78 @@ mod tests {
         assert_eq!(rows,vec![vec![Value::Integer(2)],vec![Value::Integer(1)]]);
     }
     #[test]
+    fn promoted_merge_volatile_source_is_never_reexecuted_in_recovery(){
+        let temp=Temp::new();let path=temp.path();
+        let expected;
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,v DOUBLE)").unwrap();
+            db.execute("CREATE TABLE s(id BIGINT)").unwrap();
+            db.execute("INSERT INTO s VALUES (1),(2)").unwrap();
+            db.execute("BEGIN").unwrap();
+            db.execute("SELECT setseed(0.25)").unwrap();
+            db.execute("MERGE INTO t USING (SELECT id,random() AS v FROM s) q ON t.id=q.id WHEN NOT MATCHED THEN INSERT").unwrap();
+            expected=db.execute("SELECT * FROM t ORDER BY id").unwrap();
+            db.execute("SELECT setseed(0.75)").unwrap();
+            db.execute("COMMIT").unwrap();
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(db.execute("SELECT * FROM t ORDER BY id").unwrap(),expected);
+    }
+    #[test]
+    fn promoted_merge_rejected_physical_admission_preserves_begin_backup(){
+        let temp=Temp::new();let path=temp.path();
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(id BIGINT,v BIGINT)").unwrap();
+            db.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+            db.execute("INSERT INTO s VALUES (1,10)").unwrap();
+            db.execute("BEGIN").unwrap();
+            db.execute("MERGE INTO t USING (SELECT id,v FROM s) q ON t.id=q.id WHEN NOT MATCHED THEN INSERT").unwrap();
+            let seq=db.meta.sequence;
+            let limits=db.db.limits;
+            // Deliberately tighten the encoding admission limit after
+            // staging: this fails before a WAL append, not after fsync.
+            db.db.limits.max_tables=1;
+            assert!(db.execute("COMMIT").is_err());
+            assert!(!db.poisoned);
+            assert!(matches!(db.pending.as_ref(),Some(PendingTransaction::Physical)));
+            assert!(db.db.in_transaction());
+            assert_eq!(db.meta.sequence,seq);
+            db.db.limits=limits;
+            assert_eq!(count(&mut db),1);
+            db.execute("ROLLBACK").unwrap();
+            assert_eq!(count(&mut db),0);
+            assert!(db.execute("SELECT * FROM s").is_ok());
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),0);
+    }
+    #[test]
+    fn failed_or_noop_derived_merge_preserves_ordinary_sql_batch(){
+        let temp=Temp::new();let path=temp.path();
+        {
+            let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+            db.execute("CREATE TABLE t(id BIGINT PRIMARY KEY,v BIGINT)").unwrap();
+            db.execute("CREATE TABLE s(id BIGINT,v BIGINT)").unwrap();
+            db.execute("BEGIN").unwrap();
+            db.execute("INSERT INTO t VALUES (1,10)").unwrap();
+            db.execute("INSERT INTO s VALUES (1,11),(1,12)").unwrap();
+            let before=match db.pending.as_ref().unwrap(){
+                PendingTransaction::Sql(bytes)=>bytes.clone(),_=>panic!("SQL batch"),
+            };
+            assert!(db.execute("MERGE INTO t USING (SELECT id,v FROM s) q ON t.id=q.id WHEN MATCHED THEN UPDATE").is_err());
+            db.execute("MERGE INTO t USING (SELECT id,v FROM s) q ON t.id=q.id WHEN MATCHED THEN DO NOTHING").unwrap();
+            assert!(matches!(db.pending.as_ref(),Some(PendingTransaction::Sql(bytes)) if *bytes==before));
+            db.execute("COMMIT").unwrap();
+            let bytes=fs::read(journal_path(&path)).unwrap();
+            assert!(bytes.windows(BATCH_MAGIC.len()).any(|w|w==BATCH_MAGIC));
+            assert!(!bytes.windows(mvcc_wal::MAGIC.len()).any(|w|w==mvcc_wal::MAGIC));
+        }
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db),1);
+    }
+    #[test]
     fn promoted_merge_commit_includes_preceding_and_following_sql(){
         let temp=Temp::new();let path=temp.path();
         let seq;let expected;
