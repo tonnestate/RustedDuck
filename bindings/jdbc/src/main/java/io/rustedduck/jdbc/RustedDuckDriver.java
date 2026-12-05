@@ -143,13 +143,17 @@ public final class RustedDuckDriver implements Driver {
                 case "getWarnings":return null;
                 case "clearWarnings":return null;
                 case "getNetworkTimeout":return 0;
+                case "getMetaData":return proxy(DatabaseMetaData.class,new DbMeta(this));
                 default:throw unsupported("Connection."+n);
             }
         }
     }
     static final class Stmt extends Handler {
         final Conn conn;final long prepared;final int parameterCount;Statement proxy;
+        static final int MAX_BATCH_ITEMS=4096;
+        static final long MAX_BATCH_BYTES=16L*1024*1024;
         final List<Object> batch=new ArrayList<>();final Param[] bindings;
+        long batchBytes=0;
         boolean closed=false,closeOnCompletion=false;Result current;long update=-1;
         int fetchSize=0;long maxRows=0;
         Stmt(Conn c,long p,int count){conn=c;prepared=p;parameterCount=count;bindings=new Param[count];}
@@ -159,21 +163,40 @@ public final class RustedDuckDriver implements Driver {
             if(closed)return;closed=true;SQLException failure=null;
             try{clearResult();}catch(SQLException e){failure=e;}
             try{if(prepared!=0)Native.call(6,prepared);}catch(SQLException e){if(failure==null)failure=e;else failure.addSuppressed(e);}
-            batch.clear();conn.statements.remove(this);if(failure!=null)throw failure;
+            batch.clear();batchBytes=0;conn.statements.remove(this);if(failure!=null)throw failure;
         }
         void requirePrepared()throws SQLException{if(prepared==0)throw invalid("not a prepared statement");}
+        static long parameterBytes(Param[] values,boolean complete)throws SQLException{
+            long bytes=0;
+            for(int i=0;i<values.length;i++){
+                Param p=values[i];
+                if(p==null){if(complete)throw invalid("unbound parameter "+(i+1));continue;}
+                bytes+=Math.max(128L,2L*p.bytes.length+2);
+                if(bytes>1_048_576)throw invalid("bound parameter byte limit");
+            }
+            return bytes;
+        }
         void bindAll(Param[] values)throws SQLException{
+            parameterBytes(values,true);
             Native.call(9,prepared);
             for(int i=0;i<values.length;i++){
-                Param p=values[i];if(p==null)throw invalid("unbound parameter "+(i+1));
+                Param p=values[i];
                 Native.call(8,prepared,i+1,p.kind,p.bytes);
             }
         }
+        void addBatchItem(Object value,long bytes)throws SQLException{
+            if(batch.size()>=MAX_BATCH_ITEMS||bytes>MAX_BATCH_BYTES-batchBytes)
+                throw invalid("JDBC batch resource limit");
+            batch.add(value);batchBytes+=bytes;
+        }
         boolean execute(String sql,Param[] values)throws SQLException{
-            clearResult();conn.beforeExecute();
-            long handle;
-            if(prepared!=0){if(sql!=null)throw invalid("SQL text not allowed on PreparedStatement");bindAll(values);handle=Native.handle(10,prepared,Native.EMPTY);}
-            else{if(sql==null)throw invalid("SQL text required");handle=Native.handle(4,conn.id,Native.utf8(sql));}
+            clearResult();
+            if(prepared!=0){
+                if(sql!=null)throw invalid("SQL text not allowed on PreparedStatement");
+                bindAll(values);
+            }else if(sql==null)throw invalid("SQL text required");
+            conn.beforeExecute();
+            long handle=prepared!=0?Native.handle(10,prepared,Native.EMPTY):Native.handle(4,conn.id,Native.utf8(sql));
             try{
                 ByteBuffer info=Native.read(Native.call(12,handle));int kind=info.getInt();
                 long rows=info.getLong(),cols=info.getLong(),affected=info.getLong();
@@ -184,7 +207,9 @@ public final class RustedDuckDriver implements Driver {
             }catch(SQLException|RuntimeException e){try{Native.call(11,handle);}catch(SQLException x){e.addSuppressed(x);}throw e;}
         }
         void set(int index,Param value)throws SQLException{
-            requirePrepared();if(index<1||index>bindings.length)throw invalid("parameter index out of range");bindings[index-1]=value;
+            requirePrepared();if(index<1||index>bindings.length)throw invalid("parameter index out of range");
+            Param previous=bindings[index-1];bindings[index-1]=value;
+            try{parameterBytes(bindings,false);}catch(SQLException e){bindings[index-1]=previous;throw e;}
         }
         @Override Object dispatch(String n,Object[] a)throws SQLException{
             synchronized(conn){
@@ -218,9 +243,14 @@ public final class RustedDuckDriver implements Driver {
                         set((Integer)a[0],Param.of(a[1]));return null;
                     case "getParameterMetaData":requirePrepared();return proxy(ParameterMetaData.class,new Params(parameterCount));
                     case "addBatch":
-                        if(prepared!=0){if(a.length!=0)throw invalid("prepared batch takes no SQL");batch.add(bindings.clone());}
-                        else{if(a.length!=1)throw invalid("SQL batch item required");batch.add(a[0]);}return null;
-                    case "clearBatch":batch.clear();return null;
+                        if(prepared!=0){
+                            if(a.length!=0)throw invalid("prepared batch takes no SQL");
+                            addBatchItem(bindings.clone(),parameterBytes(bindings,true));
+                        }else{
+                            if(a.length!=1)throw invalid("SQL batch item required");
+                            String sql=(String)a[0];addBatchItem(sql,2L*sql.length()+64);
+                        }return null;
+                    case "clearBatch":batch.clear();batchBytes=0;return null;
                     case "executeBatch":case "executeLargeBatch":{
                         long[] counts=new long[batch.size()];int i=0;
                         try{
@@ -230,7 +260,7 @@ public final class RustedDuckDriver implements Driver {
                                 counts[i++]=update;
                             }
                         }catch(SQLException e){throw new BatchUpdateException(e.getMessage(),e.getSQLState(),e.getErrorCode(),Arrays.copyOf(counts,i),e);}
-                        finally{batch.clear();}
+                        finally{batch.clear();batchBytes=0;}
                         if(n.equals("executeLargeBatch"))return counts;
                         int[] small=new int[counts.length];for(int j=0;j<small.length;j++)small[j]=narrow(counts[j]);return small;
                     }
@@ -485,6 +515,41 @@ public final class RustedDuckDriver implements Driver {
                 case "getSchemaName","getTableName","getCatalogName"->"";
                 case "getColumnDisplaySize"->0;default->throw unsupported("ResultSetMetaData."+n);
             };
+        }
+    }
+    // Report implemented capabilities only. Do not fabricate catalog
+    // listings: JDBC table/schema discovery needs native catalog APIs.
+    static final class DbMeta extends Handler {
+        final Conn conn;DbMeta(Conn c){conn=c;}
+        @Override Object dispatch(String n,Object[] a)throws SQLException{
+            synchronized(conn){
+                conn.check();
+                return switch(n){
+                    case "getConnection"->conn.proxy;case "getURL"->conn.url;
+                    case "getDriverName"->"RustedDuck JDBC";case "getDriverVersion"->"0.1.0";
+                    case "getDriverMajorVersion"->0;case "getDriverMinorVersion"->1;
+                    case "getDatabaseProductName"->"RustedDuck";case "getDatabaseProductVersion"->"0.1.0";
+                    case "getDatabaseMajorVersion"->0;case "getDatabaseMinorVersion"->1;
+                    case "getDefaultTransactionIsolation"->Connection.TRANSACTION_REPEATABLE_READ;
+                    case "supportsTransactionIsolationLevel"->(Integer)a[0]==Connection.TRANSACTION_REPEATABLE_READ;
+                    case "supportsTransactions","supportsBatchUpdates","supportsDataDefinitionAndDataManipulationTransactions"->true;
+                    case "dataDefinitionCausesTransactionCommit","dataDefinitionIgnoredInTransactions",
+                        "supportsDataManipulationTransactionsOnly","supportsSavepoints","supportsStoredProcedures",
+                        "supportsGetGeneratedKeys","supportsMultipleResultSets","supportsNamedParameters",
+                        "supportsStatementPooling","supportsMultipleOpenResults","supportsResultSetConcurrency"->{
+                            if(n.equals("supportsResultSetConcurrency"))
+                                yield (Integer)a[0]==ResultSet.TYPE_FORWARD_ONLY&&(Integer)a[1]==ResultSet.CONCUR_READ_ONLY;
+                            yield false;
+                        }
+                    case "supportsResultSetType"->(Integer)a[0]==ResultSet.TYPE_FORWARD_ONLY;
+                    case "supportsResultSetHoldability"->(Integer)a[0]==ResultSet.HOLD_CURSORS_OVER_COMMIT;
+                    case "getResultSetHoldability"->ResultSet.HOLD_CURSORS_OVER_COMMIT;
+                    case "isReadOnly"->false;
+                    case "getIdentifierQuoteString"->"\"";
+                    case "getSearchStringEscape"->"\\";
+                    default->throw unsupported("DatabaseMetaData."+n);
+                };
+            }
         }
     }
     static final class Params extends Handler {

@@ -44,10 +44,31 @@ are CalendarInterval, list outputs Object[], MAP and nested outputs are
 logical text. SQL NULL is distinct from empty string/binary.
 
 Unsupported features fail explicitly via SQLFeatureNotSupportedException.
-DatabaseMetaData, generated keys, callable statements, savepoints, scrollable
+Catalog-listing DatabaseMetaData methods, generated keys, callable statements, savepoints, scrollable
 or updatable cursors, JDBC SQL Array/Blob objects, timeout/cancellation,
 origin and precise parameter-type metadata, fine-grained SQLState mapping,
 cross-platform library bundling and full JDBC/DuckDB driver parity remain
 open. jdbcCompliant() deliberately returns false. JNI errors currently
 surface as SQLException. Source-level native tests are included, but
 native compilation and Java integration execution are not claimed.
+
+
+## Resource limits and smoke test
+
+Java-side prepared bindings are bounded to 1 MiB, and JDBC batches to
+4096 items and 16 MiB of estimated retained parameter/SQL payload.
+Binding admission happens before starting a new implicit transaction.
+DatabaseMetaData exposes the implemented driver and transaction
+capabilities; schema/table/column listing awaits native catalog APIs.
+
+After building the JNI library and Maven JAR, execute the standalone
+integration fixture (Maven compiles test sources but does not run this
+main class automatically):
+
+    java -Djava.library.path=target/release -cp target/classes:target/test-classes io.rustedduck.jdbc.JdbcSmoke
+
+Optionally supply a fresh persistent database filename on Unix to test
+two connections' snapshot visibility. The fixture leaves that file in
+place. The fixture covers parameter binding, batch execution, empty
+result metadata, NULL, exact decimals, rollback and unsupported methods.
+This command has not been executed in the development session.
