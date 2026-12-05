@@ -155,6 +155,8 @@ pub struct ReachStats{
     pub quotient_residual_basis_reused:usize,
     pub quotient_residual_columns_reused:usize,
     pub quotient_residual_target_reductions:usize,
+    pub quotient_residual_target_hits:usize,
+    pub quotient_residual_target_entries:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
