@@ -2520,6 +2520,10 @@ pub struct SymbolicQuadraticStats{
     pub nonlinear_trials:usize,
     pub nonlinear_work:usize,
     pub branch_nonlinear_eliminations:usize,
+    pub feedback_checks:usize,
+    pub feedback_branches:usize,
+    pub feedback_work:usize,
+    pub monomial_pin_rows:usize,
     pub unsupported_factors:usize,
     pub affine_eliminations:usize,
     pub polynomial_xors:usize,
@@ -2962,6 +2966,141 @@ fn phase_removed_dimensions(stats:&SymbolicQuadraticStats)->Result<usize,Gf2Erro
         .ok_or(Gf2Error::StateBudget)
 }
 
+
+/// Select at most one explicit definition x=P from each row, and
+/// at most one definition per output. A selected definition contains
+/// x only as its isolated linear term. Edges connect its output to
+/// other selected outputs used in its right-hand side. This graph
+/// is only a branching heuristic: no equation is dropped on account
+/// of the selected graph, even if it is cyclic or has unmatched rows.
+///
+/// Peel sinks using reverse edges. Every remaining vertex has a
+/// dependency on another remaining vertex. Following one such edge
+/// per step must repeat a vertex; the repeated vertex lies on an
+/// actual directed cycle of the selected definitions. A cut need
+/// not be a minimum feedback vertex set.
+fn feedback_phase_pivot<'a>(rows:impl IntoIterator<Item=&'a SparsePhase>,
+    m:&mut TransferMeter)->Result<Option<usize>,Gf2Error>
+{
+    let mut definitions=BTreeMap::<usize,BTreeSet<usize>>::new();
+    for row in rows{
+        m.work(1)?;
+        let mut nonlinear=BTreeSet::<usize>::new();
+        let mut all=BTreeSet::<usize>::new();
+        for &term in row{
+            m.work(1)?;
+            visit_phase_variables(term,|v,linear|{
+                m.work(1)?;
+                all.insert(v);
+                if !linear{nonlinear.insert(v);}
+                Ok(())
+            })?;
+        }
+        let mut output=None;
+        for &term in row{
+            m.work(1)?;
+            if let PhaseTerm::Linear(v)=term{
+                if !nonlinear.contains(&v)&&!definitions.contains_key(&v){
+                    output=Some(v);break;
+                }
+            }
+        }
+        if let Some(v)=output{
+            all.remove(&v);
+            definitions.insert(v,all);
+        }
+    }
+    let mut parents=BTreeMap::<usize,Vec<usize>>::new();
+    let mut degree=BTreeMap::<usize,usize>::new();
+    let mut ready=BTreeSet::<usize>::new();
+    for (&v,deps) in &definitions{
+        m.work(1)?;
+        let mut n=0usize;
+        for &x in deps{
+            m.work(1)?;
+            if definitions.contains_key(&x){
+                n=n.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+                parents.entry(x).or_default().push(v);
+            }
+        }
+        degree.insert(v,n);
+        if n==0{ready.insert(v);}
+    }
+    while let Some(v)=ready.pop_first(){
+        m.work(1)?;
+        if degree.remove(&v)!=Some(0){return Err(Gf2Error::NonIntegral);}
+        if let Some(list)=parents.remove(&v){
+            for p in list{
+                m.work(1)?;
+                let n=degree.get_mut(&p).ok_or(Gf2Error::NonIntegral)?;
+                *n=n.checked_sub(1).ok_or(Gf2Error::NonIntegral)?;
+                if *n==0{ready.insert(p);}
+            }
+        }
+    }
+    let Some((&start,_))=degree.first_key_value()else{return Ok(None);};
+    let mut seen=BTreeSet::<usize>::new();
+    let mut current=start;
+    loop{
+        m.work(1)?;
+        if !seen.insert(current){return Ok(Some(current));}
+        let mut next=None;
+        for &v in definitions.get(&current).ok_or(Gf2Error::NonIntegral)?{
+            m.work(1)?;
+            if degree.contains_key(&v){next=Some(v);break;}
+        }
+        current=next.ok_or(Gf2Error::NonIntegral)?;
+    }
+}
+
+/// Discovery is optional and charged even on decline. In particular
+/// a wide acyclic graph must not exhaust the residual solver's
+/// entire allowance just to establish that no selected cycle exists.
+fn try_feedback_phase_pivot<'a>(rows:impl IntoIterator<Item=&'a SparsePhase>,
+    stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter)->Result<Option<usize>,Gf2Error>
+{
+    let allowance=(m.budget.work.saturating_sub(m.stats.work)/8).min(65_536);
+    if allowance==0{return Ok(None);}
+    stats.feedback_checks=stats.feedback_checks.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+    let mut trial=TransferMeter{
+        budget:PairwiseTransferBudget{work:allowance,..m.budget},
+        stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None,
+    };
+    let result=feedback_phase_pivot(rows,&mut trial);
+    let charged=trial.stats.work.min(allowance);
+    stats.feedback_work=stats.feedback_work.checked_add(charged).ok_or(Gf2Error::StateBudget)?;
+    m.work(charged)?;
+    match result{
+        Ok(pivot)=>Ok(pivot),
+        Err(Gf2Error::StateBudget)=>Ok(None),
+        Err(e)=>Err(e),
+    }
+}
+
+/// The Boolean equation 1+prod(x_i)=0 is equivalent to x_i=1
+/// for every participating coordinate. No branching or division
+/// is needed. This is especially useful on the true side of a
+/// feedback cut through a cycle of conditional definitions.
+fn unit_monomial_phase(basis:&BTreeMap<PhaseTerm,SparsePhase>,m:&mut TransferMeter)
+    ->Result<Option<(PhaseTerm,Vec<SparsePhase>)>,Gf2Error>
+{
+    for (&key,row) in basis{
+        m.work(1)?;
+        if row.len()!=2||!row.contains(&PhaseTerm::Constant){continue;}
+        let vars=match key{
+            PhaseTerm::Pair(a,b)=>vec![a,b],
+            PhaseTerm::Triple(a,b,c)=>vec![a,b,c],
+            _=>continue,
+        };
+        if !row.contains(&key){return Err(Gf2Error::NonIntegral);}
+        m.work(vars.len())?;
+        let pins=vars.into_iter().map(|v|
+            [PhaseTerm::Constant,PhaseTerm::Linear(v)].into_iter().collect()).collect();
+        return Ok(Some((key,pins)));
+    }
+    Ok(None)
+}
+
 fn sparse_phase_fixed_point(mut rows:Vec<SparsePhase>,stats:&mut SymbolicQuadraticStats,
     private:bool,m:&mut TransferMeter)->Result<Option<Vec<SparsePhase>>,Gf2Error>
 {
@@ -2974,6 +3113,14 @@ fn sparse_phase_fixed_point(mut rows:Vec<SparsePhase>,stats:&mut SymbolicQuadrat
         });
         let Some(pivot)=pivot else{
             if private{
+                if let Some((key,mut pins))=unit_monomial_phase(&basis,m)?{
+                    basis.remove(&key).ok_or(Gf2Error::NonIntegral)?;
+                    stats.monomial_pin_rows=stats.monomial_pin_rows.checked_add(1)
+                        .ok_or(Gf2Error::StateBudget)?;
+                    pins.extend(basis.into_values());
+                    rows=pins;
+                    continue;
+                }
                 let peeled=peel_private_phase_chains(&mut basis,m)?;
                 stats.private_incidence_visits=stats.private_incidence_visits
                     .checked_add(peeled.visits).ok_or(Gf2Error::StateBudget)?;
@@ -2991,6 +3138,13 @@ fn sparse_phase_fixed_point(mut rows:Vec<SparsePhase>,stats:&mut SymbolicQuadrat
                 // coefficient elimination is needed merely because
                 // private definition rows were removed.
                 if basis.is_empty(){return Ok(Some(Vec::new()));}
+                // On larger cyclic definition systems retain the
+                // original sparse equations for a feedback cut,
+                // rather than growing their degrees by composition.
+                // This is a strategy choice only: all rows survive.
+                if basis.len()>=4&&try_feedback_phase_pivot(basis.values(),stats,m)?.is_some(){
+                    return Ok(Some(basis.into_values().collect()));
+                }
                 if let Some(rewrite)=try_shared_phase_rewrite(&basis,stats,m)?{
                     stats.nonlinear_eliminations=stats.nonlinear_eliminations.checked_add(1)
                         .ok_or(Gf2Error::StateBudget)?;
@@ -3129,13 +3283,23 @@ fn count_sparse_residual(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:us
             }
         }
     }
-    if let Some((&pivot,_))=frequency.iter().max_by_key(|(x,n)|(**n,std::cmp::Reverse(**x))){
+    let feedback=if cubic&&rows.len()>=4{
+        try_feedback_phase_pivot(rows.iter(),stats,m)?
+    }else{None};
+    let pivot=feedback.or_else(||frequency.iter()
+        .max_by_key(|(x,n)|(**n,std::cmp::Reverse(**x))).map(|(&x,_)|x));
+    if let Some(pivot)=pivot{
         if !cubic{return Ok(None);}
+        if !used.contains(&pivot){return Err(Gf2Error::NonIntegral);}
         if depth>=64{return Err(Gf2Error::StateBudget);}
         let total=stats.branch_states.checked_add(stats.gauss_sums)
             .and_then(|n|n.checked_add(2)).ok_or(Gf2Error::StateBudget)?;
         if total>m.budget.interface_states{return Err(Gf2Error::StateBudget);}
         stats.branch_states+=2;
+        if feedback.is_some(){
+            stats.feedback_branches=stats.feedback_branches.checked_add(1)
+                .ok_or(Gf2Error::StateBudget)?;
+        }
         let free=free.checked_sub(1).ok_or(Gf2Error::NonIntegral)?;
         let mut sum=TransferNatural::ZERO;
         for value in [false,true]{
@@ -3145,8 +3309,16 @@ fn count_sparse_residual(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:us
                 m.work(row.len())?;
                 next.push(substitute_phase_pivot(row.clone(),pivot,&rhs,m)?);
             }
-            let mut local=SymbolicQuadraticStats{coordinate_rank:rank,..Default::default()};
-            let Some(next)=sparse_phase_fixed_point(next,&mut local,true,m)?else{continue;};
+            let mut local=SymbolicQuadraticStats{coordinate_rank:rank.checked_sub(1).ok_or(Gf2Error::NonIntegral)?,..Default::default()};
+            let reduced=sparse_phase_fixed_point(next,&mut local,true,m)?;
+            // Retain discovery telemetry even on contradictory branches.
+            stats.feedback_checks=stats.feedback_checks.checked_add(local.feedback_checks)
+                .ok_or(Gf2Error::StateBudget)?;
+            stats.feedback_work=stats.feedback_work.checked_add(local.feedback_work)
+                .ok_or(Gf2Error::StateBudget)?;
+            stats.monomial_pin_rows=stats.monomial_pin_rows.checked_add(local.monomial_pin_rows)
+                .ok_or(Gf2Error::StateBudget)?;
+            let Some(next)=reduced else{continue;};
             stats.polynomial_xors=stats.polynomial_xors.checked_add(local.polynomial_xors)
                 .ok_or(Gf2Error::StateBudget)?;
             stats.nonlinear_trials=stats.nonlinear_trials.checked_add(local.nonlinear_trials)
@@ -4833,5 +5005,89 @@ mod tests{
             stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
         assert!(matches!(peel_private_phase_chains(&mut basis,&mut m),Err(Gf2Error::StateBudget)));
         assert_eq!(basis,expected);
+    }
+
+    #[test]
+    fn feedback_cut_contracts_long_conditional_cycle_without_gauss_expansion(){
+        let n=70usize;
+        // x_i = a_i*x_(i+1). For arbitrary a, all x=0 works.
+        // The only nonzero x solution is all x=1, requiring all a=1.
+        let forms:Vec<_>=(0..n).map(|i|
+            [v(2*n,&[i]),v(2*n,&[n+i]),v(2*n,&[(i+1)%n])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,0,1,0,1,0,0,1]}).collect();
+        let got=contract_symbolic_cubic_transfer(2*n,&blocks,PairwiseTransferBudget{
+            interface_states:2,..transfer_budget()}).unwrap().unwrap();
+        assert_eq!(got.value,(1u128<<n)+1);
+        assert_eq!(got.stats.coordinate_rank,2*n);
+        assert_eq!(got.stats.feedback_branches,1);
+        assert_eq!(got.stats.branch_states,2);
+        assert_eq!(got.stats.gauss_sums,0);
+        assert!(got.stats.monomial_pin_rows>=1);
+    }
+
+    #[test]
+    fn feedback_discovery_returns_a_real_cycle_vertex_not_a_feeding_tail(){
+        // x0 -> x1 -> x2 -> x1, and x3 -> x4 is acyclic.
+        let rows:Vec<SparsePhase>=vec![
+            [PhaseTerm::Linear(0),PhaseTerm::Pair(1,5)].into_iter().collect(),
+            [PhaseTerm::Linear(1),PhaseTerm::Pair(2,5)].into_iter().collect(),
+            [PhaseTerm::Linear(2),PhaseTerm::Pair(1,6)].into_iter().collect(),
+            [PhaseTerm::Linear(3),PhaseTerm::Pair(4,5)].into_iter().collect(),
+        ];
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let got=feedback_phase_pivot(rows.iter(),&mut m).unwrap();
+        assert!(matches!(got,Some(1|2)));
+        let acyclic:Vec<SparsePhase>=vec![
+            [PhaseTerm::Linear(0),PhaseTerm::Pair(1,5)].into_iter().collect(),
+            [PhaseTerm::Linear(1),PhaseTerm::Pair(2,5)].into_iter().collect(),
+        ];
+        assert_eq!(feedback_phase_pivot(acyclic.iter(),&mut m).unwrap(),None);
+    }
+
+    #[test]
+    fn monomial_one_is_equivalent_to_all_coordinate_pins(){
+        let f=[v(5,&[0]),v(5,&[1]),v(5,&[2])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[0,0,0,0,0,0,0,7]}];
+        let got=contract_symbolic_cubic_transfer(5,&blocks,PairwiseTransferBudget{
+            interface_states:0,..transfer_budget()}).unwrap().unwrap();
+        assert_eq!(got.value,28);
+        assert_eq!(got.stats.monomial_pin_rows,1);
+        assert_eq!(got.stats.affine_eliminations,3);
+        assert_eq!(got.stats.gauss_sums+got.stats.branch_states,0);
+    }
+
+    #[test]
+    fn feedback_budget_is_shared_by_both_branches(){
+        let n=4usize;
+        let forms:Vec<_>=(0..n).map(|i|
+            [v(2*n,&[i]),v(2*n,&[n+i]),v(2*n,&[(i+1)%n])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,0,1,0,1,0,0,1]}).collect();
+        assert_eq!(contract_symbolic_cubic_transfer(2*n,&blocks,PairwiseTransferBudget{
+            interface_states:1,..transfer_budget()}),Err(Gf2Error::StateBudget));
+        let got=contract_symbolic_cubic_transfer(2*n,&blocks,PairwiseTransferBudget{
+            interface_states:2,..transfer_budget()}).unwrap().unwrap();
+        assert_eq!(got.value,17);
+        assert_eq!(got.value,dynamic::contract(2*n,&blocks,256).unwrap().value);
+        assert_eq!(got.stats.branch_states,2);
+    }
+
+    #[test]
+    fn feedback_discovery_does_not_remove_unmatched_or_self_referential_equations(){
+        let rows:Vec<SparsePhase>=vec![
+            [PhaseTerm::Linear(0),PhaseTerm::Pair(0,1)].into_iter().collect(),
+            [PhaseTerm::Linear(1),PhaseTerm::Pair(0,2)].into_iter().collect(),
+        ];
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        assert_eq!(feedback_phase_pivot(rows.iter(),&mut m).unwrap(),None);
+        let mut stats=SymbolicQuadraticStats{coordinate_rank:3,..Default::default()};
+        let mut m=TransferMeter{budget:PairwiseTransferBudget{work:8,..transfer_budget()},
+            stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
+        assert_eq!(try_feedback_phase_pivot(rows.iter(),&mut stats,&mut m).unwrap(),None);
+        assert_eq!(stats.feedback_checks,1);
+        assert_eq!(stats.feedback_work,1);
     }
 }
