@@ -459,11 +459,12 @@ impl Part{
         if truncate{
             if matches!(self,Era|Timezone|TimezoneHour|TimezoneMinute|Nanosecond){return None;}
             if ty==LogicalType::Interval{return Some(LogicalType::Interval);}
+            if ty==LogicalType::TimestampTz{return Some(LogicalType::TimestampTz);}
             if !matches!(ty,LogicalType::Date|LogicalType::Timestamp){return None;}
             return Some(LogicalType::Timestamp);
         }
         let supported=match ty{
-            LogicalType::Date|LogicalType::Timestamp|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs=>true,
+            LogicalType::Date|LogicalType::Timestamp|LogicalType::TimestampTz|LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs=>true,
             LogicalType::Time=>clock,
             LogicalType::TimeTz=>clock||zone,
             LogicalType::Interval=>matches!(self,Year|Quarter|Month|Day|Decade|Century|Millennium)||clock,
@@ -511,7 +512,7 @@ impl Part{
         use Part::*;
         if self.output_type(ty,truncate).is_none(){return Err("unsupported temporal part".into());}
         let infinite=(ty==LogicalType::Date&&(v==i64::from(i32::MIN)||v==i64::from(i32::MAX)))||
-            (ty.timestamp_units().is_some()&&(v==i64::MIN||v==i64::MAX));
+            ((ty.timestamp_units().is_some()||ty==LogicalType::TimestampTz)&&(v==i64::MIN||v==i64::MAX));
         if infinite{
             return if truncate{Ok(Some(if v<0{i64::MIN}else{i64::MAX}))}else{Ok(None)};
         }
@@ -519,7 +520,7 @@ impl Part{
         let mut zone_offset=0;
         let (day,time)=match ty{
             LogicalType::Date=>(i32::try_from(v).map_err(|_|"invalid DATE")?,0),
-            LogicalType::Timestamp=>(timestamp_to_date(v),v.rem_euclid(MICROS_PER_DAY)),
+            LogicalType::Timestamp|LogicalType::TimestampTz=>(timestamp_to_date(v),v.rem_euclid(MICROS_PER_DAY)),
             LogicalType::TimestampS|LogicalType::TimestampMs|LogicalType::TimestampNs=>{
                 let units=ty.timestamp_units().ok_or("invalid timestamp units")?;
                 let day_units=86_400*units;
@@ -614,7 +615,7 @@ impl Part{
     pub(crate) fn supports_difference(self,ty:LogicalType,_complete:bool)->bool{
         if matches!(self,Self::Nanosecond|Self::Era|Self::Timezone|Self::TimezoneHour|Self::TimezoneMinute){return false;}
         if ty==LogicalType::Time{return self.clock_unit().is_some();}
-        matches!(ty,LogicalType::Date|LogicalType::Timestamp)
+        matches!(ty,LogicalType::Date|LogicalType::Timestamp|LogicalType::TimestampTz)
     }
     /// Difference of calendar coordinates vs complete elapsed units.
     /// i128 intermediates cover the full admitted DATE domain.
@@ -623,7 +624,7 @@ impl Part{
         if !self.supports_difference(ty,complete){return Err("unsupported temporal difference".into());}
         let infinity=|v:i64|match ty{
             LogicalType::Date=>v==i64::from(i32::MIN)||v==i64::from(i32::MAX),
-            LogicalType::Timestamp=>v==i64::MIN||v==i64::MAX,
+            LogicalType::Timestamp|LogicalType::TimestampTz=>v==i64::MIN||v==i64::MAX,
             _=>false,
         };
         if infinity(start)||infinity(end){return Ok(None);}
@@ -693,7 +694,7 @@ mod difference_tests{
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum CalendarCall{MakeDate,MakeTime,MakeTimestamp,MakeTimestampMs,MakeTimestampNs,LastDay,Epoch,EpochMs,EpochUs,EpochNs,Julian,DayName,MonthName,DynamicPart,DynamicTrunc,DynamicDiff,DynamicSub,ToInterval(Part),ToTimestamp,NormalizedInterval,TimeBucket}
+pub(crate) enum CalendarCall{MakeDate,MakeTime,MakeTimestamp,MakeTimestampMs,MakeTimestampNs,LastDay,Epoch,EpochMs,EpochUs,EpochNs,Julian,DayName,MonthName,DynamicPart,DynamicTrunc,DynamicDiff,DynamicSub,ToInterval(Part),ToTimestamp,NormalizedInterval,TimeBucket,MakeTimestampTz,TimezoneConvert}
 impl CalendarCall{
     pub(crate) fn parse(s:&str)->Option<Self>{
         use CalendarCall::*;
@@ -708,7 +709,7 @@ impl CalendarCall{
             "to_hours"=>ToInterval(Part::Hour),"to_minutes"=>ToInterval(Part::Minute),
             "to_seconds"=>ToInterval(Part::Second),"to_milliseconds"=>ToInterval(Part::Millisecond),
             "to_microseconds"=>ToInterval(Part::Microsecond),
-            "to_timestamp"=>ToTimestamp,"normalized_interval"=>NormalizedInterval,"time_bucket"=>TimeBucket,
+            "to_timestamp"=>ToTimestamp,"normalized_interval"=>NormalizedInterval,"time_bucket"=>TimeBucket,"make_timestamptz"=>MakeTimestampTz,
             "last_day"=>LastDay,"epoch"=>Epoch,"epoch_ms"=>EpochMs,"epoch_us"=>EpochUs,"epoch_ns"=>EpochNs,
             _=>return None,
         })
@@ -726,24 +727,25 @@ impl CalendarCall{
                 Part::Week=>"to_weeks",Part::Day=>"to_days",Part::Hour=>"to_hours",Part::Minute=>"to_minutes",
                 Part::Second=>"to_seconds",Part::Millisecond=>"to_milliseconds",Part::Microsecond=>"to_microseconds",
                 _=>"unsupported_interval_unit",
-            },ToTimestamp=>"to_timestamp",NormalizedInterval=>"normalized_interval",TimeBucket=>"time_bucket"}
+            },ToTimestamp=>"to_timestamp",NormalizedInterval=>"normalized_interval",TimeBucket=>"time_bucket",MakeTimestampTz=>"make_timestamptz",TimezoneConvert=>"timezone"}
     }
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         use CalendarCall::*;
-        match self{MakeDate|MakeTime|DynamicDiff|DynamicSub=>n==3,DynamicPart|DynamicTrunc=>n==2,TimeBucket=>n==2||n==3,MakeTimestamp=>n==1||n==6,_=>n==1}
+        match self{MakeDate|MakeTime|DynamicDiff|DynamicSub=>n==3,DynamicPart|DynamicTrunc=>n==2,TimeBucket=>n==2||n==3,TimezoneConvert=>n==2,MakeTimestampTz=>n==1||n==6||n==7,MakeTimestamp=>n==1||n==6,_=>n==1}
     }
     pub(crate) fn is_dynamic(self)->bool{matches!(self,Self::DynamicPart|Self::DynamicTrunc|Self::DynamicDiff|Self::DynamicSub)}
-    pub(crate) fn is_constructor(self)->bool{matches!(self,Self::MakeDate|Self::MakeTime|Self::MakeTimestamp|Self::MakeTimestampMs|Self::MakeTimestampNs)}
-    pub(crate) fn has_seconds(self,n:usize)->bool{self==Self::MakeTime||(self==Self::MakeTimestamp&&n==6)}
+    pub(crate) fn is_constructor(self)->bool{matches!(self,Self::MakeDate|Self::MakeTime|Self::MakeTimestamp|Self::MakeTimestampMs|Self::MakeTimestampNs|Self::MakeTimestampTz)}
+    pub(crate) fn has_seconds(self,n:usize)->bool{self==Self::MakeTime||(matches!(self,Self::MakeTimestamp|Self::MakeTimestampTz)&&n==6)}
     pub(crate) fn result_type(self)->LogicalType{
         use CalendarCall::*;
         match self{MakeDate|LastDay=>LogicalType::Date,MakeTime=>LogicalType::Time,MakeTimestamp|MakeTimestampMs=>LogicalType::Timestamp,
             MakeTimestampNs=>LogicalType::TimestampNs,DynamicTrunc=>LogicalType::Timestamp,Epoch|Julian=>LogicalType::Double,
-            ToTimestamp=>LogicalType::TimestampTz,TimeBucket=>LogicalType::Timestamp,ToInterval(_)|NormalizedInterval=>LogicalType::Interval,
+            ToTimestamp|MakeTimestampTz=>LogicalType::TimestampTz,TimeBucket|TimezoneConvert=>LogicalType::Timestamp,ToInterval(_)|NormalizedInterval=>LogicalType::Interval,
             DayName|MonthName=>LogicalType::Varchar,_=>LogicalType::BigInt}
     }
     pub(crate) fn construct(self,ints:&[i64],seconds:Option<f64>)->Result<i64,String>{
         use CalendarCall::*;
+        if self==MakeTimestampTz{return MakeTimestamp.construct(ints,seconds);}
         match (self,ints,seconds){
             (MakeDate,[y,m,d],None)=>make_date_coordinate(*y,*m,*d).map(i64::from),
             (MakeTime,[h,m],Some(s))=>make_time_coordinate(*h,*m,s),
@@ -771,14 +773,14 @@ impl CalendarCall{
         if matches!(self,LastDay|Julian|DayName|MonthName){
             let day=match ty{
                 LogicalType::Date=>i32::try_from(v).map_err(|_|"invalid DATE")?,
-                LogicalType::Timestamp=>timestamp_to_date(v),
+                LogicalType::Timestamp|LogicalType::TimestampTz=>timestamp_to_date(v),
                 _=>return Err("unsupported calendar operand".into()),
             };
             let(y,m,_)=civil_parts(day);
             return match self{
                 LastDay=>make_date_coordinate(y,m,month_days(y,m)).map(|d|Some(i64::from(d))),
                 Julian=>{
-                    let fraction=if ty==LogicalType::Timestamp{v.rem_euclid(MICROS_PER_DAY) as f64/MICROS_PER_DAY as f64}else{0.0};
+                    let fraction=if matches!(ty,LogicalType::Timestamp|LogicalType::TimestampTz){v.rem_euclid(MICROS_PER_DAY) as f64/MICROS_PER_DAY as f64}else{0.0};
                     Ok(Some(crate::numeric::double_key(i64::from(day) as f64+2440588.0+fraction)))
                 }
                 DayName=>Ok(Some((i64::from(day)+4).rem_euclid(7))),
@@ -1222,7 +1224,7 @@ impl BucketWidth{
         }else{Err("TIME_BUCKET requires a positive month-only or day/time interval".into())}
     }
     pub(crate) fn evaluate(self,ty:LogicalType,value:i64,anchor:BucketAnchor)->Result<Option<i64>,String>{
-        if !matches!(ty,LogicalType::Date|LogicalType::Timestamp){return Err("unsupported TIME_BUCKET type".into());}
+        if !matches!(ty,LogicalType::Date|LogicalType::Timestamp|LogicalType::TimestampTz){return Err("unsupported TIME_BUCKET type".into());}
         let infinity=|v:i64|if ty==LogicalType::Date{
             v==i64::from(i32::MIN)||v==i64::from(i32::MAX)
         }else{v==i64::MIN||v==i64::MAX};
@@ -1297,5 +1299,37 @@ mod time_bucket_kernel_tests{
         assert!(BucketWidth::new(Interval{months:1,days:1,micros:0}).is_err());
         assert!(BucketWidth::new(Interval{months:0,days:0,micros:0}).is_err());
         assert!(BucketWidth::new(Interval{months:0,days:-1,micros:0}).is_err());
+    }
+}
+
+ 
+/// The engine currently uses UTC for civil operations on TIMESTAMPTZ.
+/// Refuse zone names that require an IANA transition database.
+pub(crate) fn require_utc_zone(name:&str)->Result<(),String>{
+    if ["UTC","GMT","Etc/UTC","Etc/GMT"].iter().any(|z|name.eq_ignore_ascii_case(z)){
+        Ok(())
+    }else{Err(format!("TIME ZONE {name} requires an IANA time zone database"))}
+}
+#[cfg(test)]
+mod utc_timestamp_function_tests{
+    use super::*;
+    #[test]
+    fn utc_calendar_parts_and_bucket(){
+        let t=parse_timestamp_tz("2024-01-01 01:30:00+02").unwrap();
+        assert_eq!(Part::Year.evaluate(LogicalType::TimestampTz,t,false),Ok(Some(2023)));
+        assert_eq!(Part::Hour.evaluate(LogicalType::TimestampTz,t,false),Ok(Some(23)));
+        assert_eq!(Part::Timezone.evaluate(LogicalType::TimestampTz,t,false),Ok(Some(0)));
+        assert_eq!(Part::Day.evaluate(LogicalType::TimestampTz,i64::MAX,false),Ok(None));
+        let w=BucketWidth::new(Interval{months:0,days:1,micros:0}).unwrap();
+        let d=parse_timestamp("2023-12-31").unwrap();
+        assert_eq!(w.evaluate(LogicalType::TimestampTz,t,BucketAnchor::Default),Ok(Some(d)));
+        assert_eq!(Part::Day.difference(LogicalType::TimestampTz,t,t+3_600_000_000,false),Ok(Some(1)));
+    }
+    #[test]
+    fn constructor_and_zone_validation(){
+        assert_eq!(CalendarCall::MakeTimestampTz.construct(&[-1],None),Ok(-1));
+        assert_eq!(CalendarCall::MakeTimestampTz.construct(&[1970,1,1,0,0],Some(0.25)),Ok(250_000));
+        assert!(require_utc_zone("Etc/UTC").is_ok());
+        assert!(require_utc_zone("Europe/Berlin").is_err());
     }
 }
