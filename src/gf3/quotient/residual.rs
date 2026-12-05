@@ -16,6 +16,43 @@ struct Component{
     // bits follow the stable column order of this component.
     targets:BTreeMap<TritVector,Option<Vec<bool>>>,
     target_bytes:usize,
+    transfer:Vec<(usize,TritVector,TritVector)>,
+    last_reduction:Option<(TritVector,TritVector,TritVector)>,
+    group_states:Vec<Option<GroupState>>,
+}
+#[derive(Clone)]
+struct GroupState{
+    target:TritVector,
+    witness:Option<Vec<bool>>,
+}
+fn reduce_target(mut residual:TritVector,basis:&[(usize,BasisRow)],
+    stats:&mut ReachStats,l:ReachLimits)->Result<(TritVector,TritVector),Gf3Error>{
+    let mut coords=TritVector::ZERO;
+    for &(p,row) in basis{
+        tick(stats,l,1)?;
+        let k=residual.coordinate(p);
+        if k!=0{
+            residual=residual.quotient(row.value,p);
+            coords=coords.add(row.coeff.scaled(k));
+        }
+    }
+    Ok((residual,coords))
+}
+/// Exact linear map v -> (unrepresented residual, basis coordinates).
+/// A unit response is needed only for a covered ambient coordinate.
+fn prepare_transfer(mask:u128,basis:&[(usize,BasisRow)],stats:&mut ReachStats,l:ReachLimits)
+    ->Result<Vec<(usize,TritVector,TritVector)>,Gf3Error>{
+    let cost=(mask.count_ones() as usize).saturating_mul(basis.len().saturating_add(1));
+    if cost>l.max_work.saturating_sub(stats.work)/8{return Ok(Vec::new());}
+    let mut transfer=Vec::new();
+    for p in support_positions(mask){
+        tick(stats,l,1)?;
+        let unit=TritVector{ones:1u128<<p,twos:0};
+        let (residual,coords)=reduce_target(unit,basis,stats,l)?;
+        transfer.push((p,residual,coords));
+    }
+    stats.quotient_delta_transfer_builds+=1;
+    Ok(transfer)
 }
 #[derive(Default)]
 pub(super) struct ResidualPlan{
@@ -68,9 +105,12 @@ impl Component{
         let system=AffineSystem{pivot_columns:pivots,free_columns:free,target:TritVector::ZERO};
         let groups=affine_partition(&system,stats,l)?;
         stats.quotient_residual_basis_builds+=1;
-        let basis=basis.into_iter().enumerate().rev()
+        let basis:Vec<_>=basis.into_iter().enumerate().rev()
             .filter_map(|(p,row)|row.map(|row|(p,row))).collect();
-        Ok(Self{mask,columns,basis,groups,rank,targets:BTreeMap::new(),target_bytes:0})
+        let transfer=prepare_transfer(mask,&basis,stats,l)?;
+        let group_states=vec![None;groups.len()];
+        Ok(Self{mask,columns,basis,groups,rank,targets:BTreeMap::new(),target_bytes:0,
+            transfer,last_reduction:Some((TritVector::ZERO,TritVector::ZERO,TritVector::ZERO)),group_states})
     }
     /// Exact set equality in the receiving slots. A component with
     /// any changed projected column must be rebuilt. No fingerprint
@@ -125,8 +165,21 @@ impl Component{
             target_bytes+=64+count;
             targets.insert(target,bits);
         }
+        // Group variable ordering is preserved by the remap, even
+        // when the component's sorted column order changes.
+        let mut group_states=vec![None;groups.len()];
+        for (next,old) in group_states.iter_mut().zip(&self.group_states){
+            if let Some(old)=old{
+                let count=old.witness.as_ref().map_or(0,Vec::len).saturating_add(1);
+                if count>l.max_work.saturating_sub(stats.work)/8{continue;}
+                tick(stats,l,count)?;*next=Some(old.clone());
+            }
+        }
+        let transfer=if self.transfer.len()<=l.max_work.saturating_sub(stats.work)/8{
+            tick(stats,l,self.transfer.len())?;self.transfer.clone()
+        }else{Vec::new()};
         Ok(Some(Self{mask:self.mask,columns:mapped,basis:self.basis.clone(),groups,rank:self.rank,
-            targets,target_bytes}))
+            targets,target_bytes,transfer,last_reduction:self.last_reduction,group_states}))
     }
 }
 impl Component{
@@ -171,25 +224,87 @@ impl Component{
     }
     fn solve_uncached(&mut self,target:TritVector,selected:&mut [bool],
         stats:&mut ReachStats,l:ReachLimits,cache:&mut NormalCache)->Result<bool,Gf3Error>{
-        let mut residual=target;let mut coords=TritVector::ZERO;
-        for &(p,row) in &self.basis{
-            tick(stats,l,1)?;
-            let k=residual.coordinate(p);
-            if k!=0{
-                residual=residual.quotient(row.value,p);
-                coords=coords.add(row.coeff.scaled(k));
-            }
-        }
+        let (residual,coords)=self.reduce_delta(target,stats,l)?;
         stats.quotient_residual_target_reductions+=1;
         if residual!=TritVector::ZERO{return Ok(false);}
-        for group in &mut self.groups{
+        for (group,state) in self.groups.iter_mut().zip(&mut self.group_states){
             tick(stats,l,group.pivot_columns.len())?;
             let mask=group.pivot_columns.iter().fold(0u128,|m,&(p,_)|m|(1u128<<p));
             group.target=TritVector{ones:coords.ones&mask,twos:coords.twos&mask};
             stats.affine_components+=1;
-            if !cache.solve(group,selected,stats,l,0)?{return Ok(false);}
+            let indices=||group.pivot_columns.iter().map(|&(_,i)|i)
+                .chain(group.free_columns.iter().map(|&(i,_)|i));
+            let count=group.pivot_columns.len()+group.free_columns.len();
+            if let Some(previous)=state{
+                if previous.target==group.target{
+                    stats.quotient_delta_group_hits+=1;
+                    if let Some(bits)=&previous.witness{
+                        if bits.len()!=count{return Err(Gf3Error::Invariant);}
+                        tick(stats,l,count)?;
+                        for (i,&take) in indices().zip(bits){selected[i]=take;}
+                        continue;
+                    }
+                    return Ok(false);
+                }
+            }
+            stats.quotient_delta_group_solves+=1;
+            let ok=cache.solve(group,selected,stats,l,0)?;
+            // One rolling result per group. Resource errors leave the
+            // prior result intact. Positive admission verifies the full
+            // affine equation; final original-coordinate verification
+            // remains mandatory in the caller.
+            if l.max_states>0&&(!ok||count<=16_384)&&
+                count.saturating_mul(2).saturating_add(1)<=l.max_work.saturating_sub(stats.work)/8{
+                let witness=if ok{
+                    tick(stats,l,count.saturating_mul(2).saturating_add(1))?;
+                    let mut sum=TritVector::ZERO;
+                    for &(p,i) in &group.pivot_columns{
+                        if selected[i]{sum.ones|=1u128<<p;}
+                    }
+                    for &(i,v) in &group.free_columns{
+                        if selected[i]{sum=sum.add(v);}
+                    }
+                    if sum!=group.target{return Err(Gf3Error::Invariant);}
+                    Some(indices().map(|i|selected[i]).collect())
+                }else{tick(stats,l,1)?;None};
+                *state=Some(GroupState{target:group.target,witness});
+                stats.quotient_delta_group_entries+=1;
+            }
+            if !ok{return Ok(false);}
         }
         Ok(true)
+    }
+}
+
+impl Component{
+    fn reduce_delta(&mut self,target:TritVector,stats:&mut ReachStats,l:ReachLimits)
+        ->Result<(TritVector,TritVector),Gf3Error>{
+        if let Some((previous,mut residual,mut coords))=self.last_reduction{
+            let delta=target.sub(previous);
+            let changed=support(delta);
+            let count=changed.count_ones() as usize;
+            if count==0{
+                tick(stats,l,1)?;
+                stats.quotient_delta_reductions+=1;
+                return Ok((residual,coords));
+            }
+            if !self.transfer.is_empty()&&count<self.basis.len(){
+                for p in support_positions(changed){
+                    tick(stats,l,1)?;
+                    let i=self.transfer.binary_search_by_key(&p,|&(p,_,_)|p)
+                        .map_err(|_|Gf3Error::Invariant)?;
+                    let (_,r,c)=self.transfer[i];let k=delta.coordinate(p);
+                    residual=residual.add(r.scaled(k));coords=coords.add(c.scaled(k));
+                }
+                stats.quotient_delta_reductions+=1;
+                stats.quotient_delta_coordinates+=count;
+                self.last_reduction=Some((target,residual,coords));
+                return Ok((residual,coords));
+            }
+        }
+        let (residual,coords)=reduce_target(target,&self.basis,stats,l)?;
+        self.last_reduction=Some((target,residual,coords));
+        Ok((residual,coords))
     }
 }
 
