@@ -725,6 +725,67 @@ impl VersionStore{
                     s.changed_snapshot_keys,s.decoded_records,s.affected_keys,s.traversed_edges,s.skipped_snapshot_entries))?;
                 Ok(w.out)
             }
+            "associate_knowledge"|"recall_associations"=>{
+                let write=op=="associate_knowledge";
+                let d=AssociationLimits::default();
+                let l=AssociationLimits{knowledge:limits.context.knowledge,
+                    max_records:d.max_records.min(limits.context.knowledge.max_objects),
+                    max_record_bytes:d.max_record_bytes.min(limits.context.max_logical_payload_bytes),
+                    max_visited:d.max_visited.min(limits.context.max_objects),..d};
+                let map_error=|e:AssociationError|match e{
+                    AssociationError::Version(e)=>MemoryJsonError::Version(e),
+                    AssociationError::Knowledge(e)=>MemoryJsonError::Knowledge(e),
+                    AssociationError::Invalid(s)=>MemoryJsonError::Invalid(s),
+                    AssociationError::Limit(s)=>MemoryJsonError::Limit(s),
+                    AssociationError::StaleRevision(k)=>MemoryJsonError::Reason(ReasonError::StaleRevision(k)),
+                    AssociationError::ReviewRequired(k,s)=>MemoryJsonError::Context(ContextError::ReviewRequired(k,s)),
+                    AssociationError::ForeignSnapshot=>MemoryJsonError::Invalid("foreign association index"),
+                };
+                if write{
+                    f.allow(&["op","branch","expected","source","target","label"])?;
+                    if max<512||limits.max_edits<2{return Err(MemoryJsonError::Limit("association response or edits"));}
+                    let a=Association{source:revision(f.required("source")?)?,
+                        target:revision(f.required("target")?)?,label:f.text("label")?.to_owned()};
+                    let r=self.write_association(f.text("branch")?,f.id("expected")?,&a,l).map_err(map_error)?;
+                    let mut w=Writer::new(max);
+                    w.raw("{\"ok\":true,\"commit\":")?;w.string(&r.commit.0.to_string())?;
+                    w.raw(",\"created\":")?;w.raw(if r.created{"true"}else{"false"})?;
+                    w.raw(",\"relation\":")?;w.revision(&r.relation)?;
+                    w.raw("}")?;Ok(w.out)
+                }else{
+                    f.allow(&["op","at","seed","direction","label","depth","limit"])?;
+                    let at=f.id("at")?;
+                    let seed=key(f.required("seed")?)?;
+                    let direction=match f.text("direction")?{
+                        "outgoing"=>AssociationDirection::Outgoing,
+                        "incoming"=>AssociationDirection::Incoming,
+                        "both"=>AssociationDirection::Both,
+                        _=>return Err(MemoryJsonError::Invalid("association direction")),
+                    };
+                    let label=f.optional("label").map(text).transpose()?;
+                    let depth=commit_id(f.text("depth")?)?.0;
+                    let limit=commit_id(f.text("limit")?)?.0;
+                    let index=self.association_index(at,l).map_err(map_error)?;
+                    let r=index.recall(self,&seed,direction,label,depth,limit).map_err(map_error)?;
+                    let stats=index.stats();
+                    let mut w=Writer::new(max);
+                    w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                    w.raw(",\"seed\":")?;w.revision(&r.seed)?;
+                    w.raw(",\"assurance\":\"declared_associations_only\",\"hits\":[")?;
+                    for (i,h) in r.hits.iter().enumerate(){
+                        if i>0{w.raw(",")?;}
+                        w.raw("{\"revision\":")?;w.revision(&h.revision)?;
+                        w.raw(",\"parent\":")?;w.key(&h.parent)?;
+                        w.raw(",\"relation\":")?;w.revision(&h.relation)?;
+                        w.raw(",\"label\":")?;w.string(&h.label)?;
+                        w.raw(&format!(",\"distance\":{},\"forward\":{}",h.distance,h.forward))?;
+                        w.raw("}")?;
+                    }
+                    w.raw(&format!("],\"active\":{},\"inactive\":{},\"edge_visits\":{}}}",
+                        stats.active,stats.inactive,r.edge_visits))?;
+                    Ok(w.out)
+                }
+            }
             "plan_demanded_graphs"|"refresh_demanded_graphs"=>{
                 let write=op=="refresh_demanded_graphs";
                 if write{f.allow(&["op","branch","expected","baseline","requested","allowed"])?;}
@@ -1794,5 +1855,34 @@ mod demand_protocol_tests{
         assert!(s.execute_memory_json(write,l).is_ok());
         let head=s.head("main").unwrap();
         assert_eq!(s.get(head,&y).unwrap(),Some(ReasonValue::Integer(10).to_payload().as_slice()));
+    }
+}
+
+#[cfg(test)]
+mod association_protocol_tests{
+    use super::*;
+    #[test]
+    fn versioned_association_roundtrip(){
+        let mut s=VersionStore::new();
+        let a=ObjectKey::new(ObjectKind::Fact,"a");
+        let b=ObjectKey::new(ObjectKind::Fact,"b");
+        let at=s.commit("main",s.genesis(),vec![Edit::Put(a.clone(),vec![1]),Edit::Put(b.clone(),vec![2])],"facts").unwrap();
+        let mut aw=Writer::new(1024);aw.revision(&s.revision(at,&a).unwrap()).unwrap();
+        let mut bw=Writer::new(1024);bw.revision(&s.revision(at,&b).unwrap()).unwrap();
+        let req=format!(r#"{{"op":"associate_knowledge","branch":"main","expected":"1","source":{},"target":{},"label":"related"}}"#,aw.out,bw.out);
+        let l=MemoryJsonLimits::default();
+        assert!(s.execute_memory_json(&req,MemoryJsonLimits{max_response_bytes:10,..l}).is_err());
+        assert_eq!(s.head("main").unwrap(),at);
+        assert!(s.execute_memory_json(&req,l).unwrap().contains(r#""created":true"#));
+        let query=r#"{"op":"recall_associations","at":"2","seed":{"kind":"fact","name":"a"},"direction":"outgoing","depth":"1","limit":"10"}"#;
+        let reply=s.execute_memory_json(query,l).unwrap();
+        assert!(reply.contains(r#""distance":1"#));
+        assert!(reply.contains(r#""label":"related""#));
+        assert!(reply.contains(r#""assurance":"declared_associations_only""#));
+        let head=s.head("main").unwrap();
+        s.commit("main",head,vec![Edit::Put(b,vec![3])],"change").unwrap();
+        let reply=s.execute_memory_json(&query.replace(r#""at":"2""#,r#""at":"3""#),l).unwrap();
+        assert!(reply.contains(r#""hits":[]"#));
+        assert!(reply.contains(r#""inactive":1"#));
     }
 }
