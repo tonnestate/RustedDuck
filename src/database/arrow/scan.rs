@@ -16,6 +16,8 @@ mod hash_spill;
 mod partition_join;
 #[path="scan/aggregate_spill.rs"]
 mod aggregate_spill;
+#[path="scan/join_chain.rs"]
+pub(in crate::database) mod join_chain;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum ArrowScanPredicate{
