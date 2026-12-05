@@ -125,6 +125,32 @@ impl MemoryJsonError {
 }
 type Result<T> = std::result::Result<T,MemoryJsonError>;
 
+fn work_error(e:WorkStateError)->MemoryJsonError{
+    match e{
+        WorkStateError::Invalid(s)=>MemoryJsonError::Invalid(s),
+        WorkStateError::Version(e)=>MemoryJsonError::Version(e),
+        WorkStateError::Knowledge(e)=>MemoryJsonError::Knowledge(e),
+        WorkStateError::Missing(k)=>MemoryJsonError::Knowledge(KnowledgeError::MissingObject(k)),
+        WorkStateError::Stale(k)=>MemoryJsonError::Reason(ReasonError::StaleRevision(k)),
+        WorkStateError::ReviewRequired(k,s)=>MemoryJsonError::Context(ContextError::ReviewRequired(k,s)),
+        #[cfg(unix)]
+        WorkStateError::Durable(_)=>MemoryJsonError::Invalid("unexpected durable state error"),
+    }
+}
+fn work_slot(s:&str)->Result<WorkSlot>{
+    Ok(match s{
+        "normative"=>WorkSlot::Normative,"observed"=>WorkSlot::Observed,
+        "judgment"=>WorkSlot::Judgment,"verification"=>WorkSlot::Verification,
+        _=>return Err(MemoryJsonError::Invalid("work slot")),
+    })
+}
+fn work_slot_name(s:WorkSlot)->&'static str{
+    match s{
+        WorkSlot::Normative=>"normative",WorkSlot::Observed=>"observed",
+        WorkSlot::Judgment=>"judgment",WorkSlot::Verification=>"verification",
+    }
+}
+
 struct Fields<'a>(BTreeMap<&'a str,&'a Node>);
 impl<'a> Fields<'a> {
     fn parse(node:&'a Node)->Result<Self> {
@@ -633,7 +659,7 @@ impl VersionStore{
         })?;
         let f=Fields::parse(&node)?;
         let op=f.text("op")?;
-        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store"|"replica_import"|"merge_gf2"|"refresh_graphs")&&limits.max_response_bytes<128{
+        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store"|"replica_import"|"merge_gf2"|"refresh_graphs"|"work_state_write")&&limits.max_response_bytes<128{
             return Err(MemoryJsonError::Limit("mutation response reservation"));
         }
         let max=limits.max_response_bytes;
@@ -838,6 +864,83 @@ impl VersionStore{
                 let at=f.id("at")?;
                 let response=acknowledgement(at,max)?;
                 self.create_branch(f.text("name")?,at)?;Ok(response)
+            }
+            "work_state_write"=>{
+                f.allow(&["op","branch","expected","work","slot","actor","encoding","payload","evidence"])?;
+                let branch=f.text("branch")?;
+                let expected=f.id("expected")?;
+                self.check_head(branch,expected)?;
+                let work=WorkIdentity::new(f.text("work")?).map_err(work_error)?;
+                let slot=work_slot(f.text("slot")?)?;
+                let count=match slot{WorkSlot::Normative|WorkSlot::Observed=>0,
+                    WorkSlot::Judgment=>2,WorkSlot::Verification=>3};
+                if count>limits.context.max_edges||limits.max_edits<2{
+                    return Err(MemoryJsonError::Limit("work state edits or edges"));
+                }
+                let evidence=array(f.required("evidence")?,(limits.context.max_edges-count).min(128))?
+                    .iter().map(revision).collect::<Result<Vec<_>>>()?;
+                let value=payload(&f,limits.context.max_logical_payload_bytes.min(1024*1024))?;
+                let edits=self.prepare_work_state(expected,WorkStateWrite{
+                    work:&work,slot,actor:f.text("actor")?,value:&value,evidence:&evidence,
+                },limits.context.knowledge).map_err(work_error)?;
+                let mut key_bytes=0usize;let mut value_bytes=0usize;
+                for e in &edits{
+                    key_bytes=key_bytes.saturating_add(e.key().name.len());
+                    if let Edit::Put(_,b)=e{value_bytes=value_bytes.saturating_add(b.len());}
+                }
+                if key_bytes>limits.context.max_key_bytes||value_bytes>limits.context.max_logical_payload_bytes{
+                    return Err(MemoryJsonError::Limit("work state edit bytes"));
+                }
+                let id=self.commit(branch,expected,edits,"work state")?;
+                acknowledgement(id,max)
+            }
+            "work_state_read"=>{
+                f.allow(&["op","at","work","include_payload"])?;
+                let at=f.id("at")?;
+                let work=WorkIdentity::new(f.text("work")?).map_err(work_error)?;
+                let include=match f.optional("include_payload"){
+                    None=>false,
+                    Some(n) if matches!(&n.kind,Kind::Bool)=>n.raw(input)=="true",
+                    _=>return Err(MemoryJsonError::Invalid("include_payload boolean")),
+                };
+                let view=self.read_work_state(at,&work,limits.context.knowledge).map_err(work_error)?;
+                if view.entries.len()>limits.context.max_objects{
+                    return Err(MemoryJsonError::Limit("work state objects"));
+                }
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                w.raw(",\"work\":")?;w.string(work.as_str())?;
+                w.raw(",\"entries\":[")?;
+                let mut value_bytes=0usize;
+                let mut key_bytes=0usize;
+                for (i,e) in view.entries.iter().enumerate(){
+                    key_bytes=key_bytes.saturating_add(e.revision.key.name.len());
+                    if key_bytes>limits.context.max_key_bytes{return Err(MemoryJsonError::Limit("work state key bytes"));}
+                    if i>0{w.raw(",")?;}
+                    w.raw("{\"slot\":")?;w.string(work_slot_name(e.slot))?;
+                    w.raw(",\"actor\":")?;w.string(e.actor)?;
+                    w.raw(",\"revision\":")?;w.revision(&e.revision)?;
+                    w.raw(",\"review\":")?;w.string(match e.review{
+                        ReviewState::Untracked=>"untracked",ReviewState::Current=>"current",
+                        ReviewState::NeedsReview=>"needs_review",ReviewState::DeclaredRefuted=>"declared_refuted",
+                        ReviewState::Missing=>"missing",
+                    })?;
+                    w.raw(",\"value_bytes\":")?;w.raw(&e.value.len().to_string())?;
+                    if include{
+                        value_bytes=value_bytes.saturating_add(e.value.len());
+                        if value_bytes>limits.context.max_logical_payload_bytes{
+                            return Err(MemoryJsonError::Limit("work state payload bytes"));
+                        }
+                        if let Ok(value)=std::str::from_utf8(e.value){
+                            w.raw(",\"encoding\":\"utf8\",\"payload\":")?;w.string(value)?;
+                        }else{
+                            w.raw(",\"encoding\":\"hex\",\"payload\":")?;w.hex(e.value)?;
+                        }
+                    }
+                    w.raw("}")?;
+                }
+                w.raw("]}")?;
+                Ok(w.out)
             }
             "remember"=>{
                 f.allow(&["op","branch","expected","message","edits"])?;
@@ -1428,6 +1531,32 @@ mod tests{
         assert!(run(&mut s,q).contains(r#""encoding":"hex","payload":"ff0080""#));
         let limits=MemoryJsonLimits{max_response_bytes:20,..MemoryJsonLimits::default()};
         assert!(matches!(s.execute_memory_json(q,limits),Err(MemoryJsonError::Limit(_))));
+        assert_eq!(s.commit_count(),2);
+    }
+}
+
+#[cfg(test)]
+mod work_state_protocol_tests{
+    use super::*;
+    #[test]
+    fn bounded_state_transport_is_metadata_first(){
+        let mut s=VersionStore::new();
+        let write=r#"{"op":"work_state_write","branch":"main","expected":"0","work":"job:1","slot":"normative","actor":"owner","encoding":"utf8","payload":"spec","evidence":[]}"#;
+        let tight=MemoryJsonLimits{max_response_bytes:10,..MemoryJsonLimits::default()};
+        assert!(matches!(s.execute_memory_json(write,tight),Err(MemoryJsonError::Limit(_))));
+        assert_eq!(s.commit_count(),1);
+        let tight=MemoryJsonLimits{max_edits:1,..MemoryJsonLimits::default()};
+        assert!(matches!(s.execute_memory_json(write,tight),Err(MemoryJsonError::Limit(_))));
+        assert_eq!(s.commit_count(),1);
+        let limits=MemoryJsonLimits::default();
+        assert!(s.execute_memory_json(write,limits).is_ok());
+        let meta=s.execute_memory_json(r#"{"op":"work_state_read","at":"1","work":"job:1"}"#,limits).unwrap();
+        assert!(meta.contains(r#""slot":"normative""#));
+        assert!(meta.contains(r#""review":"current""#));
+        assert!(!meta.contains(r#""payload":"spec""#));
+        let full=s.execute_memory_json(r#"{"op":"work_state_read","at":"1","work":"job:1","include_payload":true}"#,limits).unwrap();
+        assert!(full.contains(r#""payload":"spec""#));
+        assert!(matches!(s.execute_memory_json(write,limits),Err(MemoryJsonError::Version(VersionError::StaleHead{..}))));
         assert_eq!(s.commit_count(),2);
     }
 }
