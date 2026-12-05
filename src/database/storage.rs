@@ -609,6 +609,26 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
     e.finish()?;
     Ok(())
 }
+// Compare staged SQL and replayed SQL using the existing canonical snapshot
+// encoder, without writing another full checkpoint to disk.
+impl Database{
+    pub(crate) fn paired_snapshot_digest(&self,max:u64)->Result<[u8;32],DatabaseError>{
+        use sha2::{Digest,Sha256};
+        struct Sink{hash:Sha256,bytes:u64,max:u64}
+        impl Write for Sink{
+            fn write(&mut self,bytes:&[u8])->io::Result<usize>{
+                let n=self.bytes.checked_add(bytes.len() as u64).ok_or_else(||invalid("paired snapshot bytes"))?;
+                if n>self.max{return Err(invalid("paired snapshot byte limit"));}
+                self.hash.update(bytes);self.bytes=n;Ok(bytes.len())
+            }
+            fn flush(&mut self)->io::Result<()>{Ok(())}
+        }
+        let mut sink=Sink{hash:Sha256::new(),bytes:0,max};
+        encode(self,&mut sink,None)?;
+        Ok(sink.hash.finalize().into())
+    }
+}
+
 fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result<(Database,Option<SnapshotMeta>),DatabaseError>{
     let mut d=Decoder::new(reader,size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
