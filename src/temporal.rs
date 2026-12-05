@@ -409,6 +409,16 @@ mod calendar_interval_tests{
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum Part{Year,IsoYear,Quarter,Month,Week,YearWeek,Day,DayOfYear,DayOfWeek,IsoDayOfWeek,Hour,Minute,Second,Millisecond,Microsecond}
 impl Part{
+    pub(crate) fn named_function(name:&str)->Option<&'static str>{
+        Some(match name{
+            "year"=>"year","isoyear"=>"isoyear","quarter"=>"quarter","month"=>"month",
+            "week"|"weekofyear"=>"week","yearweek"=>"yearweek","day"|"dayofmonth"=>"day",
+            "dayofyear"=>"doy","dayofweek"|"weekday"=>"dow","isodow"=>"isodow",
+            "hour"=>"hour","minute"=>"minute","second"=>"second",
+            "millisecond"=>"millisecond","microsecond"=>"microsecond",
+            _=>return None,
+        })
+    }
     pub(crate) fn parse(text:&str)->Option<Self>{
         use Part::*;
         Some(match text.to_ascii_lowercase().as_str(){
