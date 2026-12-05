@@ -817,6 +817,10 @@ pub const DUCKDB_V1_IMPLEMENTED_SYMBOLS:&[&str]=&[
     "duckdb_is_finite_timestamp_s",
     "duckdb_is_finite_timestamp_ms",
     "duckdb_is_finite_timestamp_ns",
+    "duckdb_create_time_tz",
+    "duckdb_from_time_tz",
+    "duckdb_create_time_tz_value",
+    "duckdb_get_time_tz",
 ];
 pub fn duckdb_v1_missing_slots()->Vec<&'static str>{
     DUCKDB_V1_SLOTS.iter().copied().filter(|s|!DUCKDB_V1_IMPLEMENTED_SYMBOLS.contains(s)).collect()
