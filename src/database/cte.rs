@@ -1042,8 +1042,28 @@ impl Database{
 pub(super) fn has_using_joins(s:&Select)->bool{
     s.using_join.is_some()||s.set_ops.iter().any(|(_,rhs)|has_using_joins(rhs))
 }
+// Keep the optimized eight-axis aggregate kernel unchanged. Wider
+// ordinary INNER joins use the bounded projected SQL engine instead.
+fn needs_bounded_join_aggregate(s:&Select)->bool{
+    let n=s.relations.len();
+    if n<2||s.asof||s.positional||s.using_join.is_some()||!s.using_columns.is_empty()||
+        s.joins.iter().any(|j|*j!=sql::JoinType::Inner)||!s.join_predicates.is_empty()||!s.join_expressions.is_empty(){
+        return false;
+    }
+    let statistics=super::statistical_aggregate::has_statistics(s);
+    if statistics&&(s.distinct.is_some()||s.distinct_args.iter().any(|&v|v)){return false;}
+    if statistics&&(n>8||s.equalities.is_empty()||!s.range_comparisons.is_empty()){
+        return true;
+    }
+    if n<=8{return false;}
+    if s.groups.is_empty()&&s.items.len()==1&&matches!(s.items.first(),Some(Item::Aggregate(Agg::Count,None))){
+        return false;
+    }
+    !s.groups.is_empty()||s.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..)))
+}
 pub(super) fn has_outer_chains(s:&Select)->bool{
-    (s.relations.len()>2&&(s.joins.iter().any(|j|*j!=sql::JoinType::Inner)||!s.join_predicates.is_empty()))||
+    needs_bounded_join_aggregate(s)||
+        (s.relations.len()>2&&(s.joins.iter().any(|j|*j!=sql::JoinType::Inner)||!s.join_predicates.is_empty()))||
         s.set_ops.iter().any(|(_,rhs)|has_outer_chains(rhs))
 }
 fn temporary_relation_name(catalog:&BTreeMap<String,Entry>,mut i:usize,kind:&str)->Result<String,DatabaseError>{
@@ -2917,7 +2937,8 @@ impl Database{
     // inputs and append COALESCE coordinates only for merged keys.
     // The consumer then uses the existing single-relation SQL engine.
     fn materialize_outer_chains(&mut self,s:&mut Select,cells:&mut usize,backups:&mut Vec<(String,Option<Entry>)>)->Result<(),DatabaseError>{
-        if s.relations.len()>2&&(s.joins.iter().any(|j|*j!=sql::JoinType::Inner)||!s.join_predicates.is_empty()){
+        if needs_bounded_join_aggregate(s)||
+            (s.relations.len()>2&&(s.joins.iter().any(|j|*j!=sql::JoinType::Inner)||!s.join_predicates.is_empty())){
             self.materialize_full_using(s,&[],cells,backups)?;
         }
         for (_,rhs) in &mut s.set_ops{self.materialize_outer_chains(rhs,cells,backups)?;}
@@ -3309,6 +3330,7 @@ impl Database{
             let domains=s.relations.iter().map(|r|self.catalog[&r.table].types.clone()).collect::<Vec<_>>();
             (schemas,domains,None)
         };
+        let bounded_aggregate=needs_bounded_join_aggregate(s)&&stages.is_none()&&prepared_rows.is_none()&&!local_precedence;
         let aliases=s.relations.iter().map(|r|r.alias.clone()).collect::<Vec<_>>();
         let visible=(0..schemas.len()).map(|i|schemas.len()==2||i==0||!s.joins[i-1].existence()).collect::<Vec<_>>();
         let mut physical_names=Vec::new();let mut types=Vec::new();
@@ -3526,7 +3548,9 @@ impl Database{
             }
             rows
         }else{
-            let rows=if schemas.len()>2{self.outer_chain_rows(q,&schemas,&domains,cells,backups)?}
+            // Project pure INNER fallback directly rather than
+            // materializing all intermediate join prefixes.
+            let rows=if schemas.len()>2&&!bounded_aggregate{self.outer_chain_rows(q,&schemas,&domains,cells,backups)?}
                 else{let ResultSet::Rows{rows,..}=self.select(q)?else{return Err(error("FULL USING requires row result"));};rows};
             charge(cells,rows.len().max(1),wide::width(&types))?;
             rows

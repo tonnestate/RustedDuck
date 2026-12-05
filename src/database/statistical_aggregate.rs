@@ -215,3 +215,60 @@ mod tests{
         assert_eq!(r[0][4],Value::Integer(120));assert_eq!(r[0][5],Value::Count(5));
     }
 }
+
+
+#[cfg(test)]
+mod extended_statistical_join_tests {
+    use super::*;
+    fn rows(db:&mut Database,sql:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("expected rows")};
+        rows
+    }
+    fn setup()->Database{
+        let mut db=Database::default();
+        for i in 0..16{
+            db.execute(&format!("CREATE TABLE t{i}(k BIGINT,x BIGINT)")).unwrap();
+            let values=match i{0=>"(1,1),(1,3),(1,NULL)",1=>"(1,0),(1,0)",15=>"(1,2),(1,4),(1,NULL)",_=>"(1,0)"};
+            db.execute(&format!("INSERT INTO t{i} VALUES {values}")).unwrap();
+        }
+        db
+    }
+    fn chain(n:usize)->String{
+        let mut from=String::from("FROM t0");
+        for i in 1..n{from.push_str(&format!(" JOIN t{i} ON t{}.k=t{i}.k",i-1));}
+        from
+    }
+    #[test]
+    fn sixteen_relation_statistics_preserve_pair_validity_and_bag_multiplicity(){
+        let mut db=setup();let q=chain(16);
+        let sql=format!("SELECT t0.k,COUNT(*),REGR_COUNT(t15.x,t0.x),VAR_POP(t0.x),COVAR_POP(t15.x,t0.x) {q} GROUP BY t0.k ORDER BY t0.k");
+        assert_eq!(rows(&mut db,&sql),vec![vec![Value::Integer(1),Value::Count(18),Value::Count(8),Value::float(1.0),Value::float(0.0)]]);
+        let sql=format!("SELECT REGR_COUNT(t15.x,t0.x),VAR_POP(t0.x) {q} WHERE t0.k>9");
+        assert_eq!(rows(&mut db,&sql),vec![vec![Value::Count(0),Value::Null]]);
+        assert_eq!(db.catalog.len(),16);
+    }
+    #[test]
+    fn wide_ordinary_aggregates_and_statistical_ctas_share_the_fallback(){
+        let mut db=setup();let q=chain(16);
+        assert_eq!(rows(&mut db,&format!("SELECT SUM(t0.x),MIN(t0.x),MAX(t0.x),COUNT(*) {q}")),
+            vec![vec![Value::Integer(24),Value::Integer(1),Value::Integer(3),Value::Count(18)]]);
+        db.execute(&format!("CREATE TABLE out AS SELECT REGR_COUNT(t15.x,t0.x) AS n,VAR_POP(t0.x) AS v {q}")).unwrap();
+        assert_eq!(db.column_types("out"),Some(&[LogicalType::BigInt,LogicalType::Double][..]));
+        assert_eq!(db.catalog.len(),17);
+    }
+    #[test]
+    fn cross_and_ordered_statistics_use_the_projected_join_rows(){
+        let mut db=setup();
+        assert_eq!(rows(&mut db,"SELECT COUNT(*),REGR_COUNT(t15.x,t0.x) FROM t0 CROSS JOIN t15"),
+            vec![vec![Value::Count(9),Value::Count(4)]]);
+        assert_eq!(rows(&mut db,"SELECT COUNT(*),REGR_COUNT(t15.x,t0.x) FROM t0 JOIN t15 ON t0.x<t15.x"),
+            vec![vec![Value::Count(3),Value::Count(3)]]);
+        assert_eq!(db.catalog.len(),16);
+    }
+    #[test]
+    fn failed_wide_aggregate_binding_does_not_leak_private_relations(){
+        let mut db=setup();let q=chain(9);
+        assert!(db.execute(&format!("SELECT SUM(t0.missing) {q}")).is_err());
+        assert_eq!(db.catalog.len(),16);
+    }
+}
