@@ -981,7 +981,7 @@ fn shell_cell(value: Value, null: &str) -> String {
                         Value::DecimalList(items)=>rustedduck::list::decimal_format(&items),
                         Value::FloatList(items)=>rustedduck::list::float_format(&items),
                         Value::BoolList(items)=>rustedduck::list::bool_format(&items),
-                        Value::TextList(items)=>format!("[{}]",items.iter().map(|s|s.as_ref().map_or_else(||"NULL".into(),|s|format!("{:?}",s))).collect::<Vec<_>>().join(", ")),
+                        Value::TextList(items)=>format!("[{}]",items.iter().map(|s|s.as_ref().map_or_else(||"NULL".into(),|s|shell_sql_quote(s))).collect::<Vec<_>>().join(", ")),
     }
 }
 
@@ -1142,6 +1142,22 @@ mod sql_cli_tests {
             assert!(err.is_empty());
             assert_eq!(out, b"[{\"n\":1}]\n");
         }
+    }
+    #[test]
+    fn csv_text_lists_roundtrip_sql_quoting_and_null_elements() {
+        let database = MvccDatabase::default();
+        let mut db = database.connect();
+        db.execute("CREATE TABLE source(id INTEGER, s VARCHAR[])").unwrap();
+        db.execute("CREATE TABLE target(id INTEGER, s VARCHAR[])").unwrap();
+        db.execute("INSERT INTO source VALUES (1,'[''a,b'', ''O''''Brien'', NULL, '''']'),(2,'[]'),(3,NULL)").unwrap();
+        let mut format = ShellOutput::default();
+        format.mode(",", true);
+        format.header = false;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert!(!run_sql_script(&mut db, "SELECT * FROM source ORDER BY id;", &format, &mut out, &mut err, true).unwrap());
+        assert!(err.is_empty());
+        assert_eq!(import_delimited(&mut db, std::str::from_utf8(&out).unwrap(), "target", ",", true, 0).unwrap(), 3);
+        assert_eq!(db.execute("SELECT * FROM target ORDER BY id").unwrap(), db.execute("SELECT * FROM source ORDER BY id").unwrap());
     }
     #[test]
     fn csv_export_import_preserves_empty_text_and_null() {
