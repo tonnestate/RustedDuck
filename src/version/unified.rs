@@ -350,6 +350,13 @@ impl UnifiedDatabase{
         self.revision()?;
         Ok(self.result_memo.lock().unwrap_or_else(|e|e.into_inner()).persisted(self.head))
     }
+    /// Discard derived SQL partials, without changing either data domain.
+    /// This does not erase historical generation files or observations.
+    pub fn clear_result_memo(&mut self,expected:UnifiedRevision)->Result<()>{
+        if self.revision()?!=expected{return Err(UnifiedError::StaleRevision);}
+        self.result_memo.get_mut().unwrap_or_else(|e|e.into_inner()).clear(&self.root)?;
+        Ok(())
+    }
     /// Ordered mixed batch with generation compare-and-set. All execution
     /// occurs in private native stores; replies are released only after
     /// the pair's durable publication. Failed members discard staging.
