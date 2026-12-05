@@ -2512,6 +2512,9 @@ pub struct SymbolicQuadraticStats{
     pub quadratic_equations:usize,
     pub cubic_equations:usize,
     pub private_eliminations:usize,
+    pub private_chain_passes:usize,
+    pub maximum_private_chain:usize,
+    pub private_incidence_visits:usize,
     /// Shared nonlinear definitions solved by a bijective substitution.
     pub nonlinear_eliminations:usize,
     pub nonlinear_trials:usize,
@@ -2676,40 +2679,120 @@ fn substitute_phase_pivot(row:SparsePhase,pivot:usize,rhs:&[PhaseTerm],
 
 /// A private linear port x in a single equation x+P(other)=0
 /// has one extension for every assignment of the other variables.
-/// Count occurrences in the actual polynomials, including all
-/// nonlinear monomials. Only one linear occurrence is admissible.
-/// This is used only when every factor is completely represented
-/// by support equations and a positive scalar.
-fn private_phase_row(basis:&BTreeMap<PhaseTerm,SparsePhase>,m:&mut TransferMeter)
-    ->Result<Option<PhaseTerm>,Gf2Error>
-{
-    let mut occurrences=BTreeMap::<usize,(usize,Option<PhaseTerm>)>::new();
-    for (&key,row) in basis{
-        for &term in row{
-            m.work(1)?;
-            let (vars,linear):(&[usize],bool)=match &term{
-                PhaseTerm::Constant=>(&[],false),
-                PhaseTerm::Linear(x)=>(std::slice::from_ref(x),true),
-                _=>(&[],false),
-            };
-            let mut add=|v:usize,linear:bool|->Result<(),Gf2Error>{
-                m.work(1)?;
-                let entry=occurrences.entry(v).or_insert((0,None));
-                entry.0=entry.0.checked_add(1).ok_or(Gf2Error::StateBudget)?;
-                if linear{entry.1=Some(key);}
-                Ok(())
-            };
-            for &v in vars{add(v,linear)?;}
-            match term{
-                PhaseTerm::Pair(a,b)=>{add(a,false)?;add(b,false)?;}
-                PhaseTerm::Triple(a,b,c)=>{add(a,false)?;add(b,false)?;add(c,false)?;}
-                _=>{}
-            }
-        }
+/// Maintain exact monomial incidence counts and linear owners.
+/// Removing a definition may make its dependencies private in turn.
+/// This peels acyclic definition chains without composing polynomials
+/// or rescanning the entire system after each removed equation.
+///
+/// Count monomial occurrences, not only distinct rows: a variable
+/// with a nonlinear occurrence in its own defining equation is NOT
+/// an admissible pivot. A variable with no remaining occurrences
+/// becomes free, rather than counting as an eliminated dimension.
+/// Cycles and external consumers therefore survive unless some
+/// actual one-extension pivot becomes available.
+#[derive(Default)]
+struct PhaseIncidence{
+    occurrences:usize,
+    linear_owners:BTreeSet<PhaseTerm>,
+}
+impl PhaseIncidence{
+    fn private_owner(&self)->Option<PhaseTerm>{
+        if self.occurrences==1&&self.linear_owners.len()==1{
+            self.linear_owners.first().copied()
+        }else{None}
     }
-    Ok(occurrences.into_values().find_map(|(n,key)|if n==1{key}else{None}))
 }
 
+fn visit_phase_variables(t:PhaseTerm,mut visit:impl FnMut(usize,bool)->Result<(),Gf2Error>)
+    ->Result<(),Gf2Error>
+{
+    match t{
+        PhaseTerm::Constant=>{},
+        PhaseTerm::Linear(a)=>visit(a,true)?,
+        PhaseTerm::Pair(a,b)=>{visit(a,false)?;visit(b,false)?;}
+        PhaseTerm::Triple(a,b,c)=>{visit(a,false)?;visit(b,false)?;visit(c,false)?;}
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct PrivateChainReport{
+    removed:usize,
+    visits:usize,
+    maximum_chain:usize,
+}
+
+fn peel_private_phase_chains(basis:&mut BTreeMap<PhaseTerm,SparsePhase>,
+    m:&mut TransferMeter)->Result<PrivateChainReport,Gf2Error>
+{
+    let mut index=BTreeMap::<usize,PhaseIncidence>::new();
+    let mut report=PrivateChainReport::default();
+    for (&key,row) in basis.iter(){
+        m.work(1)?;
+        for &term in row{
+            m.work(1)?;
+            visit_phase_variables(term,|v,linear|{
+                m.work(1)?;
+                report.visits=report.visits.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+                let entry=index.entry(v).or_default();
+                entry.occurrences=entry.occurrences.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+                if linear&&!entry.linear_owners.insert(key){
+                    return Err(Gf2Error::NonIntegral);
+                }
+                Ok(())
+            })?;
+        }
+    }
+    // Entries include a dependency depth. Multiple consumers can
+    // release the same upstream definition; retain the maximum
+    // depth of those releases. Ordering is deterministic by variable.
+    let mut ready=BTreeMap::<usize,(PhaseTerm,usize)>::new();
+    let mut depths=BTreeMap::<usize,usize>::new();
+    m.work(index.len())?;
+    for (&v,entry) in &index{
+        if let Some(key)=entry.private_owner(){ready.insert(v,(key,1));}
+    }
+    while let Some((v,(key,depth)))=ready.pop_first(){
+        m.work(1)?;
+        // Another private port may already have removed this row.
+        // Stale queue entries do not remove another dimension.
+        if index.get(&v).and_then(PhaseIncidence::private_owner)!=Some(key){continue;}
+        let row=basis.remove(&key).ok_or(Gf2Error::NonIntegral)?;
+        if !row.contains(&PhaseTerm::Linear(v)){return Err(Gf2Error::NonIntegral);}
+        report.removed=report.removed.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+        report.maximum_chain=report.maximum_chain.max(depth);
+        let mut touched=BTreeSet::<usize>::new();
+        for term in row{
+            m.work(1)?;
+            visit_phase_variables(term,|x,linear|{
+                m.work(1)?;
+                report.visits=report.visits.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+                let entry=index.get_mut(&x).ok_or(Gf2Error::NonIntegral)?;
+                entry.occurrences=entry.occurrences.checked_sub(1).ok_or(Gf2Error::NonIntegral)?;
+                if linear&&!entry.linear_owners.remove(&key){
+                    return Err(Gf2Error::NonIntegral);
+                }
+                touched.insert(x);
+                Ok(())
+            })?;
+        }
+        let next_depth=depth.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+        for x in touched{
+            m.work(1)?;
+            ready.remove(&x);
+            let entry=index.get(&x).ok_or(Gf2Error::NonIntegral)?;
+            if entry.occurrences==0{
+                index.remove(&x);
+                depths.remove(&x);
+                continue;
+            }
+            let d=depths.entry(x).or_insert(1);
+            *d=(*d).max(next_depth);
+            if let Some(owner)=entry.private_owner(){ready.insert(x,(owner,*d));}
+        }
+    }
+    Ok(report)
+}
 
 /// Exact nonlinear substitutions over the Boolean polynomial ring.
 /// Temporary monomials can have degree up to five. They are retained
@@ -2891,16 +2974,23 @@ fn sparse_phase_fixed_point(mut rows:Vec<SparsePhase>,stats:&mut SymbolicQuadrat
         });
         let Some(pivot)=pivot else{
             if private{
-                if let Some(key)=private_phase_row(&basis,m)?{
-                    basis.remove(&key).ok_or(Gf2Error::NonIntegral)?;
-                    stats.private_eliminations=stats.private_eliminations.checked_add(1)
+                let peeled=peel_private_phase_chains(&mut basis,m)?;
+                stats.private_incidence_visits=stats.private_incidence_visits
+                    .checked_add(peeled.visits).ok_or(Gf2Error::StateBudget)?;
+                if peeled.removed!=0{
+                    stats.private_chain_passes=stats.private_chain_passes.checked_add(1)
+                        .ok_or(Gf2Error::StateBudget)?;
+                    stats.maximum_private_chain=stats.maximum_private_chain.max(peeled.maximum_chain);
+                    stats.private_eliminations=stats.private_eliminations.checked_add(peeled.removed)
                         .ok_or(Gf2Error::StateBudget)?;
                     if phase_removed_dimensions(stats)?>stats.coordinate_rank{
                         return Err(Gf2Error::NonIntegral);
                     }
-                    rows=basis.into_values().collect();
-                    continue;
                 }
+                // A subset of echelon rows remains echelon. No
+                // coefficient elimination is needed merely because
+                // private definition rows were removed.
+                if basis.is_empty(){return Ok(Some(Vec::new()));}
                 if let Some(rewrite)=try_shared_phase_rewrite(&basis,stats,m)?{
                     stats.nonlinear_eliminations=stats.nonlinear_eliminations.checked_add(1)
                         .ok_or(Gf2Error::StateBudget)?;
@@ -4653,5 +4743,95 @@ mod tests{
             assert_eq!(got.value,dynamic::contract(3,&blocks,32).unwrap().value);
             assert!(got.stats.work<=transfer_budget().work);
         }
+    }
+
+    #[test]
+    fn private_nonlinear_chain_is_peeled_in_one_incidence_pass(){
+        let n=192usize;
+        // x_i = a*x_(i-1). Two unconstrained source bits, and
+        // exactly one extension of each of the 190 output bits.
+        let forms:Vec<_>=(2..n).map(|i|
+            [v(n,&[i]),v(n,&[i-1]),v(n,&[0])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,0,1,0,1,0,0,1]}).collect();
+        let got=contract_symbolic_cubic_transfer(n,&blocks,PairwiseTransferBudget{
+            interface_states:0,..transfer_budget()}).unwrap().unwrap();
+        assert_eq!(got.value,4);
+        assert_eq!(got.stats.coordinate_rank,n);
+        assert_eq!(got.stats.private_eliminations,n-2);
+        assert_eq!(got.stats.private_chain_passes,1);
+        assert_eq!(got.stats.maximum_private_chain,n-2);
+        assert_eq!(got.stats.private_incidence_visits,6*(n-2));
+        assert_eq!(got.stats.gauss_sums+got.stats.branch_states,0);
+    }
+
+    #[test]
+    fn chain_peeling_releases_a_shared_dependency_only_after_all_consumers(){
+        // x2=x0*x1, x3=x2*x0, x4=x2*x1.
+        let rows:[SparsePhase;3]=[
+            [PhaseTerm::Linear(2),PhaseTerm::Pair(0,1)].into_iter().collect(),
+            [PhaseTerm::Linear(3),PhaseTerm::Pair(0,2)].into_iter().collect(),
+            [PhaseTerm::Linear(4),PhaseTerm::Pair(1,2)].into_iter().collect(),
+        ];
+        let mut basis:BTreeMap<_,_>=[
+            (PhaseTerm::Pair(0,1),rows[0].clone()),
+            (PhaseTerm::Pair(0,2),rows[1].clone()),
+            (PhaseTerm::Pair(1,2),rows[2].clone()),
+        ].into_iter().collect();
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let got=peel_private_phase_chains(&mut basis,&mut m).unwrap();
+        assert_eq!(got.removed,3);
+        assert_eq!(got.maximum_chain,2);
+        assert_eq!(got.visits,18);
+        assert!(basis.is_empty());
+    }
+
+    #[test]
+    fn cyclic_nonlinear_definitions_are_not_deleted_as_private_chains(){
+        // x1=x0*x2 and x2=x0*x1. For x0=0 there is one
+        // assignment; for x0=1 there are two.
+        let a=[v(3,&[1]),v(3,&[0]),v(3,&[2])];
+        let b=[v(3,&[2]),v(3,&[0]),v(3,&[1])];
+        let blocks=[DynamicWeight{forms:&a,weights:&[1,0,1,0,1,0,0,1]},
+            DynamicWeight{forms:&b,weights:&[1,0,1,0,1,0,0,1]}];
+        let got=contract_symbolic_cubic_transfer(3,&blocks,transfer_budget()).unwrap().unwrap();
+        assert_eq!(got.value,3);
+        assert_eq!(got.stats.private_eliminations,0);
+        assert_eq!(got.stats.maximum_private_chain,0);
+        assert_eq!(got.value,dynamic::contract(3,&blocks,8).unwrap().value);
+    }
+
+    #[test]
+    fn multiple_private_ports_on_one_row_remove_only_one_dimension(){
+        let row:SparsePhase=[PhaseTerm::Linear(0),PhaseTerm::Linear(1),
+            PhaseTerm::Pair(2,3)].into_iter().collect();
+        let mut basis=[(PhaseTerm::Pair(2,3),row)].into_iter().collect();
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let got=peel_private_phase_chains(&mut basis,&mut m).unwrap();
+        assert_eq!(got.removed,1);
+        assert_eq!(got.maximum_chain,1);
+        assert_eq!(got.visits,8);
+        assert!(basis.is_empty());
+    }
+
+    #[test]
+    fn private_chain_index_preserves_nonlinear_self_occurrences_and_external_consumers(){
+        let a:SparsePhase=[PhaseTerm::Linear(0),PhaseTerm::Pair(0,1)].into_iter().collect();
+        let b:SparsePhase=[PhaseTerm::Linear(2),PhaseTerm::Pair(0,3)].into_iter().collect();
+        let c:SparsePhase=[PhaseTerm::Pair(2,4)].into_iter().collect();
+        let expected:BTreeMap<_,_>=[(PhaseTerm::Pair(0,1),a),
+            (PhaseTerm::Pair(0,3),b),(PhaseTerm::Pair(2,4),c)].into_iter().collect();
+        let mut basis=expected.clone();
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let got=peel_private_phase_chains(&mut basis,&mut m).unwrap();
+        assert_eq!(got.removed,0);
+        assert_eq!(basis,expected);
+        let mut m=TransferMeter{budget:PairwiseTransferBudget{work:1,..transfer_budget()},
+            stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
+        assert!(matches!(peel_private_phase_chains(&mut basis,&mut m),Err(Gf2Error::StateBudget)));
+        assert_eq!(basis,expected);
     }
 }
