@@ -907,6 +907,21 @@ pub fn contract_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>],
     ->Result<Option<BasisTransferContraction>,Gf2Error>
 {
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
+    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default()};
+    let basis=prepare_transfer_basis(width,blocks,&mut m)?;
+    execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut m)
+}
+
+struct TransferBasis{
+    rank:usize,
+    expressions:Vec<Vec<usize>>,
+    locals:Vec<Vec<Option<usize>>>,
+}
+
+fn prepare_transfer_basis(width:usize,blocks:&[DynamicWeight<'_>],m:&mut TransferMeter)
+    ->Result<TransferBasis,Gf2Error>
+{
+    let budget=m.budget;
     if blocks.len()>budget.max_factors{return Err(Gf2Error::StateBudget);}
     for b in blocks{
         if !(1..=3).contains(&b.forms.len())||b.weights.len()!=1usize<<b.forms.len()
@@ -914,7 +929,6 @@ pub fn contract_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>],
             return Err(Gf2Error::InvalidShape);
         }
     }
-    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default()};
     let words=(width/64+usize::from(width%64!=0)).max(1);
     let mut ids=BTreeMap::<&BitVector,usize>::new();
     let mut forms=Vec::<&BitVector>::new();
@@ -935,23 +949,269 @@ pub fn contract_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>],
         }
         locals.push(local);
     }
-    let (rank,expressions)=sparse_transfer_basis(width,&forms,&frequency,&mut m)?;
+    let (rank,expressions)=sparse_transfer_basis(width,&forms,&frequency,m)?;
+    Ok(TransferBasis{rank,expressions,locals})
+}
+
+fn execute_transfer_basis(width:usize,blocks:&[DynamicWeight<'_>],max_interface_rank:usize,
+    basis:&TransferBasis,m:&mut TransferMeter)->Result<Option<BasisTransferContraction>,Gf2Error>
+{
+    let rank=basis.rank;
     m.stats.rank=rank;
     m.work(rank)?;
     let mut graph=TransferGraph::new(rank);
     let mut maximum_local_scope=0;
-    for (block,local) in blocks.iter().zip(&locals){
-        let Some((scope,table))=pullback_transfer_table(block,local,&expressions,&mut m)?
+    for (block,local) in blocks.iter().zip(&basis.locals){
+        let Some((scope,table))=pullback_transfer_table(block,local,&basis.expressions,m)?
             else{return Ok(None);};
         maximum_local_scope=maximum_local_scope.max(scope.len());
-        graph.insert(scope,table,&mut m)?;
+        graph.insert(scope,table,m)?;
     }
-    let Some(value)=graph.eliminate(max_interface_rank,&mut m)?else{return Ok(None);};
+    let Some(value)=graph.eliminate(max_interface_rank,m)?else{return Ok(None);};
     let value=scale(value,width-rank)?;
     Ok(Some(BasisTransferContraction{
         contraction:PairwiseTransferContraction{value,stats:m.stats},
-        distinct_forms:forms.len(),dependent_forms:forms.len()-rank,maximum_local_scope,
+        distinct_forms:basis.expressions.len(),dependent_forms:basis.expressions.len()-rank,maximum_local_scope,
     }))
+}
+
+
+/// Bounded local search over bases consisting of original nonzero
+/// forms. One trial is one invertible basis exchange and structural
+/// elimination simulation. Planning work shares the caller's total
+/// work allowance, with at most half the remaining work reserved for
+/// optional search after exact initial basis construction.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct BasisSearchOptions{
+    pub rounds:usize,
+    pub trials:usize,
+    pub work:usize,
+}
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct BasisSearchStats{
+    pub attempted_trials:usize,
+    pub completed_trials:usize,
+    pub exchanges:usize,
+    pub planning_work:usize,
+    /// None denotes an unscored or structurally unadmitted basis.
+    pub initial_width:Option<usize>,
+    pub final_width:Option<usize>,
+    pub initial_interface_states:Option<usize>,
+    pub final_interface_states:Option<usize>,
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct OptimizedBasisTransferContraction{
+    pub result:BasisTransferContraction,
+    pub search:BasisSearchStats,
+}
+
+/// Lexicographic structural objective. First remove local scopes
+/// that cannot be represented, then minimize the remaining core
+/// of the exact greedy elimination. Only then compare the largest
+/// boundary, cumulative boundary states, and local table payload.
+/// These are structural operation proxies, not measured durations.
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
+struct BasisScore{
+    oversized_scopes:usize,
+    excess_scope:usize,
+    residual:usize,
+    width:usize,
+    states:usize,
+    table_cells:usize,
+    coordinate_words:usize,
+}
+impl BasisScore{
+    fn admitted_width(self)->Option<usize>{
+        (self.oversized_scopes==0&&self.residual==0).then_some(self.width)
+    }
+    fn admitted_states(self)->Option<usize>{
+        self.admitted_width().map(|_|self.states)
+    }
+}
+
+fn basis_structure(rank:usize,locals:&[Vec<Option<usize>>],
+    expressions:&[Vec<usize>],max_width:usize,m:&mut TransferMeter)
+    ->Result<BasisScore,Gf2Error>
+{
+    let mut score=BasisScore{oversized_scopes:0,excess_scope:0,residual:rank,
+        width:0,states:0,table_cells:0,coordinate_words:0};
+    // Keep only small local scopes for graph simulation. Wide
+    // scopes are measured but never expanded into truth tables or
+    // into a potentially quadratic clique of adjacency entries.
+    m.work(locals.len())?;
+    let mut scopes=Vec::with_capacity(locals.len());
+    for local in locals{
+        let mut scope=BTreeSet::new();
+        for id in local.iter().flatten(){
+            let row=expressions.get(*id).ok_or(Gf2Error::NonIntegral)?;
+            m.work(row.len())?;
+            score.coordinate_words=score.coordinate_words.checked_add(row.len())
+                .ok_or(Gf2Error::StateBudget)?;
+            for &i in row{
+                if i>=rank{return Err(Gf2Error::NonIntegral);}
+                scope.insert(i);
+            }
+        }
+        let n=scope.len();
+        if n>3{
+            score.oversized_scopes+=1;
+            score.excess_scope=score.excess_scope.checked_add(n-3)
+                .ok_or(Gf2Error::StateBudget)?;
+            score.width=score.width.max(n);
+        }else{
+            score.table_cells=score.table_cells.checked_add(1usize<<n)
+                .ok_or(Gf2Error::StateBudget)?;
+            scopes.push(scope.into_iter().collect::<Vec<_>>());
+        }
+    }
+    if score.oversized_scopes!=0{return Ok(score);}
+    m.work(rank)?;
+    let mut neighbors=vec![BTreeSet::<usize>::new();rank];
+    for scope in scopes{
+        m.work(scope.len().checked_mul(scope.len()).ok_or(Gf2Error::StateBudget)?)?;
+        for &i in &scope{
+            for &j in &scope{if i!=j{neighbors[i].insert(j);}}
+        }
+    }
+    let mut ready=BTreeSet::<(usize,usize)>::new();
+    for (i,n) in neighbors.iter().enumerate(){
+        if n.len()<=max_width{ready.insert((n.len(),i));}
+    }
+    while let Some((degree,x))=ready.pop_first(){
+        if neighbors[x].len()!=degree{return Err(Gf2Error::NonIntegral);}
+        // This is the same minimum-degree, then coordinate-ID
+        // tie break used by TransferGraph::eliminate. The scope
+        // graph alone is sufficient to simulate its fill edges.
+        m.work(1+degree*(degree+3))?;
+        let boundary:Vec<_>=neighbors[x].iter().copied().collect();
+        for &i in &boundary{
+            ready.remove(&(neighbors[i].len(),i));
+            if !neighbors[i].remove(&x){return Err(Gf2Error::NonIntegral);}
+        }
+        neighbors[x].clear();
+        for &i in &boundary{
+            for &j in &boundary{if i!=j{neighbors[i].insert(j);}}
+        }
+        for &i in &boundary{
+            if neighbors[i].len()<=max_width{ready.insert((neighbors[i].len(),i));}
+        }
+        score.residual=score.residual.checked_sub(1).ok_or(Gf2Error::NonIntegral)?;
+        score.width=score.width.max(degree);
+        score.states=score.states.checked_add(1usize<<degree)
+            .ok_or(Gf2Error::StateBudget)?;
+    }
+    Ok(score)
+}
+
+/// Let the selected form have expression S with j in S. Replacing
+/// old basis element b_j with sum_{k in S} b_k is an invertible
+/// column-coordinate substitution:
+/// old z_j = new z_j XOR sum_{k in S except j} new z_k.
+/// Every expression containing j therefore receives the same
+/// symmetric difference with S except j. Expressions not containing
+/// j stay unchanged. No Gaussian elimination is repeated per trial.
+fn exchange_transfer_basis(expressions:&[Vec<usize>],form:usize,j:usize,
+    m:&mut TransferMeter)->Result<Vec<Vec<usize>>,Gf2Error>
+{
+    let selected=expressions.get(form).ok_or(Gf2Error::NonIntegral)?;
+    if selected.len()<2||selected.binary_search(&j).is_err(){
+        return Err(Gf2Error::NonIntegral);
+    }
+    m.work(selected.len())?;
+    let delta:Vec<_>=selected.iter().copied().filter(|&i|i!=j).collect();
+    m.work(expressions.len())?;
+    let mut candidate=Vec::with_capacity(expressions.len());
+    for row in expressions{
+        m.work(row.len())?;
+        let mut next=row.clone();
+        if row.binary_search(&j).is_ok(){
+            xor_transfer_coordinates(&mut next,&delta,m)?;
+        }
+        if next.is_empty(){return Err(Gf2Error::NonIntegral);}
+        candidate.push(next);
+    }
+    if candidate[form].as_slice()!=[j]{return Err(Gf2Error::NonIntegral);}
+    Ok(candidate)
+}
+
+fn search_transfer_basis(basis:&mut TransferBasis,max_width:usize,options:BasisSearchOptions,
+    m:&mut TransferMeter)->Result<BasisSearchStats,Gf2Error>
+{
+    let mut stats=BasisSearchStats::default();
+    let allowance=options.work.min(m.budget.work.saturating_sub(m.stats.work)/2);
+    if options.rounds==0||options.trials==0||allowance==0
+        ||basis.rank==basis.expressions.len(){return Ok(stats);}
+    // Keep the search transactional. Each candidate is detached,
+    // and a budget failure cannot modify the last accepted basis.
+    let mut trial_meter=TransferMeter{budget:PairwiseTransferBudget{work:allowance,..m.budget},
+        stats:PairwiseTransferStats::default()};
+    let mut score=match basis_structure(basis.rank,&basis.locals,&basis.expressions,max_width,&mut trial_meter){
+        Ok(score)=>score,
+        Err(Gf2Error::StateBudget)=>{
+            stats.planning_work=trial_meter.stats.work.min(allowance);
+            m.work(stats.planning_work)?;
+            return Ok(stats);
+        }
+        Err(e)=>return Err(e),
+    };
+    stats.initial_width=score.admitted_width();
+    stats.initial_interface_states=score.admitted_states();
+    for _ in 0..options.rounds{
+        let mut best:Option<(BasisScore,Vec<Vec<usize>>)>=None;
+        let mut stop=false;
+        'candidates: for (id,row) in basis.expressions.iter().enumerate(){
+            if trial_meter.work(1).is_err(){stop=true;break;}
+            if row.len()<2{continue;}
+            for &j in row{
+                if stats.attempted_trials>=options.trials{stop=true;break 'candidates;}
+                stats.attempted_trials+=1;
+                let candidate=(||{
+                    let transformed=exchange_transfer_basis(&basis.expressions,id,j,&mut trial_meter)?;
+                    let estimate=basis_structure(basis.rank,&basis.locals,&transformed,max_width,&mut trial_meter)?;
+                    Ok::<_,Gf2Error>((estimate,transformed))
+                })();
+                match candidate{
+                    Ok((estimate,transformed))=>{
+                        stats.completed_trials+=1;
+                        if estimate<score&&best.as_ref().map_or(true,|(old,_)|estimate<*old){
+                            best=Some((estimate,transformed));
+                        }
+                    }
+                    Err(Gf2Error::StateBudget)=>{stop=true;break 'candidates;}
+                    Err(e)=>return Err(e),
+                }
+            }
+        }
+        let Some((improved,expressions))=best else{break;};
+        basis.expressions=expressions;
+        score=improved;
+        stats.exchanges+=1;
+        if stop||stats.attempted_trials>=options.trials{break;}
+    }
+    stats.final_width=score.admitted_width();
+    stats.final_interface_states=score.admitted_states();
+    stats.planning_work=trial_meter.stats.work.min(allowance);
+    m.work(stats.planning_work)?;
+    Ok(stats)
+}
+
+/// Improve the exact initial basis by a bounded exchange search, then
+/// evaluate through the existing transfer kernel. An improving score
+/// never substitutes for the actual shape and arithmetic checks.
+/// Failure to find a suitable basis is not a complexity lower bound.
+/// Search is optional; the ordinary basis API does not pay its cost.
+pub fn contract_optimized_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>],
+    max_interface_rank:usize,budget:PairwiseTransferBudget,options:BasisSearchOptions)
+    ->Result<Option<OptimizedBasisTransferContraction>,Gf2Error>
+{
+    if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
+    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default()};
+    let mut basis=prepare_transfer_basis(width,blocks,&mut meter)?;
+    let search=search_transfer_basis(&mut basis,max_interface_rank,options,&mut meter)?;
+    let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
+    Ok(result.map(|result|OptimizedBasisTransferContraction{result,search}))
 }
 
 /// Exact dynamic separator contraction. Limits bound recursive visits,
@@ -990,7 +1250,19 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
         let candidate=match contract_bounded_transfer(width,blocks,3,transfer){
             Ok(Some(r))=>Some(r),
             Ok(None)=>match contract_basis_transfer(width,blocks,3,transfer){
-                Ok(r)=>r.map(|r|r.contraction),
+                Ok(Some(r))=>Some(r.contraction),
+                Ok(None)=>{
+                    // A structurally rejected initial basis can still
+                    // admit a low-width representation after exchange.
+                    // Give this rare fallback its own bounded allowance;
+                    // successful ordinary transfers pay no search cost.
+                    let options=BasisSearchOptions{rounds:4,trials:64,work:transfer.work/3};
+                    match contract_optimized_basis_transfer(width,blocks,3,transfer,options){
+                        Ok(r)=>r.map(|r|r.result.contraction),
+                        Err(Gf2Error::StateBudget)=>None,
+                        Err(e)=>return Err(e),
+                    }
+                }
                 Err(Gf2Error::StateBudget)=>None,
                 Err(e)=>return Err(e),
             },
@@ -1438,5 +1710,132 @@ mod tests{
         assert_eq!(contract_basis_transfer(4,&blocks,3,PairwiseTransferBudget{
             work:1,..transfer_budget()}),Err(Gf2Error::StateBudget));
         assert_eq!(contract_basis_transfer(4,&blocks,4,transfer_budget()),Err(Gf2Error::InvalidShape));
+    }
+
+    fn basis_search_options()->BasisSearchOptions{
+        BasisSearchOptions{rounds:8,trials:128,work:300_000}
+    }
+
+    #[test]
+    fn invertible_basis_exchange_preserves_all_original_forms(){
+        let forms:Vec<_>=(1..16usize).map(|mask|{
+            let indices:Vec<_>=(0..4).filter(|&i|mask&(1usize<<i)!=0).collect();
+            v(4,&indices)
+        }).collect();
+        let refs:Vec<_>=forms.iter().collect();
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default()};
+        let (rank,expressions)=sparse_transfer_basis(4,&refs,&vec![1;forms.len()],&mut m).unwrap();
+        assert_eq!(rank,4);
+        for (id,row) in expressions.iter().enumerate(){
+            if row.len()<2{continue;}
+            for &j in row{
+                let next=exchange_transfer_basis(&expressions,id,j,&mut m).unwrap();
+                assert_eq!(next[id],vec![j]);
+                let mut selected=vec![None;rank];
+                for (form,coordinates) in forms.iter().zip(&next){
+                    if let [k]=coordinates.as_slice(){
+                        assert!(selected[*k].replace(form).is_none());
+                    }
+                }
+                for (form,coordinates) in forms.iter().zip(&next){
+                    let mut reconstructed=BitVector::zero(4);
+                    for &k in coordinates{reconstructed.xor_assign(selected[k].unwrap()).unwrap();}
+                    assert_eq!(&reconstructed,form);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exchange_search_recovers_a_rejected_four_coordinate_pullback(){
+        let units:Vec<_>=(0..4).map(|i|[v(4,&[i])]).collect();
+        let left=[v(4,&[0,1])];let right=[v(4,&[2,3])];
+        let parity=[v(4,&[0,1,2,3])];
+        let mut blocks=Vec::new();
+        for f in &units{
+            blocks.push(DynamicWeight{forms:f,weights:&[1,2]});
+            blocks.push(DynamicWeight{forms:f,weights:&[1,3]});
+            blocks.push(DynamicWeight{forms:f,weights:&[2,1]});
+        }
+        blocks.extend([DynamicWeight{forms:&left,weights:&[1,2]},
+            DynamicWeight{forms:&right,weights:&[3,1]},
+            DynamicWeight{forms:&parity,weights:&[1,0]}]);
+        assert_eq!(contract_basis_transfer(4,&blocks,3,transfer_budget()),Ok(None));
+        let got=contract_optimized_basis_transfer(4,&blocks,3,transfer_budget(),
+            basis_search_options()).unwrap().unwrap();
+        assert!(got.search.exchanges>=1);
+        assert_eq!(got.search.initial_width,None);
+        assert_eq!(got.search.final_width,Some(1));
+        assert_eq!(got.result.contraction.stats.maximum_interface_rank,1);
+        assert_eq!(got.result.contraction.value,dynamic::contract(4,&blocks,16).unwrap().value);
+        let integrated=contract(4,&blocks,RecursiveBudget{nodes:128,interfaces:32}).unwrap();
+        assert_eq!(integrated.value,got.result.contraction.value);
+        assert_eq!(integrated.nodes,5);
+    }
+
+    #[test]
+    fn exchange_search_reduces_an_already_admitted_boundary(){
+        let units:Vec<_>=(0..3).map(|i|[v(3,&[i])]).collect();
+        let pair=[v(3,&[0,1])];let triple=[v(3,&[0,1,2])];
+        let mut blocks=Vec::new();
+        for f in &units{
+            blocks.push(DynamicWeight{forms:f,weights:&[1,2]});
+            blocks.push(DynamicWeight{forms:f,weights:&[2,3]});
+        }
+        blocks.extend([DynamicWeight{forms:&pair,weights:&[1,3]},
+            DynamicWeight{forms:&triple,weights:&[2,1]}]);
+        let original=contract_basis_transfer(3,&blocks,3,transfer_budget()).unwrap().unwrap();
+        assert_eq!(original.contraction.stats.maximum_interface_rank,2);
+        let got=contract_optimized_basis_transfer(3,&blocks,3,transfer_budget(),
+            basis_search_options()).unwrap().unwrap();
+        assert_eq!(got.search.initial_width,Some(2));
+        assert_eq!(got.search.final_width,Some(1));
+        assert_eq!(got.search.initial_interface_states,Some(7));
+        assert_eq!(got.search.final_interface_states,Some(5));
+        assert_eq!(got.result.contraction.stats.interface_states,5);
+        assert_eq!(got.result.contraction.value,original.contraction.value);
+    }
+
+    #[test]
+    fn optimized_basis_is_exact_on_small_weighted_dependent_maps(){
+        for a in 1..8u64{for b in 1..8u64{for c in 1..8u64{
+            let f=[BitVector::from_words(3,vec![a]).unwrap(),
+                BitVector::from_words(3,vec![b]).unwrap(),
+                BitVector::from_words(3,vec![a^b]).unwrap()];
+            let g=[BitVector::from_words(3,vec![c]).unwrap(),
+                BitVector::from_words(3,vec![b^c]).unwrap()];
+            let blocks=[DynamicWeight{forms:&f,weights:&[1,2,0,3,2,4,0,1]},
+                DynamicWeight{forms:&g,weights:&[3,1,2,0]}];
+            let got=contract_optimized_basis_transfer(3,&blocks,3,transfer_budget(),
+                basis_search_options()).unwrap().unwrap();
+            assert_eq!(got.result.contraction.value,dynamic::contract(3,&blocks,32).unwrap().value);
+            assert!(got.search.completed_trials<=got.search.attempted_trials);
+            if let Some(n)=got.search.final_interface_states{
+                assert_eq!(n,got.result.contraction.stats.interface_states);
+            }
+        }}}
+    }
+
+    #[test]
+    fn optional_search_exhaustion_preserves_the_original_basis_and_total_budget(){
+        let f=[v(3,&[0]),v(3,&[1]),v(3,&[0,1])];
+        let g=[v(3,&[2]),v(3,&[1,2])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[1,2,3,4,5,6,7,8]},
+            DynamicWeight{forms:&g,weights:&[1,3,2,1]}];
+        let ordinary=contract_basis_transfer(3,&blocks,3,transfer_budget()).unwrap().unwrap();
+        let got=contract_optimized_basis_transfer(3,&blocks,3,transfer_budget(),
+            BasisSearchOptions{rounds:8,trials:128,work:1}).unwrap().unwrap();
+        assert_eq!(got.search.planning_work,1);
+        assert_eq!(got.search.exchanges,0);
+        assert_eq!(got.result.contraction.value,ordinary.contraction.value);
+        assert_eq!(got.result.contraction.stats.work,ordinary.contraction.stats.work+1);
+        let disabled=contract_optimized_basis_transfer(3,&blocks,3,transfer_budget(),
+            BasisSearchOptions{rounds:8,trials:0,work:10000}).unwrap().unwrap();
+        assert_eq!(disabled.result,ordinary);
+        assert_eq!(disabled.search,BasisSearchStats::default());
+        let bounded=contract_optimized_basis_transfer(3,&blocks,3,transfer_budget(),
+            BasisSearchOptions{rounds:8,trials:1,work:10000}).unwrap().unwrap();
+        assert!(bounded.search.attempted_trials<=1);
+        assert_eq!(bounded.result.contraction.value,ordinary.contraction.value);
     }
 }
