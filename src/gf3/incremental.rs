@@ -435,6 +435,17 @@ impl IncrementalReach{
         }else{stats.quotient_plan_hits=1;}
         Ok(())
     }
+    /// Compile the exact set of distinct reachable targets of the
+    /// current index. The returned space is an immutable snapshot.
+    /// No Boolean assignment multiplicity or witness is stored.
+    pub fn compile_target_space(&mut self)
+        ->Result<(super::symbolic::TargetSpace,ReachStats),Gf3Error>{
+        let mut stats=ReachStats::default();let l=self.limits;
+        self.ensure_saturation(&mut stats)?;
+        let snapshot=self.saturation.as_ref().ok_or(Gf3Error::Invariant)?;
+        let space=snapshot.plan.compile_symbolic(self.width,&mut stats,l)?;
+        Ok((space,stats))
+    }
     fn admit_batch(&self,targets:&[TritVector],witnesses:bool)->Result<(),Gf3Error>{
         if targets.len()>MAX_BATCH_TARGETS{return Err(Gf3Error::WorkBudget);}
         if targets.iter().any(|t|!t.valid(self.width)){return Err(Gf3Error::InvalidShape);}
