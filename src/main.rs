@@ -90,6 +90,9 @@ struct ShellOutput {
     render: &'static str,
     insert_table: String,
     widths: Vec<i32>,
+    max_rows: Option<usize>,
+    max_width: usize,
+    columnwise: bool,
     changes: bool,
     header: bool,
     csv: bool,
@@ -100,7 +103,7 @@ struct ShellOutput {
 }
 impl Default for ShellOutput {
     fn default() -> Self {
-        Self { separator: "\t".into(), row_separator: "\n".into(), render: "delimited", insert_table: "table".into(), widths: Vec::new(), changes: false, header: true, csv: false, json: None, trash: false, null: None, quiet_status: false }
+        Self { separator: "\t".into(), row_separator: "\n".into(), render: "delimited", insert_table: "table".into(), widths: Vec::new(), max_rows: Some(40), max_width: 0, columnwise: false, changes: false, header: true, csv: false, json: None, trash: false, null: None, quiet_status: false }
     }
 }
 impl ShellOutput {
@@ -125,6 +128,7 @@ impl ShellOutput {
                 self.mode("", false);
                 self.json = Some(mode == "jsonlines");
             }
+            "duckbox" => {self.mode("|",false);self.render="duckbox";}
             "ascii" => {self.mode("\x1f",false);self.row_separator="\x1e".into();self.render="ascii";}
             "line" | "markdown" | "html" | "latex" | "quote" | "insert" | "column" | "table" | "box" => {
                 self.mode("|",false);
@@ -215,6 +219,7 @@ struct ShellState {
     echo: bool,
     timer: bool,
     timer_digits: usize,
+    last: Option<DuckboxResult>,
     redirected: Option<std::fs::File>,
     once: Option<std::fs::File>,
 }
@@ -245,7 +250,7 @@ fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
             Some("-batch") => batch = true,
             Some("-no-stdin") => no_stdin = true,
             Some("-bail") => actions.push(ShellAction::Bail),
-            Some(mode @ ("-csv" | "-tabs" | "-list" | "-json" | "-jsonlines" | "-trash" | "-ascii" | "-line" | "-markdown" | "-html" | "-latex" | "-quote" | "-column" | "-table" | "-box")) =>
+            Some(mode @ ("-csv" | "-tabs" | "-list" | "-json" | "-jsonlines" | "-trash" | "-ascii" | "-line" | "-markdown" | "-html" | "-latex" | "-quote" | "-column" | "-table" | "-box" | "-duckbox")) =>
                 actions.push(ShellAction::Mode(mode[1..].into())),
             Some("-header") => actions.push(ShellAction::Header(true)),
             Some("-noheader") => actions.push(ShellAction::Header(false)),
@@ -486,6 +491,7 @@ fn run_dot(database: &mut MvccDatabase, db: &mut rustedduck::database::SqlConnec
             *db = next.connect();
             *database = next;
             state.path = path;
+            state.last = None;
         }
         [".import", rest @ ..] => {
             let mut separator = state.output.separator.clone();
@@ -523,6 +529,29 @@ fn run_dot(database: &mut MvccDatabase, db: &mut rustedduck::database::SqlConnec
                 .collect::<Result<Vec<_>,_>>()?;
             if widths.len()>256||widths.iter().any(|w|w.unsigned_abs()>4096){return Err(invalid_cli("column width limit"));}
             state.output.widths=widths;
+        }
+        [".maxrows", n] => {
+            let n=n.parse::<i64>().map_err(|_|invalid_cli("invalid row limit"))?;
+            state.output.max_rows=match n{
+                -1=>None,0..=1_000_000=>Some(n as usize),
+                _=>return Err(invalid_cli("maxrows must be -1 or 0..1000000")),
+            };
+        }
+        [".maxwidth", n] => {
+            let n=n.parse::<usize>().map_err(|_|invalid_cli("invalid width limit"))?;
+            if n>16384{return Err(invalid_cli("maxwidth must be 0..16384"));}
+            state.output.max_width=n;
+        }
+        [".columns"] => state.output.columnwise=true,
+        [".rows"] => state.output.columnwise=false,
+        [".last"] => {
+            let last=state.last.as_ref().ok_or_else(||invalid_cli("no retained query result"))?;
+            let mut format=state.output.clone();
+            format.max_rows=None;format.max_width=16384;
+            let mut once=state.once.take();
+            let target:&mut dyn Write=if let Some(file)=once.as_mut(){file}
+                else if let Some(file)=state.redirected.as_mut(){file}else{out};
+            render_duckbox(&format,target,last)?;
         }
         [".changes", value] => state.output.changes=dot_bool(value)?,
         [".cd", path] => std::env::set_current_dir(path)?,
@@ -603,7 +632,7 @@ fn run_dot(database: &mut MvccDatabase, db: &mut rustedduck::database::SqlConnec
             writeln!(target, "{}", rest.join(" "))?;
             target.flush()?;
         }
-        [".help"] => writeln!(out, ".mode ascii|box|column|csv|html|insert|json|jsonlines|latex|line|list|markdown|quote|table|tabs|trash\n.width N...\n.changes on|off\n.cd DIRECTORY\n.about\n.headers on|off\n.bail on|off\n.separator COL [ROW]\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off [DIGITS]\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schema [LIKE]\n.dump [LIKE...]\n.open [FILE]\n.databases\n.version\n.import [--csv|--ascii] [--skip N] FILE TABLE\n.schemas\n.checkpoint\n.compact\n.quit")?,
+        [".help"] => writeln!(out, ".mode ascii|box|column|csv|duckbox|html|insert|json|jsonlines|latex|line|list|markdown|quote|table|tabs|trash\n.maxrows COUNT\n.maxwidth COUNT\n.last\n.columns\n.rows\n.width N...\n.changes on|off\n.cd DIRECTORY\n.about\n.headers on|off\n.bail on|off\n.separator COL [ROW]\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off [DIGITS]\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schema [LIKE]\n.dump [LIKE...]\n.open [FILE]\n.databases\n.version\n.import [--csv|--ascii] [--skip N] FILE TABLE\n.schemas\n.checkpoint\n.compact\n.quit")?,
         [".checkpoint" | ".compact"] => {
             let result = if args[0] == ".compact" { database.compact() } else { database.checkpoint() };
             result.map_err(|e| io::Error::other(format!("{e:?}")))?;
@@ -636,7 +665,7 @@ fn run_shell_script(database: &mut MvccDatabase, db: &mut rustedduck::database::
             let mut once = state.once.take();
             let mut target: &mut dyn Write = if let Some(file) = once.as_mut() { file }
                 else if let Some(file) = state.redirected.as_mut() { file } else { out };
-            let result = run_sql_script(db, statement, &state.output, &mut target, err, state.bail);
+            let result = run_sql_script_retained(db, statement, &state.output, &mut target, err, state.bail, &mut state.last);
             if state.timer { writeln!(err, "Run Time (s): real {:.*}", state.timer_digits, started.elapsed().as_secs_f64())?; }
             state.failed |= result?;
         }
@@ -697,13 +726,28 @@ fn split_shell(script: &str) -> Vec<(&str, bool)> {
 
 fn run_sql_script(db: &mut rustedduck::database::SqlConnection, script: &str,
     format: &ShellOutput, out: &mut impl Write, err: &mut impl Write, bail: bool) -> io::Result<bool> {
+    run_sql_script_retained(db,script,format,out,err,bail,&mut None)
+}
+fn run_sql_script_retained(db: &mut rustedduck::database::SqlConnection, script: &str,
+    format: &ShellOutput, out: &mut impl Write, err: &mut impl Write, bail: bool,
+    retained:&mut Option<DuckboxResult>) -> io::Result<bool> {
     let mut failed = false;
     for statement in split_sql(script) {
-        match db.execute(statement.trim()) {
-            Ok(ResultSet::Affected(n)) => {
+        let executed=if format.render=="duckbox"{db.execute_typed(statement.trim())}
+            else{db.execute(statement.trim()).map(|r|(Vec::new(),r))};
+        match executed {
+            Ok((_,ResultSet::Affected(n))) => {
                 if !format.quiet_status || format.changes { writeln!(out, "OK {n}")?; }
             }
-            Ok(ResultSet::Rows { columns, rows }) => {
+            Ok((types,ResultSet::Rows { columns, rows })) => {
+                if format.render=="duckbox"{
+                    let result=DuckboxResult{types,columns,rows};
+                    render_duckbox(format,out,&result)?;
+                    *retained=Some(result);
+                    continue;
+                }
+                // A stale Duckbox result must never masquerade as the latest query.
+                *retained=None;
                 if format.trash { continue; }
                 if let Some(lines) = format.json {
                     json_rows(out, &columns, rows, lines)?;
@@ -783,6 +827,147 @@ fn shell_display_cell(s:&str)->String{
         if c.is_control(){out.extend(c.escape_default());}else{out.push(c);}
     }
     out
+}
+struct DuckboxResult{
+    types:Vec<rustedduck::types::LogicalType>,
+    columns:Vec<String>,
+    rows:Vec<Vec<Value>>,
+}
+fn duckbox_type(t:rustedduck::types::LogicalType)->String{
+    use rustedduck::types::LogicalType as T;
+    use rustedduck::nested::NestedType as N;
+    fn nested(t:&N)->String{
+        match t{
+            N::Scalar(t)=>duckbox_type(*t),
+            N::List(t)=>format!("{}[]",nested(t)),
+            N::Array(t,n)=>format!("{}[{n}]",nested(t)),
+            N::Map(k,v)=>format!("MAP({}, {})",nested(k),nested(v)),
+            N::Struct(fields)|N::Union(fields)=>{
+                let kind=if matches!(t,N::Struct(_)){"STRUCT"}else{"UNION"};
+                let fields=fields.iter().map(|f|format!("{} {}",shell_sql_identifier(&f.name),nested(&f.ty))).collect::<Vec<_>>();
+                format!("{kind}({})",fields.join(", "))
+            }
+            N::Tuple(fields)=>format!("TUPLE({})",fields.iter().map(nested).collect::<Vec<_>>().join(", ")),
+            N::Enum(labels)=>format!("ENUM({})",labels.iter().map(|s|shell_sql_quote(s)).collect::<Vec<_>>().join(", ")),
+            N::Json=>"JSON".into(),
+        }
+    }
+    match t{
+        T::Decimal(d)=>format!("DECIMAL({},{})",d.width(),d.scale()),
+        T::DecimalList(d)=>format!("{}[]",duckbox_type(T::Decimal(d))),
+        T::DecimalArray(d,n)=>format!("{}[{n}]",duckbox_type(T::Decimal(d))),
+        T::BigIntList=>"BIGINT[]".into(),T::BigIntArray(n)=>format!("BIGINT[{n}]"),
+        T::UBigIntList=>"UBIGINT[]".into(),T::UBigIntArray(n)=>format!("UBIGINT[{n}]"),
+        T::TextList=>"VARCHAR[]".into(),T::TextArray(n)=>format!("VARCHAR[{n}]"),
+        T::BoolList=>"BOOLEAN[]".into(),T::BoolArray(n)=>format!("BOOLEAN[{n}]"),
+        T::FloatList=>"FLOAT[]".into(),T::FloatArray(n)=>format!("FLOAT[{n}]"),
+        T::DoubleList=>"DOUBLE[]".into(),T::DoubleArray(n)=>format!("DOUBLE[{n}]"),
+        T::TimestampS=>"TIMESTAMP_S".into(),T::TimestampMs=>"TIMESTAMP_MS".into(),
+        T::TimestampNs=>"TIMESTAMP_NS".into(),T::TimestampTz=>"TIMESTAMPTZ".into(),
+        T::TimeTz=>"TIMETZ".into(),T::Nested(bytes)=>N::decode_schema(bytes).map(|t|nested(&t)).unwrap_or_else(|_|"NESTED".into()),
+        T::Map(_,_)=>"MAP".into(),
+        _=>format!("{t:?}").to_ascii_uppercase(),
+    }
+}
+fn duckbox_numeric(t:rustedduck::types::LogicalType)->bool{
+    use rustedduck::types::LogicalType as T;
+    matches!(t,T::BigInt|T::TinyInt|T::SmallInt|T::Integer|T::UTinyInt|T::USmallInt|T::UInteger|
+        T::UBigInt|T::HugeInt|T::UHugeInt|T::Float|T::Double|T::Decimal(_))
+}
+fn duckbox_clip(s:&str,width:usize)->String{
+    if s.chars().count()<=width{return s.to_owned();}
+    if width==0{return String::new();}
+    s.chars().take(width-1).chain(std::iter::once('…')).collect()
+}
+fn render_duckbox(f:&ShellOutput,out:&mut dyn Write,result:&DuckboxResult)->io::Result<()>{
+    let count=result.rows.len();let n=result.columns.len();
+    if result.types.len()!=n||result.rows.iter().any(|r|r.len()!=n){
+        return Err(io::Error::other("Duckbox result/schema mismatch"));
+    }
+    if n==0{writeln!(out,"0 columns")?;return Ok(());}
+    let visible=f.max_rows.unwrap_or(count).min(count);
+    let hidden=visible<count;
+    let head=if hidden{(visible+1)/2}else{visible};
+    let tail=visible-head;
+    let mut data=Vec::with_capacity(visible+usize::from(hidden));
+    for r in &result.rows[..head]{data.push(Some(r));}
+    if hidden{data.push(None);}
+    if tail!=0{for r in &result.rows[count-tail..]{data.push(Some(r));}}
+    if f.columnwise{
+        for (c,name) in result.columns.iter().enumerate(){
+            writeln!(out,"{} ({})",shell_display_cell(name),duckbox_type(result.types[c]))?;
+            for row in &data{
+                match row{
+                    Some(row)=>writeln!(out,"  {}",shell_display_cell(&shell_cell(row[c].clone(),f.null_text())))?,
+                    None=>writeln!(out,"  …")?,
+                }
+            }
+        }
+        writeln!(out,"{count} rows, {n} columns{}",if hidden{format!(" ({visible} shown)")}else{String::new()})?;
+        return out.flush();
+    }
+    let width=if f.max_width==0{std::env::var("COLUMNS").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(120).clamp(20,16384)}
+        else{f.max_width.clamp(8,16384)};
+    let headers=result.columns.iter().map(|s|shell_display_cell(s)).collect::<Vec<_>>();
+    let types=result.types.iter().map(|&t|duckbox_type(t)).collect::<Vec<_>>();
+    // Bound the visible column count first; reserve a column for the omission marker.
+    let max_columns=((width.saturating_sub(1))/4).max(1);
+    let omitted=n>max_columns;
+    let shown=if omitted{max_columns.saturating_sub(1)}else{n};
+    let mut cells=Vec::with_capacity(data.len());
+    for row in data{
+        let mut values=(0..shown).map(|c|match row{
+            Some(row)=>shell_display_cell(&shell_cell(row[c].clone(),f.null_text())),
+            None=>"…".into(),
+        }).collect::<Vec<_>>();
+        if omitted{values.push("…".into());}
+        cells.push(values);
+    }
+    let mut heads=headers[..shown].to_vec();let mut kinds=types[..shown].to_vec();
+    if omitted{heads.push("…".into());kinds.push(String::new());}
+    let mut widths=(0..heads.len()).map(|c|{
+        cells.iter().map(|row|row[c].chars().count())
+            .chain([heads[c].chars().count(),kinds[c].chars().count(),1]).max().unwrap_or(1)
+            .min(width)
+    }).collect::<Vec<_>>();
+    let available=width.saturating_sub(3*widths.len()+1).max(widths.len());
+    // Allocate spare display width fairly without repeatedly scanning long cells.
+    let natural=widths.clone();let sum:usize=widths.iter().sum();
+    if sum>available{
+        widths.fill(1);
+        let mut spare=available.saturating_sub(widths.len());
+        while spare>0{
+            let mut changed=false;
+            for (w,&want) in widths.iter_mut().zip(&natural){
+                if *w<want&&spare>0{*w+=1;spare-=1;changed=true;}
+            }
+            if !changed{break;}
+        }
+    }
+    let rule=|out:&mut dyn Write,left:&str,mid:&str,right:&str|->io::Result<()>{
+        write!(out,"{left}")?;
+        for (i,&w) in widths.iter().enumerate(){
+            if i!=0{write!(out,"{mid}")?;}
+            write!(out,"{}", "─".repeat(w+2))?;
+        }
+        writeln!(out,"{right}")
+    };
+    let row=|out:&mut dyn Write,values:&[String],numeric:bool|->io::Result<()>{
+        write!(out,"│")?;
+        for (c,(value,&w)) in values.iter().zip(&widths).enumerate(){
+            let v=duckbox_clip(value,w);
+            if numeric&&c<shown&&duckbox_numeric(result.types[c]){write!(out," {v:>w$} │")?;}
+            else{write!(out," {v:<w$} │")?;}
+        }
+        writeln!(out)
+    };
+    rule(out,"┌","┬","┐")?;
+    row(out,&heads,false)?;row(out,&kinds,false)?;
+    rule(out,"├","┼","┤")?;
+    for values in &cells{row(out,values,true)?;}
+    rule(out,"└","┴","┘")?;
+    writeln!(out,"{count} rows, {n} columns{}",if hidden{format!(" ({visible} shown)")}else{String::new()})?;
+    out.flush()
 }
 fn render_shell_rows(f:&ShellOutput,out:&mut impl Write,columns:&[String],rows:Vec<Vec<Value>>)->io::Result<()>{
     if rows.iter().any(|r|r.len()!=columns.len()){return Err(io::Error::other("result row/schema mismatch"));}
@@ -991,6 +1176,25 @@ fn shell_cell(value: Value, null: &str) -> String {
 #[cfg(test)]
 mod sql_cli_tests {
     use super::*;
+    #[test]
+    fn duckbox_limits_display_and_last_reuses_bound_result(){
+        let mut database=MvccDatabase::default();
+        let mut db=database.connect();
+        let mut state=ShellState::default();let(mut out,mut err)=(Vec::new(),Vec::new());
+        run_shell_script(&mut database,&mut db,&mut state,
+            ".mode duckbox\n.maxrows 2\n.maxwidth 32\nCREATE TABLE t(id INTEGER);\nINSERT INTO t VALUES (1),(2),(3),(4);\nSELECT id FROM t ORDER BY id;",
+            &mut out,&mut err,0).unwrap();
+        let first=String::from_utf8(out).unwrap();
+        assert!(first.contains("INTEGER"));
+        assert!(first.contains("4 rows, 1 columns (2 shown)"));
+        assert!(first.contains('…'));assert!(err.is_empty());
+        let mut out=Vec::new();
+        run_shell_script(&mut database,&mut db,&mut state,".last",&mut out,&mut err,0).unwrap();
+        let full=String::from_utf8(out).unwrap();
+        assert!(full.contains("│  2 │")||full.contains("2 │"));
+        assert!(!full.contains("shown"));
+        assert!(state.last.as_ref().is_some_and(|r|r.rows.len()==4));
+    }
     #[test]
     fn output_formats_escape_and_preserve_sql_types(){
         let cols=vec!["id".into(),"text".into(),"missing".into()];
