@@ -306,8 +306,8 @@ impl ShellOutput {
         }
     }
     fn cell(&self, out: &mut impl Write, cell: &str, force_quote: bool) -> io::Result<()> {
-        if self.csv && (force_quote || cell.contains('"') || cell.contains('\r') || cell.contains('\n')
-            || cell.contains(self.separator.as_str())) {
+        if self.csv && (force_quote || cell.starts_with('\u{feff}') || cell.contains('"') || cell.contains('\r') || cell.contains('\n')
+            || cell.contains(self.separator.as_str()) || cell.contains(self.row_separator.as_str())) {
             write!(out, "\"{}\"", cell.replace('"', "\"\""))
         } else {
             write!(out, "{cell}")
@@ -651,7 +651,7 @@ fn parse_delimited_bounded(text:&str,separator:&str,csv:bool,null_marker:&str,
     if sep.len()!=1{return Err(invalid_cli("import requires a single-character separator"));}
     let sep=sep[0];
     if csv&&sep=='"'{return Err(invalid_cli("CSV separator cannot be a quote"));}
-    if csv&&(null_marker.contains(sep)||null_marker.contains('"')||null_marker.contains('\r')||null_marker.contains('\n')){
+    if csv&&(null_marker.starts_with('\u{feff}')||null_marker.contains(sep)||null_marker.contains('"')||null_marker.contains('\r')||null_marker.contains('\n')){
         return Err(invalid_cli("CSV NULL marker must be an unquoted field"));
     }
     // ASCII mode pairs the unit separator with the record separator.
@@ -712,7 +712,10 @@ fn import_delimited(db:&mut rustedduck::database::SqlConnection,text:&str,table:
         return Err(invalid_cli("invalid import table name"));
     }
     let target=target.join(".");
-    let mut rows=parse_delimited(text.strip_prefix('\u{feff}').unwrap_or(text),separator,csv,null_marker)?;
+    // CSV permits a leading UTF-8 BOM; raw ASCII framing does not
+    // reserve it and must preserve a literal U+FEFF in the first field.
+    let text=if csv{text.strip_prefix('\u{feff}').unwrap_or(text)}else{text};
+    let mut rows=parse_delimited(text,separator,csv,null_marker)?;
     if skip>rows.len(){return Err(invalid_cli("import skip exceeds record count"));}
     rows.drain(..skip);
     let count=rows.len();
@@ -1400,9 +1403,15 @@ fn render_shell_rows(f:&ShellOutput,out:&mut impl Write,columns:&[String],rows:V
             }
         }
         "delimited"=>{
-            if f.csv&&(f.null_text().contains(f.separator.as_str())||f.null_text().contains('"')
-                ||f.null_text().contains('\r')||f.null_text().contains('\n')){
-                return Err(invalid_cli("CSV NULL marker must be an unquoted field"));
+            if f.csv{
+                validate_separator(&f.separator)?;
+                if f.separator.chars().count()!=1||f.separator=="\""{
+                    return Err(invalid_cli("CSV requires one non-quote field separator"));
+                }
+                if f.null_text().starts_with('\u{feff}')||f.null_text().contains(f.separator.as_str())||f.null_text().contains('"')
+                    ||f.null_text().contains('\r')||f.null_text().contains('\n')||f.null_text().contains(f.row_separator.as_str()){
+                    return Err(invalid_cli("CSV NULL marker must be an unquoted field"));
+                }
             }
             if f.header{f.row(out,columns)?;}
             for row in rows{f.value_row(out,row)?;}
@@ -1982,6 +1991,25 @@ mod sql_cli_tests {
         assert_eq!(out, b"1,\"\"\n2,\n3,\"a,b\"\n");
         assert_eq!(import_delimited(&mut db, std::str::from_utf8(&out).unwrap(), "target", ",", true, 0,"").unwrap(), 3);
         assert_eq!(db.execute("SELECT * FROM target ORDER BY id").unwrap(), db.execute("SELECT * FROM source ORDER BY id").unwrap());
+    }
+    #[test]
+    fn delimited_transport_preserves_leading_bom_and_rejects_bad_csv_separator(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(s VARCHAR)").unwrap();
+        let mut f=ShellOutput::default();f.set_mode("csv").unwrap();f.header=false;
+        let mut out=Vec::new();
+        render_shell_rows(&f,&mut out,&["s".into()],vec![vec![Value::Text("\u{feff}data".into())]]).unwrap();
+        assert_eq!(std::str::from_utf8(&out).unwrap(),"\"\u{feff}data\"\n");
+        assert_eq!(import_delimited(&mut c,std::str::from_utf8(&out).unwrap(),"t",",",true,0,"").unwrap(),1);
+        assert_eq!(import_delimited(&mut c,"\u{feff}external\n","t",",",true,0,"").unwrap(),1);
+        assert_eq!(import_delimited(&mut c,"\u{feff}raw\x1e","t","\x1f",false,0,"NULL").unwrap(),1);
+        let ResultSet::Rows{rows,..}=c.execute("SELECT s FROM t").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Text("\u{feff}data".into())],vec![Value::Text("external".into())],vec![Value::Text("\u{feff}raw".into())]]);
+        for separator in ["\"","::"]{
+            f.separator=separator.into();out.clear();
+            assert!(render_shell_rows(&f,&mut out,&["s".into()],vec![vec![Value::Text("x".into())]]).is_err());
+            assert!(out.is_empty());
+        }
     }
     #[test]
     fn csv_escapes_cells_and_headers() {
