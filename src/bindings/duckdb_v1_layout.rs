@@ -891,6 +891,8 @@ pub const DUCKDB_V1_IMPLEMENTED_SYMBOLS:&[&str]=&[
     "duckdb_destroy_selection_vector",
     "duckdb_selection_vector_get_data_ptr",
     "duckdb_vector_copy_sel",
+    "duckdb_param_type",
+    "duckdb_param_logical_type",
 ];
 pub fn duckdb_v1_missing_slots()->Vec<&'static str>{
     DUCKDB_V1_SLOTS.iter().copied().filter(|s|!DUCKDB_V1_IMPLEMENTED_SYMBOLS.contains(s)).collect()
