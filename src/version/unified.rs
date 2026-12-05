@@ -1118,4 +1118,86 @@ mod tests{
             warm.observations.iter().map(|o|(&o.source,o.dependencies_match,&o.changed_blocks)).collect::<Vec<_>>());
     }
 
+
+    #[test]
+    fn persistent_lane_memo_rejects_stale_binding_and_corruption(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE a(x BIGINT)"),
+            UnifiedCommand::Sql("CREATE TABLE b(x BIGINT)"),
+            UnifiedCommand::Sql("INSERT INTO a VALUES (1)"),
+            UnifiedCommand::Sql("INSERT INTO b VALUES (2)"),
+            UnifiedCommand::CaptureSql{sql:"SELECT x FROM a ORDER BY x",branch:"main",expected:CommitId(0)},
+            UnifiedCommand::CaptureSql{sql:"SELECT x FROM b ORDER BY x",branch:"main",expected:CommitId(1)}
+        ]).unwrap();
+        let at=CommitId(2);
+        let before=db.audit_sql_freshness(at,10).unwrap();
+        assert!(before.lane_memo_persisted);
+        assert_eq!(before.hashed_lane_blocks,2);
+        let path=t.0.join("lane.memo");
+        let stale=fs::read(&path).unwrap();
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql("UPDATE a SET x = 9")]).unwrap();
+        // The successful SQL commit evicts only a, retaining b across reopen.
+        drop(db);
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let recovered=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(recovered.warm_lane_blocks,1);
+        assert_eq!(recovered.hashed_lane_blocks,1);
+        assert_eq!(recovered.affected.len(),1);
+        assert!(recovered.lane_memo_persisted);
+        let valid=fs::read(&path).unwrap();
+        drop(db);
+        // Simulate a crash before cache rebinding by restoring the old file.
+        fs::write(&path,&stale).unwrap();
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert_eq!(db.revision().unwrap(),second.revision);
+        let cold=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(cold.warm_lane_blocks,0);
+        assert_eq!(cold.hashed_lane_blocks,2);
+        assert_eq!(cold.affected.len(),1);
+        assert_eq!(cold.observations.iter().map(|o|(&o.source,o.dependencies_match)).collect::<Vec<_>>(),
+            recovered.observations.iter().map(|o|(&o.source,o.dependencies_match)).collect::<Vec<_>>());
+        drop(db);
+        let mut corrupted=valid;
+        let pos=corrupted.len()-1;corrupted[pos]^=1;
+        fs::write(&path,&corrupted).unwrap();
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let repaired=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(repaired.warm_lane_blocks,0);
+        assert_eq!(repaired.hashed_lane_blocks,2);
+        assert_eq!(repaired.affected.len(),1);
+        assert!(repaired.lane_memo_persisted);
+    }
+
+    #[test]
+    fn unavailable_lane_memo_does_not_block_commit_or_audit(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE a(x BIGINT)"),
+            UnifiedCommand::Sql("INSERT INTO a VALUES (1)"),
+            UnifiedCommand::CaptureSql{sql:"SELECT x FROM a ORDER BY x",branch:"main",expected:CommitId(0)}
+        ]).unwrap();
+        // A directory cannot be replaced by the cache's atomic file rename.
+        fs::create_dir(t.0.join("lane.memo")).unwrap();
+        let report=db.audit_sql_freshness(CommitId(1),10).unwrap();
+        assert!(!report.lane_memo_persisted);
+        assert!(report.affected.is_empty());
+        let next=db.execute(first.revision,&[UnifiedCommand::Sql("CREATE TABLE b(y BIGINT)")]).unwrap();
+        assert_ne!(next.revision,first.revision);
+        let report=db.audit_sql_freshness(CommitId(1),10).unwrap();
+        assert!(!report.lane_memo_persisted);
+        assert_eq!(report.warm_lane_blocks,1);
+        assert!(report.affected.is_empty());
+        assert_eq!(db.revision().unwrap(),next.revision);
+        drop(db);
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let report=db.audit_sql_freshness(CommitId(1),10).unwrap();
+        assert_eq!(report.warm_lane_blocks,0);
+        assert_eq!(report.hashed_lane_blocks,1);
+        assert!(report.affected.is_empty());
+        assert!(!report.lane_memo_persisted);
+    }
+
 }
