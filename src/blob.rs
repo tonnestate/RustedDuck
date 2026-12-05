@@ -58,7 +58,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,CharLength,TextBitLength,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Prefix,Suffix,Contains,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf,Random,Setseed,RandomUuid,Try,SqlError,DistinctFrom(bool),Between(bool),TupleIn(bool),LikeMatch(bool,bool),SubqueryScalar,SubqueryExists,SubqueryQuantified(crate::predicate::Compare,bool),Quantified(crate::predicate::Compare,bool,bool),PreparedScalar(LogicalType),Window(crate::sql::WindowSpec)}
+pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,CharLength,TextBitLength,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Prefix,Suffix,Contains,ParseDirname,ParseDirpath,ParseFilename,ParsePath,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf,Random,Setseed,RandomUuid,Try,SqlError,DistinctFrom(bool),Between(bool),TupleIn(bool),LikeMatch(bool,bool),SubqueryScalar,SubqueryExists,SubqueryQuantified(crate::predicate::Compare,bool),Quantified(crate::predicate::Compare,bool,bool),PreparedScalar(LogicalType),Window(crate::sql::WindowSpec)}
 pub(crate) enum Output{Bytes(Vec<u8>),Text(String),Length(i64)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -77,6 +77,7 @@ impl Function{
             "concat"=>Self::ConcatMany,"concat_ws"=>Self::ConcatWs,
             "instr"|"strpos"=>Self::Instr,
             "prefix"|"starts_with"=>Self::Prefix,"suffix"|"ends_with"=>Self::Suffix,"contains"=>Self::Contains,
+            "parse_dirname"=>Self::ParseDirname,"parse_dirpath"=>Self::ParseDirpath,"parse_filename"=>Self::ParseFilename,"parse_path"=>Self::ParsePath,
             "like_escape"=>Self::LikeMatch(false,false),"ilike_escape"=>Self::LikeMatch(true,false),
             "not_like_escape"=>Self::LikeMatch(false,true),"not_ilike_escape"=>Self::LikeMatch(true,true),
             "string_split"|"str_split"|"split"|"string_to_array"=>Self::Split,
@@ -104,7 +105,7 @@ impl Function{
         Self::Upper=>"upper",Self::Lower=>"lower",Self::Replace=>"replace",Self::Translate=>"translate",
         Self::Substring=>"substring",Self::Left=>"left",Self::Right=>"right",Self::Lpad=>"lpad",
         Self::Rpad=>"rpad",Self::Repeat=>"repeat",Self::Reverse=>"reverse",Self::ConcatMany=>"concat",
-        Self::ConcatWs=>"concat_ws",Self::Instr=>"instr",Self::Prefix=>"prefix",Self::Suffix=>"suffix",Self::Contains=>"contains",Self::Split=>"string_split",
+        Self::ConcatWs=>"concat_ws",Self::Instr=>"instr",Self::Prefix=>"prefix",Self::Suffix=>"suffix",Self::Contains=>"contains",Self::ParseDirname=>"parse_dirname",Self::ParseDirpath=>"parse_dirpath",Self::ParseFilename=>"parse_filename",Self::ParsePath=>"parse_path",Self::Split=>"string_split",
         Self::SplitPart=>"split_part",Self::Chr=>"chr",
         Self::Levenshtein=>"levenshtein",Self::Damerau=>"damerau_levenshtein",Self::Hamming=>"hamming",
         Self::Jaccard=>"jaccard",Self::Jaro=>"jaro_similarity",Self::JaroWinkler=>"jaro_winkler_similarity",
@@ -133,7 +134,8 @@ impl Function{
             Self::CaseWhen=>(3..=63).contains(&n)&&n%2==1,
             Self::CaseValue=>(4..=64).contains(&n)&&n%2==0,
             Self::If=>n==3,Self::Coalesce=>(1..=32).contains(&n),Self::IfNull|Self::NullIf=>n==2,Self::TypeOf=>n==1,
-            Self::Trim|Self::LTrim|Self::RTrim=>(1..=2).contains(&n),
+            Self::Trim|Self::LTrim|Self::RTrim|Self::ParseDirname|Self::ParseDirpath|Self::ParsePath=>(1..=2).contains(&n),
+            Self::ParseFilename=>(1..=3).contains(&n),
             Self::Substring|Self::SubstringGrapheme=>(2..=3).contains(&n),
             Self::Replace|Self::Translate|Self::Lpad|Self::Rpad|Self::SplitPart=>n==3,
             Self::Left|Self::Right|Self::LeftGrapheme|Self::RightGrapheme|Self::Repeat|Self::Instr|Self::Prefix|Self::Suffix|Self::Contains|Self::Split|Self::Levenshtein|Self::Damerau|Self::Hamming|Self::Jaccard=>n==2,
@@ -148,13 +150,14 @@ impl Function{
     pub(crate) fn string_kernel(self)->bool{
         matches!(self,Self::Upper|Self::Lower|Self::Replace|Self::Translate|Self::Substring|
             Self::Left|Self::Right|Self::Lpad|Self::Rpad|Self::Repeat|Self::Reverse|
-            Self::ConcatMany|Self::ConcatWs|Self::Instr|Self::Prefix|Self::Suffix|Self::Contains|Self::Split|Self::SplitPart|Self::Chr|
+            Self::ConcatMany|Self::ConcatWs|Self::Instr|Self::Prefix|Self::Suffix|Self::Contains|Self::ParseDirname|Self::ParseDirpath|Self::ParseFilename|Self::ParsePath|Self::Split|Self::SplitPart|Self::Chr|
             Self::Levenshtein|Self::Damerau|Self::Hamming|Self::Jaccard|Self::Jaro|Self::JaroWinkler|Self::UrlEncode|Self::UrlDecode|
             Self::NfcNormalize|Self::StripAccents|Self::LengthGrapheme|Self::SubstringGrapheme|
             Self::LeftGrapheme|Self::RightGrapheme|Self::RegexpEscape)
     }
     pub(crate) fn numeric_arg(self,i:usize)->bool{
         match self{
+            Self::ParseFilename=>i==1,
             Self::Chr=>i==0,Self::Substring|Self::SubstringGrapheme=>i>=1,
             Self::Left|Self::Right|Self::LeftGrapheme|Self::RightGrapheme|Self::Lpad|Self::Rpad|Self::Repeat=>i==1,
             Self::SplitPart=>i==2,_=>false,
@@ -187,11 +190,12 @@ impl Function{
         use LogicalType::*;
         if self.string_kernel(){
             if !self.accepts_arity(types.len())||types.iter().enumerate().any(|(i,&t)|{
-                if self.score_arg(i){!matches!(t,Double)}
+                if self==Self::ParseFilename&&i==1{t!=Boolean}
+                else if self.score_arg(i){!matches!(t,Double)}
                 else if self.numeric_arg(i){!matches!(t,TinyInt|SmallInt|Integer|BigInt|UTinyInt|USmallInt|UInteger)}
                 else{t!=Varchar}
             }){return None;}
-            return Some(match self{Self::Prefix|Self::Suffix|Self::Contains=>Boolean,Self::Instr|Self::Levenshtein|Self::Damerau|Self::Hamming|Self::LengthGrapheme=>BigInt,Self::Jaccard|Self::Jaro|Self::JaroWinkler=>Double,Self::Split=>TextList,_=>Varchar});
+            return Some(match self{Self::Prefix|Self::Suffix|Self::Contains=>Boolean,Self::Instr|Self::Levenshtein|Self::Damerau|Self::Hamming|Self::LengthGrapheme=>BigInt,Self::Jaccard|Self::Jaro|Self::JaroWinkler=>Double,Self::Split|Self::ParsePath=>TextList,_=>Varchar});
         }
         match (self,types){
             (Self::Hex,[Blob|Varchar])|(Self::ToBase64,[Blob])|(Self::Decode,[Blob])=>Some(Varchar),
@@ -678,6 +682,52 @@ impl Function{
                 if count>crate::text::MAX_BYTES/s.len(){return Err("string output limit".into());}
                 out=s.repeat(count);
             }
+            Self::ParseDirname|Self::ParseDirpath|Self::ParseFilename|Self::ParsePath=>{
+                let mode_index=if self==Self::ParseFilename{2}else{1};
+                let mode=if args.len()>mode_index{text(mode_index)?}else{"both_slash"};
+                let trim=self==Self::ParseFilename&&args.len()>=2&&int(1)?!=0;
+                let is_sep=path_separator(mode)?;
+                let sep=|c:char|is_sep(c);
+                match self{
+                    Self::ParseDirname=>{
+                        let dir=s.trim_start_matches(sep).split(sep).next().unwrap_or("");
+                        push_text(&mut out,dir)?;
+                    }
+                    Self::ParseDirpath=>{
+                        if let Some(i)=s.rfind(sep){
+                            let head=&s[..i+1];
+                            let trimmed=head.trim_end_matches(sep);
+                            push_text(&mut out,if trimmed.is_empty(){head}else{trimmed})?;
+                        }
+                    }
+                    Self::ParseFilename=>{
+                        let name=s.rsplit(sep).next().unwrap_or("");
+                        let name=if trim{
+                            match name.rfind('.') {
+                                Some(i) if name[..i].chars().any(|c|c!='.')=>&name[..i],
+                                _=>name,
+                            }
+                        }else{name};
+                        push_text(&mut out,name)?;
+                    }
+                    Self::ParsePath=>{
+                        let mut parts=Vec::new();
+                        let mut total=0usize;
+                        let mut append=|part:&str|->Result<(),String>{
+                            if parts.len()>=crate::list::MAX_ELEMENTS{return Err("LIST element limit".into());}
+                            total=total.checked_add(part.len()+3+part.bytes().filter(|&b|b==0).count()).ok_or("LIST byte limit")?;
+                            if total>crate::text::MAX_BYTES{return Err("LIST byte limit".into());}
+                            parts.push(Some(std::sync::Arc::<str>::from(part)));Ok(())
+                        };
+                        if let Some(c)=s.chars().next().filter(|&c|sep(c)){
+                            append(&s[..c.len_utf8()])?;
+                        }
+                        for part in s.split(sep).filter(|p|!p.is_empty()&&*p!="."){append(part)?;}
+                        return Ok(Some(Output::Bytes(crate::list::text_encode(&parts)?)));
+                    }
+                    _=>unreachable!(),
+                }
+            }
             Self::Prefix|Self::Suffix|Self::Contains=>{
                 let needle=text(1)?;
                 let matches=match self{
@@ -1009,5 +1059,34 @@ mod scalar_text_predicate_tests{
             assert!(matches!(f.apply_string(&[Text("ä🦆x"),Null]),Ok(None)));
             assert_eq!(f.result_type(&[LogicalType::Varchar,LogicalType::Varchar]),Some(LogicalType::Boolean));
         }
+    }
+}
+
+fn path_separator(mode:&str)->Result<fn(char)->bool,String>{
+    Ok(match mode{
+        "both_slash"=>|c|c=='/'||c=='\\',
+        "forward_slash"=>|c|c=='/',
+        "backslash"=>|c|c=='\\',
+        "system"=>|c|c==std::path::MAIN_SEPARATOR,
+        _=>return Err("invalid path separator mode".into()),
+    })
+}
+
+#[cfg(test)]
+mod path_scalar_tests{
+    use super::*;
+    use StringArg::*;
+    fn text(f:Function,args:&[StringArg<'_>])->String{
+        let Some(Output::Text(s))=f.apply_string(args).unwrap()else{panic!("text");};s
+    }
+    #[test]
+    fn path_components_and_separator_modes(){
+        assert_eq!(text(Function::ParseDirname,&[Text("path/to/file.csv")]),"path");
+        assert_eq!(text(Function::ParseDirpath,&[Text("path/to/file.csv"),Text("forward_slash")]),"path/to");
+        assert_eq!(text(Function::ParseFilename,&[Text("path/to/file.csv"),Int(1),Text("forward_slash")]),"file");
+        assert_eq!(text(Function::ParseFilename,&[Text("dir\\ä.txt"),Int(0)]),"ä.txt");
+        assert_eq!(text(Function::ParseFilename,&[Text("dir\\ä.txt"),Int(0),Text("forward_slash")]),"dir\\ä.txt");
+        assert!(Function::ParseDirname.apply_string(&[Text("a/b"),Text("bad")]).is_err());
+        assert!(matches!(Function::ParsePath.apply_string(&[Null]),Ok(None)));
     }
 }
