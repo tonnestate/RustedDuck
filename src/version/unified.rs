@@ -1201,4 +1201,85 @@ mod tests{
         assert!(!report.lane_memo_persisted);
     }
 
+
+    #[test]
+    fn sparse_lane_memo_rehashes_only_changed_resident_lane_after_restart(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let rows=(0..(crate::query::BLOCK_ROWS*2+1)).map(|i|format!("({i},{i})"))
+            .collect::<Vec<_>>().join(",");
+        let insert=format!("INSERT INTO t VALUES {rows}");
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE t(x BIGINT, y BIGINT)"),
+            UnifiedCommand::Sql(&insert),
+            UnifiedCommand::CaptureSql{sql:"SELECT x,y FROM t ORDER BY x",branch:"main",expected:CommitId(0)}
+        ]).unwrap();
+        let at=CommitId(1);
+        let cold=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(cold.hashed_lane_blocks,6);
+        assert!(cold.lane_memo_persisted);
+        let update=format!("UPDATE t SET y = -1 WHERE x = {}",crate::query::BLOCK_ROWS);
+        assert!(db.execute(first.revision,&[UnifiedCommand::Sql(&update),
+            UnifiedCommand::Sql("INSERT INTO absent VALUES (1)")]).is_err());
+        let rollback=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(rollback.warm_lane_blocks,6);
+        assert!(rollback.affected.is_empty());
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql(&update)]).unwrap();
+        // Reopen before any fresh audit: sparse holes must survive disk
+        // serialization and cannot masquerade as valid old digests.
+        drop(db);
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert_eq!(db.revision().unwrap(),second.revision);
+        let changed=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(changed.hashed_lane_blocks,1);
+        assert_eq!(changed.warm_lane_blocks,5);
+        assert_eq!(changed.observations[0].changed_blocks.as_deref(),Some(&[1][..]));
+        assert!(!changed.observations[0].dependencies_match);
+        assert!(changed.lane_memo_persisted);
+        let warm=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(warm.hashed_lane_blocks,0);
+        assert_eq!(warm.warm_lane_blocks,6);
+        drop(db);
+        fs::remove_file(t.0.join("lane.memo")).unwrap();
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let reference=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(reference.hashed_lane_blocks,6);
+        assert_eq!(reference.observations[0].changed_blocks,changed.observations[0].changed_blocks);
+        assert_eq!(reference.observations[0].dependencies_match,changed.observations[0].dependencies_match);
+    }
+
+    #[test]
+    fn sparse_lane_memo_preserves_only_same_position_disk_pages(){
+        let t=Temp::new();let l=UnifiedLimits{max_sql_delta_segments:0,..UnifiedLimits::default()};
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let last=crate::query::BLOCK_ROWS*2;
+        let rows=(0..=last).map(|i|format!("({i},{i})")).collect::<Vec<_>>().join(",");
+        let insert=format!("INSERT INTO t VALUES {rows}");
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE t(x BIGINT, y BIGINT)"),
+            UnifiedCommand::Sql(&insert),
+            UnifiedCommand::CaptureSql{sql:"SELECT x,y FROM t ORDER BY x",branch:"main",expected:CommitId(0)}
+        ]).unwrap();
+        let at=CommitId(1);
+        assert_eq!(db.audit_sql_freshness(at,10).unwrap().hashed_lane_blocks,6);
+        let update=format!("UPDATE t SET y = -1 WHERE x = {last}");
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql(&update)]).unwrap();
+        let report=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(report.warm_lane_blocks,4);
+        assert_eq!(report.hashed_lane_blocks,2);
+        assert_eq!(report.observations[0].changed_blocks.as_deref(),Some(&[2][..]));
+        // Changing the first disk page can move it to the resident suffix.
+        // Old ordinal-bound hashes must not follow the relocated pages.
+        db.execute(second.revision,&[UnifiedCommand::Sql("UPDATE t SET y = -2 WHERE x = 0")]).unwrap();
+        let report=db.audit_sql_freshness(at,10).unwrap();
+        assert!(!report.observations[0].dependencies_match);
+        drop(db);
+        fs::remove_file(t.0.join("lane.memo")).unwrap();
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let cold=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(cold.observations[0].changed_blocks,report.observations[0].changed_blocks);
+        assert_eq!(cold.observations[0].schema_matches,report.observations[0].schema_matches);
+        assert_eq!(cold.observations[0].dependencies_match,report.observations[0].dependencies_match);
+    }
+
 }
