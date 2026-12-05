@@ -4,8 +4,8 @@
 //! into the committed dictionary before validating the combined table.
 use super::{copy_entry,Changes,RowIndex,RowStamp};
 use super::super::{cache_limit,error,Entry,DatabaseError,LogicalType};
-use crate::predicate::{Column,PredicateBlock,FilterProgram};
-use crate::query::{Table,QueryError,BLOCK_ROWS};
+use crate::predicate::{PredicateBlock,FilterProgram};
+use crate::query::{Table,QueryError};
 use crate::text::Dictionary;
 use std::collections::{BTreeMap,BTreeSet};
 use std::sync::Arc;
@@ -71,7 +71,65 @@ fn extract(entry:&Entry,positions:&BTreeSet<usize>,dict:&mut Dictionary)
     if values.len()!=positions.len(){return Err(error("missing MVCC row value"));}
     Ok(values)
 }
-pub(in crate::database) fn extend_ranges(table:&Table,id:usize,ranges:&mut [Option<(i64,i64)>])
+pub(in crate::database) // Preserve native immutable physical buffers across concurrent appends.
+// Dictionary coordinates are the only lanes that must be translated into
+// the merged catalog. A contiguous selection retains its flat backing.
+fn inserted_blocks(local:&Entry,inserted:&[(usize,RowStamp)],dict:&mut Dictionary)
+    ->Result<Vec<(PredicateBlock,Vec<RowStamp>)>,DatabaseError>{
+    let mut out=Vec::new();let mut offset=0usize;let mut cursor=0usize;
+    for id in 0..local.table.block_count(){
+        if cursor==inserted.len(){break;}
+        let n=block_rows(&local.table,id)?;
+        let end=offset.checked_add(n).ok_or(QueryError::Overflow)?;
+        let first=cursor;
+        while cursor<inserted.len()&&inserted[cursor].0<end{cursor+=1;}
+        if cursor==first{offset=end;continue;}
+        let group=&inserted[first..cursor];
+        let selected=group.iter().map(|(pos,_)|pos.checked_sub(offset).ok_or(QueryError::InvalidBindings))
+            .collect::<Result<Vec<_>,_>>()?;
+        let source=local.table.block_at(id)?;
+        let full=selected.len()==n&&selected.iter().copied().eq(0..n);
+        let mut columns=Vec::with_capacity(source.column_count());
+        let mut lane=0usize;
+        for &ty in &local.types{
+            let width=if ty.is_wide(){2}else{1};
+            let text=ty==LogicalType::Varchar;
+            let binary=ty.is_sequence()||ty.is_nested()||ty.is_map()||matches!(ty,LogicalType::Blob|LogicalType::BitString);
+            for j in 0..width{
+                let c=source.column(lane+j).ok_or(QueryError::InvalidBindings)?;
+                if text||binary{
+                    let mut mapping=BTreeMap::<i64,i64>::new();
+                    let mut values=Vec::with_capacity(selected.len());
+                    let mut unchanged=true;
+                    for &row in &selected{
+                        let Some(code)=c.get(row)else{values.push(None);continue;};
+                        let target=if let Some(&v)=mapping.get(&code){v}else{
+                            let v=if text{
+                                dict.intern(local.dictionary.get(code).ok_or_else(||error("invalid MVCC text coordinate"))?.as_ref())
+                            }else{
+                                dict.intern_blob(local.dictionary.get_blob(code).ok_or_else(||error("invalid MVCC binary coordinate"))?.as_ref())
+                            }.map_err(DatabaseError::Sql)?;
+                            mapping.insert(code,v);v
+                        };
+                        unchanged &= code==target;
+                        values.push(Some(target));
+                    }
+                    if !unchanged{columns.push(crate::representation::choose(values));continue;}
+                }
+                columns.push(if full{c.clone()}else{c.take(&selected).map_err(QueryError::from)?});
+            }
+            lane+=width;
+        }
+        if lane!=source.column_count(){return Err(error("MVCC physical width mismatch"));}
+        let block=PredicateBlock::from_columns(selected.len(),columns,cache_limit()).map_err(QueryError::from)?;
+        out.push((block,group.iter().map(|(_,stamp)|*stamp).collect()));
+        offset=end;
+    }
+    if cursor!=inserted.len(){return Err(error("missing MVCC inserted row"));}
+    Ok(out)
+}
+
+fn extend_ranges(table:&Table,id:usize,ranges:&mut [Option<(i64,i64)>])
     ->Result<(),DatabaseError>{
     if let Some(summary)=table.disk_blocks().and_then(|d|d.summary(id)){
         for (r,s) in ranges.iter_mut().zip(summary){
@@ -120,10 +178,10 @@ pub(super) fn merge(name:&str,current:&Entry,current_index:&RowIndex,
     let count=current.rows.checked_sub(deleted).and_then(|n|n.checked_add(inserted.len()))
         .ok_or(QueryError::Overflow)?;
     if count>max_rows{return Err(error("table row limit"));}
-    let needed=edits.values().filter_map(|&p|p).chain(inserted.iter().map(|(p,_)|*p))
-        .collect::<BTreeSet<_>>();
+    let needed=edits.values().filter_map(|&p|p).collect::<BTreeSet<_>>();
     let mut dictionary=current.dictionary.clone();
     let values=extract(local,&needed,&mut dictionary)?;
+    let appended=inserted_blocks(local,&inserted,&mut dictionary)?;
     let width=current.table.column_count();
     let required=super::super::required_lanes(&current.types,&current.not_null);
     let checks=super::super::compile_checks(&current.checks,&current.names,&current.types,&dictionary,None)?;
@@ -171,13 +229,10 @@ pub(super) fn merge(name:&str,current:&Entry,current_index:&RowIndex,
         }
         offset=end;
     }
-    for chunk in inserted.chunks(BLOCK_ROWS){
-        let columns=(0..width).map(|lane|crate::representation::choose(
-            chunk.iter().map(|(pos,_)|values[pos][lane]).collect())).collect::<Vec<Column>>();
-        let mut block=PredicateBlock::from_columns(chunk.len(),columns,cache_limit()).map_err(QueryError::from)?;
+    for (mut block,stamps) in appended{
         validate(&mut block,&required,&checks)?;
         dirty_resident.push(resident.len());resident.push(block);
-        resident_index.extend(chunk.iter().map(|(_,stamp)|*stamp));
+        resident_index.extend(stamps);
     }
     let disk=current.table.disk_blocks().map(|d|d.subset(&kept,ranges)).transpose()?;
     let mut table=Table::with_base(width,disk,resident)?;
