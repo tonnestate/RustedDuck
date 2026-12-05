@@ -640,6 +640,115 @@ fn write_inventory(w:&mut Writer,inventory:&ReplicaInventory)->Result<()>{
     for (i,d) in inventory.contents.iter().enumerate(){if i>0{w.raw(",")?;}w.hex(d)?;}
     w.raw("]}")
 }
+
+fn cognitive_request(f:&Fields<'_>,limits:MemoryJsonLimits)->Result<(CognitiveLimits,Vec<CognitiveCandidate>)>{
+    let mut context=limits.context;
+    let b=Fields::parse(f.required("budget")?)?;
+    b.allow(&["expanded_payload_bytes","objects","edges","key_bytes","logical_payload_bytes","transfer_bytes"])?;
+    let expanded=commit_id(b.text("expanded_payload_bytes")?)?.0;
+    for (field,cap) in [
+        ("objects",&mut context.max_objects),("edges",&mut context.max_edges),
+        ("key_bytes",&mut context.max_key_bytes),
+        ("logical_payload_bytes",&mut context.max_logical_payload_bytes),
+        ("transfer_bytes",&mut context.max_transfer_bytes)]{
+        if let Some(value)=b.optional(field){*cap=(*cap).min(commit_id(text(value)?)?.0);}
+    }
+    let d=ContextPlanLimits::default();
+    let plan_limits=ContextPlanLimits{context,max_candidates:d.max_candidates.min(limits.max_edits),..d};
+    let mut candidates=Vec::new();
+    for n in array(f.required("candidates")?,plan_limits.max_candidates)?{
+        let c=Fields::parse(n)?;
+        c.allow(&["revision","criticality","relevance"])?;
+        let criticality=match c.text("criticality")?{
+            "C0"=>Criticality::C0,"C1"=>Criticality::C1,"C2"=>Criticality::C2,
+            "C3"=>Criticality::C3,"C4"=>Criticality::C4,"C5"=>Criticality::C5,
+            _=>return Err(MemoryJsonError::Invalid("criticality")),
+        };
+        let raw=c.text("relevance")?;
+        if raw.is_empty()||!raw.bytes().all(|b|b.is_ascii_digit()){
+            return Err(MemoryJsonError::Invalid("relevance"));
+        }
+        let relevance=raw.parse::<u32>().map_err(|_|MemoryJsonError::Invalid("relevance"))?;
+        candidates.push(CognitiveCandidate{revision:revision(c.required("revision")?)?,criticality,relevance});
+    }
+    Ok((CognitiveLimits{plan:plan_limits,max_expanded_payload_bytes:expanded},candidates))
+}
+fn cognitive_error(e:CognitiveError)->MemoryJsonError{
+    match e{
+        CognitiveError::Plan(e)=>MemoryJsonError::ContextPlan(e),
+        CognitiveError::Invalid(s)=>MemoryJsonError::Invalid(s),
+        CognitiveError::StaleRevision(k)=>MemoryJsonError::Reason(ReasonError::StaleRevision(k)),
+        CognitiveError::Fidelity(_)=>MemoryJsonError::Invalid("cognitive fidelity failure"),
+    }
+}
+fn write_cognitive(w:&mut Writer,compiled:&CognitivePlan,expanded:usize)->Result<()>{
+    let p=&compiled.plan.package;
+    w.manifest_header(p.manifest())?;
+    w.raw(",\"profile\":")?;w.string(&compiled.profile)?;
+    w.raw(",\"fidelity\":\"exact_revision_retention\"")?;
+    w.raw(",\"entries\":")?;w.entries(p.manifest().entries())?;
+    w.raw(",\"payloads\":")?;w.payloads(p)?;w.transfer_stats(p)?;
+    w.raw(&format!(",\"expanded_payload_bytes\":{},\"expanded_payload_budget\":{},\"receipt\":[",
+        compiled.plan.stats.expanded_payload_bytes,expanded))?;
+    for (i,r) in compiled.receipt.iter().enumerate(){
+        if i>0{w.raw(",")?;}
+        w.raw("{\"revision\":")?;w.revision(&r.candidate.revision)?;
+        w.raw(",\"criticality\":")?;w.string(match r.candidate.criticality{
+            Criticality::C0=>"C0",Criticality::C1=>"C1",Criticality::C2=>"C2",
+            Criticality::C3=>"C3",Criticality::C4=>"C4",Criticality::C5=>"C5",
+        })?;
+        w.raw(&format!(",\"relevance\":{},\"disposition\":",r.candidate.relevance))?;
+        w.string(match &r.disposition{
+            CognitiveDisposition::Root=>"root",CognitiveDisposition::Dependency=>"dependency",
+            CognitiveDisposition::Deferred(_)=>"deferred",CognitiveDisposition::Noise=>"noise",
+        })?;
+        match &r.disposition{
+            CognitiveDisposition::Deferred(ContextOmission::Budget(label))=>{
+                w.raw(",\"limit\":")?;w.string(label)?;
+            }
+            CognitiveDisposition::Deferred(ContextOmission::Review{key,state})=>{
+                w.raw(",\"blocked_key\":")?;w.key(key)?;
+                w.raw(",\"review\":")?;w.string(match state{
+                    ReviewState::Untracked=>"untracked",ReviewState::Current=>"current",
+                    ReviewState::NeedsReview=>"needs_review",ReviewState::DeclaredRefuted=>"declared_refuted",
+                    ReviewState::Missing=>"missing",
+                })?;
+            }
+            _=>{}
+        }
+        w.raw("}")?;
+    }
+    w.raw("]")
+}
+fn write_search(w:&mut Writer,result:&KnowledgeSearchResult,stats:KnowledgeSearchIndexStats)->Result<()>{
+    w.raw("\"assurance\":\"lexical_and_declared_associations\",\"terms\":[")?;
+    for (i,t) in result.terms.iter().enumerate(){if i>0{w.raw(",")?;}w.string(t)?;}
+    w.raw("],\"hits\":[")?;
+    for (i,h) in result.hits.iter().enumerate(){
+        if i>0{w.raw(",")?;}
+        w.raw("{\"revision\":")?;w.revision(&h.revision)?;
+        w.raw(&format!(",\"matched_terms\":{},\"name_matches\":{},\"explicit_seed\":{}",h.matched_terms,h.name_matches,h.explicit_seed))?;
+        if let Some(path)=&h.path{
+            w.raw(",\"path\":{\"seed\":")?;w.revision(&path.seed)?;
+            w.raw(",\"edges\":[")?;
+            for (j,e) in path.edges.iter().enumerate(){
+                if j>0{w.raw(",")?;}
+                w.raw("{\"revision\":")?;w.revision(&e.revision)?;
+                w.raw(",\"relation\":")?;w.revision(&e.relation)?;
+                w.raw(",\"parent\":")?;w.key(&e.parent)?;
+                w.raw(",\"label\":")?;w.string(&e.label)?;
+                w.raw(&format!(",\"distance\":{},\"forward\":{}}}",e.distance,e.forward))?;
+            }
+            w.raw("]}")?;
+        }
+        w.raw("}")?;
+    }
+    w.raw(&format!("],\"stats\":{{\"documents\":{},\"postings\":{},\"skipped_noncurrent\":{},\"skipped_internal\":{},\"skipped_binary\":{},\"skipped_large\":{},\"skipped_long_tokens\":{},\"posting_visits\":{},\"graph_edge_visits\":{},\"candidates\":{}}}}}",
+        stats.documents,stats.postings,stats.skipped_noncurrent,stats.skipped_internal,stats.skipped_binary,
+        stats.skipped_large,stats.skipped_long_tokens,result.stats.posting_visits,result.stats.graph_edge_visits,result.stats.candidates))?;
+    Ok(())
+}
+
 fn acknowledgement(id:CommitId,max:usize)->Result<String>{
     let mut w=Writer::new(max);
     w.raw("{\"ok\":true,\"commit\":")?;w.string(&id.0.to_string())?;w.raw("}")?;
@@ -725,8 +834,10 @@ impl VersionStore{
                     s.changed_snapshot_keys,s.decoded_records,s.affected_keys,s.traversed_edges,s.skipped_snapshot_entries))?;
                 Ok(w.out)
             }
-            "search_knowledge"=>{
-                f.allow(&["op","at","text","matching","kind","seed","graph_depth","graph_neighbors","direction","label","limit"])?;
+            "search_knowledge"|"compile_search_context"=>{
+                let compile=op=="compile_search_context";
+                if compile{f.allow(&["op","at","text","matching","kind","seed","graph_depth","graph_neighbors","direction","label","limit","profile","candidates","known","budget"])?;}
+                else{f.allow(&["op","at","text","matching","kind","seed","graph_depth","graph_neighbors","direction","label","limit"])?;}
                 let at=f.id("at")?;
                 let matching=match f.optional("matching").map(text).transpose()?{
                     None|Some("all")=>SearchMatch::All,Some("any")=>SearchMatch::Any,
@@ -774,35 +885,29 @@ impl VersionStore{
                 let query=KnowledgeSearchQuery{text:f.optional("text").map(text).transpose()?.unwrap_or(""),
                     matching,kind:filter,seed:seed.as_ref(),graph_depth:depth,graph_neighbors:neighbors,
                     direction,label,limit};
-                let result=index.search(self,query,associations.as_ref()).map_err(map_error)?;
                 let stats=index.stats();
                 let mut w=Writer::new(max);
-                w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
-                w.raw(",\"assurance\":\"lexical_and_declared_associations\",\"terms\":[")?;
-                for (i,t) in result.terms.iter().enumerate(){if i>0{w.raw(",")?;}w.string(t)?;}
-                w.raw("],\"hits\":[")?;
-                for (i,h) in result.hits.iter().enumerate(){
-                    if i>0{w.raw(",")?;}
-                    w.raw("{\"revision\":")?;w.revision(&h.revision)?;
-                    w.raw(&format!(",\"matched_terms\":{},\"name_matches\":{},\"explicit_seed\":{}",h.matched_terms,h.name_matches,h.explicit_seed))?;
-                    if let Some(path)=&h.path{
-                        w.raw(",\"path\":{\"seed\":")?;w.revision(&path.seed)?;
-                        w.raw(",\"edges\":[")?;
-                        for (j,e) in path.edges.iter().enumerate(){
-                            if j>0{w.raw(",")?;}
-                            w.raw("{\"revision\":")?;w.revision(&e.revision)?;
-                            w.raw(",\"relation\":")?;w.revision(&e.relation)?;
-                            w.raw(",\"parent\":")?;w.key(&e.parent)?;
-                            w.raw(",\"label\":")?;w.string(&e.label)?;
-                            w.raw(&format!(",\"distance\":{},\"forward\":{}}}",e.distance,e.forward))?;
-                        }
-                        w.raw("]}")?;
-                    }
+                if compile{
+                    let (caps,explicit)=cognitive_request(&f,limits)?;
+                    let known=inventory(&f,caps.plan.context)?;
+                    let compiled=index.compile_context(self,query,associations.as_ref(),f.text("profile")?,&explicit,&known,
+                        SearchCompileLimits{cognitive:caps,max_path_edges:caps.plan.context.max_edges,
+                            max_receipt_key_bytes:caps.plan.context.max_key_bytes})
+                        .map_err(|e|match e{
+                            SearchCompileError::Search(e)=>map_error(e),
+                            SearchCompileError::Cognitive(e)=>cognitive_error(e),
+                            SearchCompileError::Invalid(s)=>MemoryJsonError::Invalid(s),
+                            SearchCompileError::Limit(s)=>MemoryJsonError::Limit(s),
+                        })?;
+                    write_cognitive(&mut w,&compiled.cognitive,caps.max_expanded_payload_bytes)?;
+                    w.raw(",\"retrieval\":{")?;
+                    write_search(&mut w,&compiled.search,stats)?;
                     w.raw("}")?;
+                }else{
+                    let result=index.search(self,query,associations.as_ref()).map_err(map_error)?;
+                    w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                    w.raw(",")?;write_search(&mut w,&result,stats)?;
                 }
-                w.raw(&format!("],\"stats\":{{\"documents\":{},\"postings\":{},\"skipped_noncurrent\":{},\"skipped_internal\":{},\"skipped_binary\":{},\"skipped_large\":{},\"skipped_long_tokens\":{},\"posting_visits\":{},\"graph_edge_visits\":{},\"candidates\":{}}}}}",
-                    stats.documents,stats.postings,stats.skipped_noncurrent,stats.skipped_internal,stats.skipped_binary,
-                    stats.skipped_large,stats.skipped_long_tokens,result.stats.posting_visits,result.stats.graph_edge_visits,result.stats.candidates))?;
                 Ok(w.out)
             }
             "associate_knowledge"|"recall_associations"=>{
@@ -1135,83 +1240,14 @@ impl VersionStore{
             }
             "plan_cognitive_context"=>{
                 f.allow(&["op","at","profile","candidates","known","budget"])?;
-                let mut context=limits.context;
-                let b=Fields::parse(f.required("budget")?)?;
-                b.allow(&["expanded_payload_bytes","objects","edges","key_bytes","logical_payload_bytes","transfer_bytes"])?;
-                let expanded=commit_id(b.text("expanded_payload_bytes")?)?.0;
-                for (field,cap) in [
-                    ("objects",&mut context.max_objects),("edges",&mut context.max_edges),
-                    ("key_bytes",&mut context.max_key_bytes),
-                    ("logical_payload_bytes",&mut context.max_logical_payload_bytes),
-                    ("transfer_bytes",&mut context.max_transfer_bytes)]{
-                    if let Some(value)=b.optional(field){*cap=(*cap).min(commit_id(text(value)?)?.0);}
-                }
-                let d=ContextPlanLimits::default();
-                let plan_limits=ContextPlanLimits{context,max_candidates:d.max_candidates.min(limits.max_edits),..d};
-                let mut candidates=Vec::new();
-                for n in array(f.required("candidates")?,plan_limits.max_candidates)?{
-                    let c=Fields::parse(n)?;
-                    c.allow(&["revision","criticality","relevance"])?;
-                    let criticality=match c.text("criticality")?{
-                        "C0"=>Criticality::C0,"C1"=>Criticality::C1,"C2"=>Criticality::C2,
-                        "C3"=>Criticality::C3,"C4"=>Criticality::C4,"C5"=>Criticality::C5,
-                        _=>return Err(MemoryJsonError::Invalid("criticality")),
-                    };
-                    let raw=c.text("relevance")?;
-                    if raw.is_empty()||!raw.bytes().all(|b|b.is_ascii_digit()){
-                        return Err(MemoryJsonError::Invalid("relevance"));
-                    }
-                    let relevance=raw.parse::<u32>().map_err(|_|MemoryJsonError::Invalid("relevance"))?;
-                    candidates.push(CognitiveCandidate{revision:revision(c.required("revision")?)?,criticality,relevance});
-                }
+                let (caps,candidates)=cognitive_request(&f,limits)?;
                 let at=f.id("at")?;
-                let known=inventory(&f,context)?;
-                let compiled=self.plan_cognitive_context(at,f.text("profile")?,&candidates,&known,
-                    CognitiveLimits{plan:plan_limits,max_expanded_payload_bytes:expanded})
-                    .map_err(|e|match e{
-                        CognitiveError::Plan(e)=>MemoryJsonError::ContextPlan(e),
-                        CognitiveError::Invalid(s)=>MemoryJsonError::Invalid(s),
-                        CognitiveError::StaleRevision(k)=>MemoryJsonError::Reason(ReasonError::StaleRevision(k)),
-                        CognitiveError::Fidelity(_)=>MemoryJsonError::Invalid("cognitive fidelity failure"),
-                    })?;
-                let p=&compiled.plan.package;
+                let known=inventory(&f,caps.plan.context)?;
+                let compiled=self.plan_cognitive_context(at,f.text("profile")?,&candidates,&known,caps)
+                    .map_err(cognitive_error)?;
                 let mut w=Writer::new(max);
-                w.manifest_header(p.manifest())?;
-                w.raw(",\"profile\":")?;w.string(&compiled.profile)?;
-                w.raw(",\"fidelity\":\"exact_revision_retention\"")?;
-                w.raw(",\"entries\":")?;w.entries(p.manifest().entries())?;
-                w.raw(",\"payloads\":")?;w.payloads(p)?;w.transfer_stats(p)?;
-                w.raw(&format!(",\"expanded_payload_bytes\":{},\"expanded_payload_budget\":{},\"receipt\":[",
-                    compiled.plan.stats.expanded_payload_bytes,expanded))?;
-                for (i,r) in compiled.receipt.iter().enumerate(){
-                    if i>0{w.raw(",")?;}
-                    w.raw("{\"revision\":")?;w.revision(&r.candidate.revision)?;
-                    w.raw(",\"criticality\":")?;w.string(match r.candidate.criticality{
-                        Criticality::C0=>"C0",Criticality::C1=>"C1",Criticality::C2=>"C2",
-                        Criticality::C3=>"C3",Criticality::C4=>"C4",Criticality::C5=>"C5",
-                    })?;
-                    w.raw(&format!(",\"relevance\":{},\"disposition\":",r.candidate.relevance))?;
-                    w.string(match &r.disposition{
-                        CognitiveDisposition::Root=>"root",CognitiveDisposition::Dependency=>"dependency",
-                        CognitiveDisposition::Deferred(_)=>"deferred",CognitiveDisposition::Noise=>"noise",
-                    })?;
-                    match &r.disposition{
-                        CognitiveDisposition::Deferred(ContextOmission::Budget(label))=>{
-                            w.raw(",\"limit\":")?;w.string(label)?;
-                        }
-                        CognitiveDisposition::Deferred(ContextOmission::Review{key,state})=>{
-                            w.raw(",\"blocked_key\":")?;w.key(key)?;
-                            w.raw(",\"review\":")?;w.string(match state{
-                                ReviewState::Untracked=>"untracked",ReviewState::Current=>"current",
-                                ReviewState::NeedsReview=>"needs_review",ReviewState::DeclaredRefuted=>"declared_refuted",
-                                ReviewState::Missing=>"missing",
-                            })?;
-                        }
-                        _=>{}
-                    }
-                    w.raw("}")?;
-                }
-                w.raw("]}")?;Ok(w.out)
+                write_cognitive(&mut w,&compiled,caps.max_expanded_payload_bytes)?;
+                w.raw("}")?;Ok(w.out)
             }
             "plan_context"=>{
                 f.allow(&["op","at","roots","optional","known","policy","budget","certificate","previous"])?;
@@ -1983,6 +2019,33 @@ mod knowledge_search_protocol_tests{
         assert!(reply.contains(r#""kind":"fact""#));
         assert!(!reply.contains(r#""kind":"procedure""#));
         assert!(!reply.contains("payload"));
+        assert_eq!(s.head("main").unwrap(),at);
+    }
+}
+
+#[cfg(test)]
+mod search_compile_protocol_tests{
+    use super::*;
+    #[test]
+    fn search_compile_retains_required_nonmatch_and_folds_optional(){
+        let mut s=VersionStore::new();
+        let k=ObjectKey::new(ObjectKind::Constraint,"rule");
+        let a=ObjectKey::new(ObjectKind::Fact,"a");
+        let b=ObjectKey::new(ObjectKind::Fact,"b");
+        let at=s.commit("main",s.genesis(),vec![Edit::Put(k.clone(),b"must".to_vec()),
+            Edit::Put(a,b"needle".to_vec()),Edit::Put(b,b"needle".to_vec())],"facts").unwrap();
+        let mut w=Writer::new(1024);
+        w.revision(&s.revision(at,&k).unwrap()).unwrap();
+        let req=format!(r#"{{"op":"compile_search_context","at":"1","text":"needle","limit":"10","profile":"worker","candidates":[{{"revision":{},"criticality":"C0","relevance":"0"}}],"budget":{{"expanded_payload_bytes":"10"}}}}"#,w.out);
+        let l=MemoryJsonLimits::default();
+        let reply=s.execute_memory_json(&req,l).unwrap();
+        assert!(reply.contains(r#""fidelity":"exact_revision_retention""#));
+        assert!(reply.contains(r#""expanded_payload_bytes":10"#));
+        assert!(reply.contains(r#""disposition":"deferred""#));
+        assert!(reply.contains(r#""criticality":"C0""#));
+        assert!(reply.contains(r#""retrieval":{"assurance":"lexical_and_declared_associations""#));
+        let tight=req.replace(r#""expanded_payload_bytes":"10""#,r#""expanded_payload_bytes":"3""#);
+        assert!(s.execute_memory_json(&tight,l).is_err());
         assert_eq!(s.head("main").unwrap(),at);
     }
 }
