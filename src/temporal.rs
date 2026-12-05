@@ -677,7 +677,7 @@ mod difference_tests{
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum CalendarCall{MakeDate,MakeTime,MakeTimestamp,MakeTimestampMs,MakeTimestampNs,LastDay,Epoch,EpochMs,EpochUs,EpochNs,Julian,DayName,MonthName}
+pub(crate) enum CalendarCall{MakeDate,MakeTime,MakeTimestamp,MakeTimestampMs,MakeTimestampNs,LastDay,Epoch,EpochMs,EpochUs,EpochNs,Julian,DayName,MonthName,DynamicPart,DynamicTrunc,DynamicDiff,DynamicSub}
 impl CalendarCall{
     pub(crate) fn parse(s:&str)->Option<Self>{
         use CalendarCall::*;
@@ -694,18 +694,20 @@ impl CalendarCall{
         match self{MakeDate=>"make_date",MakeTime=>"make_time",MakeTimestamp=>"make_timestamp",
             MakeTimestampMs=>"make_timestamp_ms",MakeTimestampNs=>"make_timestamp_ns",
             LastDay=>"last_day",Epoch=>"epoch",EpochMs=>"epoch_ms",EpochUs=>"epoch_us",EpochNs=>"epoch_ns",
-            Julian=>"julian",DayName=>"dayname",MonthName=>"monthname"}
+            Julian=>"julian",DayName=>"dayname",MonthName=>"monthname",
+            DynamicPart=>"date_part",DynamicTrunc=>"date_trunc",DynamicDiff=>"date_diff",DynamicSub=>"date_sub"}
     }
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         use CalendarCall::*;
-        match self{MakeDate|MakeTime=>n==3,MakeTimestamp=>n==1||n==6,_=>n==1}
+        match self{MakeDate|MakeTime|DynamicDiff|DynamicSub=>n==3,DynamicPart|DynamicTrunc=>n==2,MakeTimestamp=>n==1||n==6,_=>n==1}
     }
+    pub(crate) fn is_dynamic(self)->bool{matches!(self,Self::DynamicPart|Self::DynamicTrunc|Self::DynamicDiff|Self::DynamicSub)}
     pub(crate) fn is_constructor(self)->bool{matches!(self,Self::MakeDate|Self::MakeTime|Self::MakeTimestamp|Self::MakeTimestampMs|Self::MakeTimestampNs)}
     pub(crate) fn has_seconds(self,n:usize)->bool{self==Self::MakeTime||(self==Self::MakeTimestamp&&n==6)}
     pub(crate) fn result_type(self)->LogicalType{
         use CalendarCall::*;
         match self{MakeDate|LastDay=>LogicalType::Date,MakeTime=>LogicalType::Time,MakeTimestamp|MakeTimestampMs=>LogicalType::Timestamp,
-            MakeTimestampNs=>LogicalType::TimestampNs,Epoch|Julian=>LogicalType::Double,
+            MakeTimestampNs=>LogicalType::TimestampNs,DynamicTrunc=>LogicalType::Timestamp,Epoch|Julian=>LogicalType::Double,
             DayName|MonthName=>LogicalType::Varchar,_=>LogicalType::BigInt}
     }
     pub(crate) fn construct(self,ints:&[i64],seconds:Option<f64>)->Result<i64,String>{
