@@ -248,6 +248,8 @@ fn propagate(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
         match rows[p].len(){
             0=>{
                 if t==2{stats.propagation_conflicts+=1;return Ok(None);}
+                // A satisfied constant row has no changed support.
+                continue;
             }
             1=>{
                 let i=*rows[p].iter().next().expect("singleton row");
@@ -1115,6 +1117,22 @@ mod tests{
             assert_eq!(found,brute(&original,target));
             if found{assert!(verify_boolean(3,&original,target,&selected));}
         }}}
+    }
+    #[test]
+    fn satisfied_constant_row_revisited_after_contraction(){
+        // Equal coefficients and t=0 force equality. The opposite
+        // coefficients in row 1 cancel exactly under that substitution.
+        let original=[v(1,2),v(3,2),v(4,2),v(7,2)];
+        let system=AffineSystem{pivot_columns:vec![(0,0),(1,1)],
+            free_columns:vec![(2,original[2]),(3,original[3])],target:v(3,2)};
+        let mut stats=ReachStats::default();
+        let reduced=propagate(&system,&mut stats,ReachLimits::default()).unwrap().unwrap();
+        assert_eq!(stats.contracted_free_variables,1);
+        assert!(reduced.system.free_columns.iter().all(|(_,v)|v.coordinate(1)==0));
+        let mut selected=vec![false;original.len()];
+        assert!(solve_reduced_component(&reduced.system,&mut selected,&mut stats,ReachLimits::default()).unwrap());
+        reduced.lift(&system,&mut selected,&mut stats,ReachLimits::default()).unwrap();
+        assert!(verify_boolean(2,&original,system.target,&selected));
     }
     #[test]
     fn full_width_saturated_basis_needs_no_exponential_table(){
