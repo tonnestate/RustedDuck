@@ -484,7 +484,7 @@ impl CompoundPlan{
 /// An owned SQL scan; only one projected source batch and one native
 /// block are live during iteration. Errors end the stream.
 pub struct ArrowSqlScan{
-    compound:Option<Box<CompoundPlan>>,untyped:Vec<bool>,
+    compound:Option<Box<CompoundPlan>>,join:Option<Box<JoinPlan>>,untyped:Vec<bool>,
     reader:Option<Box<dyn RecordBatchReader+Send>>,
     input:SchemaRef,output:SchemaRef,types:Vec<T>,columns:Vec<String>,
     query:Select,table:String,limits:Limits,output_indices:Vec<Option<usize>>,
@@ -494,7 +494,73 @@ pub struct ArrowSqlScan{
     pending:Option<RecordBatch>,at:usize,skip:usize,remaining:Option<usize>,
     batches:usize,failed:bool,
 }
+pub(in crate::database) fn join_sources(q:&Select)->Option<(&str,&str)>{
+    use sql::JoinType;
+    if q.relations.len()!=2||q.joins.len()!=1||!matches!(q.joins[0],JoinType::Inner|JoinType::Left|JoinType::Right|JoinType::Semi|JoinType::Anti)||
+        !q.ctes.is_empty()||!q.set_ops.is_empty()||q.distinct.as_ref().is_some_and(|on|!on.is_empty())||
+        grouped(q)||q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()||q.asof||q.positional||q.using_join.is_some()||
+        !q.join_expressions.is_empty()||!q.join_predicates.is_empty()||q.filter.as_ref().is_some_and(has_subquery)||
+        q.items.iter().any(|i|!stream_item(i)){return None;}
+    if q.relations.iter().any(|r|r.derived.is_some()||r.json_source.is_some()||r.series_source.is_some()||r.unnest_source.is_some()||r.ppr_source.is_some()){return None;}
+    let swap=q.joins[0]==JoinType::Right;
+    Some((sql::base_relation_name(&q.relations[usize::from(swap)].table),sql::base_relation_name(&q.relations[usize::from(!swap)].table)))
+}
+const JOIN_PROBE:&str="rd_arrow_probe";
+const JOIN_BUILD:&str="\0.arrow.build";
+struct JoinPlan{build:Entry,chunk:usize}
 impl ArrowSqlScan{
+    /// Stream probe blocks through the native two-relation join kernel.
+    /// The build side is an immutable bounded snapshot, never replayed
+    /// from a mutable catalog. Right joins are lowered to left joins
+    /// after expanding STAR in original relation order.
+    pub(in crate::database) fn open_join(source:&dyn ArrowScanSource,build:Entry,q:&Select,limits:Limits)->Result<Self,DatabaseError>{
+        use sql::JoinType;
+        if join_sources(q).is_none(){return Err(error("unsupported streaming JOIN shape"));}
+        let schema=source.schema();
+        registration_schema(schema.as_ref())?;
+        let swap=q.joins[0]==JoinType::Right;
+        let mut query=q.clone();
+        let mut items=Vec::new();let mut aliases=Vec::new();
+        let visible=if q.joins[0].existence(){1}else{2};
+        for (item,alias) in q.items.iter().zip(&q.aliases){
+            if matches!(item,Item::Star){
+                for i in 0..visible{
+                    let names=if i==usize::from(swap){schema.fields().iter().map(|f|f.name().to_ascii_lowercase()).collect::<Vec<_>>()}else{build.names.clone()};
+                    for column in names{
+                        items.push(Item::Column(Name{qualifier:Some(q.relations[i].alias.clone()),column}));
+                        aliases.push(None);
+                    }
+                }
+            }else{items.push(item.clone());aliases.push(alias.clone());}
+        }
+        query.items=items;query.aliases=aliases;query.distinct_args=vec![false;query.items.len()];
+        if swap{query.relations.swap(0,1);query.joins[0]=JoinType::Left;}
+        query.relations[0].table=JOIN_PROBE.into();query.relations[1].table=JOIN_BUILD.into();
+        query.main_tables.clear();query.order.clear();query.limit=None;query.offset=0;query.distinct=None;
+        let mut db=Database::new(limits);
+        import_scan_table(&mut db,JOIN_PROBE,RecordBatchIterator::new(std::iter::empty::<Result<RecordBatch,ArrowError>>(),schema.clone()))?;
+        db.catalog.insert(JOIN_BUILD.into(),crate::database::mvcc::copy_entry(&build)?);
+        let (types,result)=db.select_typed(query.clone())?;
+        let ResultSet::Rows{columns,..}=result else{return Err(error("Arrow JOIN requires rows"));};
+        let output=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
+        let sort=crate::database::bind_order(&q.order,&columns,|_|Err(error("hidden Arrow JOIN sort key")))?;
+        let sort_cap=if let Some(n)=q.limit{q.offset.checked_add(n).ok_or_else(||error("Arrow sort bound overflow"))?}else{limits.max_factor_rows};
+        if !sort.is_empty()&&sort_cap>limits.max_factor_rows{return Err(error("Arrow sort row limit"));}
+        // Worst-case Cartesian fanout controls the probe block size.
+        // A single probe row exceeding native result limits fails
+        // explicitly rather than truncating matching rows.
+        let fanout=if query.joins[0].existence(){1}else{build.rows.max(1)};
+        let chunk=crate::query::BLOCK_ROWS.min(limits.max_table_rows.max(1)).min((limits.max_result_rows/fanout).max(1));
+        let reader=if q.limit==Some(0){None}else{
+            let reader=source.scan(&all_columns(schema.as_ref())).map_err(arrow_error)?;
+            if reader.schema().as_ref()!=schema.as_ref(){return Err(error("Arrow JOIN input schema mismatch"));}
+            Some(reader)
+        };
+        let untyped=query.items.iter().map(|i|matches!(i,Item::Expression(sql::Scalar::Literal(None)))).collect();
+        Ok(Self{compound:None,join:Some(Box::new(JoinPlan{build,chunk})),untyped,reader,input:schema,output,types:types.clone(),columns:columns.clone(),
+            query,table:JOIN_PROBE.into(),limits,output_indices:Vec::new(),distinct:q.distinct.as_ref().map(|_|HashSet::new()),distinct_bytes:0,
+            aggregate:None,scan_types:types,scan_columns:columns,sort,sorted:None,sort_cap,pending:None,at:0,skip:q.offset,remaining:q.limit,batches:0,failed:false})
+    }
     pub(in crate::database) fn combine(left:Self,right:Self,op:sql::SetOp,limits:Limits)->Result<Self,DatabaseError>{
         let (columns,types,untyped,lmap,rmap)=crate::database::set_ops::streaming_alignment(op,
             (&left.columns,&left.types,&left.untyped),(&right.columns,&right.types,&right.untyped))?;
@@ -502,7 +568,7 @@ impl ArrowSqlScan{
         let query=left.query.clone();
         let compound=CompoundPlan{left,right,op,lmap,rmap,right_built:false,left_done:false,
             counts:HashMap::new(),seen:HashSet::new(),bytes:0};
-        Ok(Self{compound:Some(Box::new(compound)),untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
+        Ok(Self{compound:Some(Box::new(compound)),join:None,untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
             query,table:String::new(),limits,output_indices:Vec::new(),distinct:None,distinct_bytes:0,
             aggregate:None,scan_types:types,scan_columns:columns,sort:Vec::new(),sorted:None,sort_cap:0,
             pending:None,at:0,skip:0,remaining:None,batches:0,failed:false})
@@ -572,7 +638,7 @@ impl ArrowSqlScan{
         for item in &q.items{if matches!(item,Item::Star){untyped.extend(std::iter::repeat(false).take(schema.fields().len()));}
             else{untyped.push(matches!(item,Item::Expression(sql::Scalar::Literal(None))));}}
         if untyped.len()!=types.len(){return Ok(None);}
-        Ok(Some(Self{compound:None,untyped,reader,input,output,types,columns,query,table:table.into(),limits,output_indices,pending:None,at:0,
+        Ok(Some(Self{compound:None,join:None,untyped,reader,input,output,types,columns,query,table:table.into(),limits,output_indices,pending:None,at:0,
             skip:q.offset,remaining:q.limit,batches:0,failed:false,
             distinct:q.distinct.as_ref().map(|_|std::collections::HashSet::new()),distinct_bytes:0,aggregate,scan_types,scan_columns,sort,sorted:None,sort_cap}))
     }
@@ -611,10 +677,12 @@ impl ArrowSqlScan{
             }
             let batch=self.pending.as_ref().expect("pending batch");
             let chunk=crate::query::BLOCK_ROWS.min(self.limits.max_table_rows.max(1)).min(self.limits.max_result_rows.max(1));
+            let chunk=self.join.as_ref().map_or(chunk,|j|chunk.min(j.chunk));
             let len=chunk.min(batch.num_rows()-self.at);
             let block=batch.slice(self.at,len);self.at+=len;
             let mut db=Database::new(self.limits);
             import_scan_table(&mut db,&self.table,RecordBatchIterator::new(vec![Ok(block.clone())],self.input.clone()))?;
+            if let Some(join)=self.join.as_ref(){db.catalog.insert(JOIN_BUILD.into(),crate::database::mvcc::copy_entry(&join.build)?);}
             let (types,result)=db.select_typed(self.query.clone())?;
             let ResultSet::Rows{columns,mut rows}=result else{return Err(error("Arrow scan requires rows"));};
             if types!=self.scan_types||columns!=self.scan_columns{return Err(error("Arrow scan result schema changed"));}
@@ -638,7 +706,7 @@ impl ArrowSqlScan{
             // The residual proved that every row survives. Reuse
             // original Arrow buffers for a contiguous output slice when
             // native logical normalization leaves physical values intact.
-            let shared=if export&&all{Some(self.shared_output(&block,skip,&rows)?)}else{None};
+            let shared=if export&&all&&self.join.is_none(){Some(self.shared_output(&block,skip,&rows)?)}else{None};
             return Ok(Some((rows,shared)));
         }
     }
@@ -753,7 +821,7 @@ impl Iterator for ArrowSqlScan{
             Ok(Some((rows,None)))=>batch_from_rows(self.output.clone(),&self.types,&rows),
             Ok(None)=>return None,Err(e)=>Err(db_error(e)),
         };
-        if result.is_err(){self.failed=true;self.reader=None;self.pending=None;self.compound=None;self.aggregate=None;self.sorted=None;}
+        if result.is_err(){self.failed=true;self.reader=None;self.pending=None;self.compound=None;self.join=None;self.aggregate=None;self.sorted=None;}
         Some(result)
     }
 }
