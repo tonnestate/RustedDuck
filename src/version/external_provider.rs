@@ -1,0 +1,309 @@
+//! Explicit, caller-owned external provider bindings. Only pinned metadata
+//! enters the version store. Verification reads the external bytes in a
+//! bounded stream; it never installs objects, fetches or writes Git refs.
+use super::*;
+use crate::blob::Sha1State;
+use sha2::{Digest,Sha256};
+use std::io::{self,BufRead,BufReader,Read,Write};
+use std::path::{Path,PathBuf};
+use std::process::{Command,Stdio};
+
+#[derive(Debug)]
+pub enum ExternalVerifyError{
+    Reference(ExternalReferenceError),
+    MissingReference,UnknownProvider,DuplicateProvider,WrongIdentity,
+    MissingObject,WrongKind,HashMismatch,Limit,MalformedGitOutput,GitFailed,
+    Io(io::Error),
+}
+impl From<io::Error> for ExternalVerifyError{
+    fn from(e:io::Error)->Self{Self::Io(e)}
+}
+impl From<ExternalReferenceError> for ExternalVerifyError{
+    fn from(e:ExternalReferenceError)->Self{Self::Reference(e)}
+}
+impl ExternalVerifyError{
+    pub fn code(&self)->&'static str{
+        match self{
+            Self::Reference(_)=>"invalid_reference",Self::MissingReference=>"missing_reference",
+            Self::UnknownProvider=>"unknown_provider",Self::DuplicateProvider=>"duplicate_provider",
+            Self::WrongIdentity=>"wrong_identity",Self::MissingObject=>"missing_object",
+            Self::WrongKind=>"wrong_kind",Self::HashMismatch=>"hash_mismatch",Self::Limit=>"limit",
+            Self::MalformedGitOutput=>"malformed_git_output",Self::GitFailed=>"git_failed",
+            Self::Io(_)=>"io_error",
+        }
+    }
+}
+type Result<T>=std::result::Result<T,ExternalVerifyError>;
+
+/// A successful read establishes a hash match for the bytes observed at
+/// this instant, not future availability, authenticity, ACL or ownership.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ExternalVerification{pub bytes:u64}
+pub trait ExternalProvider{
+    fn verify(&self,reference:&ExternalReference,max_bytes:u64)->Result<ExternalVerification>;
+}
+
+#[derive(Default)]
+pub struct ExternalProviders{providers:BTreeMap<String,Box<dyn ExternalProvider>>}
+impl ExternalProviders{
+    pub fn new()->Self{Self::default()}
+    /// Bind provider IDs in trusted host configuration, not from untrusted
+    /// stored metadata. Never silently replace an existing binding.
+    pub fn register(&mut self,id:&str,provider:impl ExternalProvider+'static)->Result<()>{
+        external_reference_key(id)?;
+        if self.providers.contains_key(id){return Err(ExternalVerifyError::DuplicateProvider);}
+        self.providers.insert(id.into(),Box::new(provider));Ok(())
+    }
+    pub fn verify(&self,reference:&ExternalReference,max_bytes:u64)->Result<ExternalVerification>{
+        self.providers.get(reference.storage()).ok_or(ExternalVerifyError::UnknownProvider)?
+            .verify(reference,max_bytes)
+    }
+}
+impl VersionStore{
+    /// Decimal local commit ID for CLI callers. Not a Git object ID.
+    pub fn verify_external_ref_at_id(&self,id:&str,name:&str,providers:&ExternalProviders,max_bytes:u64)
+        ->Result<ExternalVerification>{
+        if id.is_empty() || (id.len()>1 && id.starts_with('0')) || !id.bytes().all(|b|b.is_ascii_digit()){
+            return Err(ExternalReferenceError::Invalid("commit id").into());
+        }
+        let at=CommitId(id.parse().map_err(|_|ExternalReferenceError::Invalid("commit id"))?);
+        self.verify_external_ref(at,name,providers,max_bytes)
+    }
+    pub fn verify_external_ref(&self,at:CommitId,name:&str,providers:&ExternalProviders,max_bytes:u64)
+        ->Result<ExternalVerification>{
+        let reference=self.external_ref(at,name)?.ok_or(ExternalVerifyError::MissingReference)?;
+        providers.verify(&reference,max_bytes)
+    }
+}
+
+fn hex_matches(bytes:&[u8],expected:&str)->bool{
+    const HEX:&[u8;16]=b"0123456789abcdef";
+    expected.len()==bytes.len()*2 && bytes.iter().zip(expected.as_bytes().chunks_exact(2))
+        .all(|(&b,p)|p[0]==HEX[usize::from(b>>4)] && p[1]==HEX[usize::from(b&15)])
+}
+fn read_exact_bytes(reader:&mut impl Read,mut left:u64,mut consume:impl FnMut(&[u8]))->Result<()>{
+    let mut block=[0u8;64*1024];
+    while left>0{
+        let n=left.min(block.len() as u64) as usize;
+        reader.read_exact(&mut block[..n])?;
+        consume(&block[..n]);left-=n as u64;
+    }
+    Ok(())
+}
+fn require_eof(reader:&mut impl Read)->Result<()>{
+    let mut extra=[0u8;1];
+    if reader.read(&mut extra)?!=0{return Err(ExternalVerifyError::MalformedGitOutput);}
+    Ok(())
+}
+
+/// Trusted local, content-addressed directory, one regular file per
+/// lower-case raw SHA-256 digest. Directory security is host-owned.
+pub struct LocalBlobProvider{root:PathBuf}
+impl LocalBlobProvider{
+    pub fn new(root:impl AsRef<Path>)->Result<Self>{
+        let root=root.as_ref().canonicalize()?;
+        if !root.is_dir(){return Err(ExternalVerifyError::WrongKind);}
+        Ok(Self{root})
+    }
+}
+impl ExternalProvider for LocalBlobProvider{
+    fn verify(&self,reference:&ExternalReference,max_bytes:u64)->Result<ExternalVerification>{
+        if reference.identity()!=ExternalIdentity::BlobSha256{return Err(ExternalVerifyError::WrongIdentity);}
+        let path=self.root.join(reference.oid());
+        let meta=match std::fs::symlink_metadata(&path){
+            Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Err(ExternalVerifyError::MissingObject),
+            Err(e)=>return Err(e.into()),
+        };
+        if !meta.file_type().is_file(){return Err(ExternalVerifyError::WrongKind);}
+        let mut file=std::fs::File::open(path)?;
+        let meta=file.metadata()?;
+        if !meta.is_file(){return Err(ExternalVerifyError::WrongKind);}
+        let size=meta.len();
+        if size>max_bytes{return Err(ExternalVerifyError::Limit);}
+        let mut hash=Sha256::new();
+        read_exact_bytes(&mut file,size,|b|hash.update(b))?;
+        let mut extra=[0u8;1];
+        if file.read(&mut extra)?!=0{return Err(ExternalVerifyError::HashMismatch);}
+        if !hex_matches(&hash.finalize(),reference.oid()){return Err(ExternalVerifyError::HashMismatch);}
+        Ok(ExternalVerification{bytes:size})
+    }
+}
+
+/// Read-only adapter for an existing local Git repository (actual .git or
+/// bare directory). Git handles loose/packed objects and alternates; the
+/// Rust verifier independently computes the pinned object hash. No shell,
+/// revision expressions, replacement objects, lazy fetch or network.
+pub struct LocalGitProvider{git_dir:PathBuf}
+impl LocalGitProvider{
+    pub fn new(git_dir:impl AsRef<Path>)->Result<Self>{
+        let git_dir=git_dir.as_ref().canonicalize()?;
+        if !git_dir.is_dir(){return Err(ExternalVerifyError::WrongKind);}
+        Ok(Self{git_dir})
+    }
+    fn command(&self)->Command{
+        let mut cmd=Command::new("git");
+        for (key,_) in std::env::vars_os(){
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(key);}
+        }
+        cmd.env("GIT_NO_LAZY_FETCH","1").env("GIT_CONFIG_NOSYSTEM","1")
+            .env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"})
+            .env("GIT_TERMINAL_PROMPT","0")
+            .arg("--no-replace-objects").arg("--git-dir").arg(&self.git_dir)
+            .args(["-c","protocol.allow=never","cat-file","--batch"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd
+    }
+}
+fn verify_git_stream(reader:&mut impl BufRead,reference:&ExternalReference,max_bytes:u64)
+    ->Result<ExternalVerification>{
+    let mut header=Vec::new();
+    (&mut *reader).take(256).read_until(b'\n',&mut header)?;
+    if header.pop()!=Some(b'\n'){return Err(ExternalVerifyError::MalformedGitOutput);}
+    let line=std::str::from_utf8(&header).map_err(|_|ExternalVerifyError::MalformedGitOutput)?;
+    let fields:Vec<_>=line.split(' ').collect();
+    if fields.as_slice()==[reference.oid(),"missing"]{
+        require_eof(reader)?;return Err(ExternalVerifyError::MissingObject);
+    }
+    if fields.len()!=3 || fields[0]!=reference.oid(){return Err(ExternalVerifyError::MalformedGitOutput);}
+    if fields[1]!=reference.kind().as_str(){return Err(ExternalVerifyError::WrongKind);}
+    let size=fields[2].parse::<u64>().map_err(|_|ExternalVerifyError::MalformedGitOutput)?;
+    if fields[2]!=size.to_string(){return Err(ExternalVerifyError::MalformedGitOutput);}
+    if size>max_bytes{return Err(ExternalVerifyError::Limit);}
+    // Git hashes the object type, decimal body length, NUL, then raw bytes.
+    let prefix=format!("{} {}\0",reference.kind().as_str(),size);
+    let matches=match reference.identity(){
+        ExternalIdentity::GitSha1=>{
+            let mut hash=Sha1State::new();hash.update(prefix.as_bytes());
+            read_exact_bytes(reader,size,|b|hash.update(b))?;
+            hex_matches(&hash.finish(),reference.oid())
+        }
+        ExternalIdentity::GitSha256=>{
+            let mut hash=Sha256::new();hash.update(prefix.as_bytes());
+            read_exact_bytes(reader,size,|b|hash.update(b))?;
+            hex_matches(&hash.finalize(),reference.oid())
+        }
+        ExternalIdentity::BlobSha256=>return Err(ExternalVerifyError::WrongIdentity),
+    };
+    let mut ending=[0u8;1];reader.read_exact(&mut ending)?;
+    if ending[0]!=b'\n'{return Err(ExternalVerifyError::MalformedGitOutput);}
+    require_eof(reader)?;
+    if !matches{return Err(ExternalVerifyError::HashMismatch);}
+    Ok(ExternalVerification{bytes:size})
+}
+impl ExternalProvider for LocalGitProvider{
+    fn verify(&self,reference:&ExternalReference,max_bytes:u64)->Result<ExternalVerification>{
+        if reference.identity()==ExternalIdentity::BlobSha256{return Err(ExternalVerifyError::WrongIdentity);}
+        let mut child=self.command().spawn()?;
+        let result=(||{
+            let mut stdin=child.stdin.take().ok_or(ExternalVerifyError::GitFailed)?;
+            writeln!(stdin,"{}",reference.oid())?;drop(stdin);
+            let stdout=child.stdout.take().ok_or(ExternalVerifyError::GitFailed)?;
+            verify_git_stream(&mut BufReader::new(stdout),reference,max_bytes)
+        })();
+        // On a bounded-read error the child may be blocked on its pipe.
+        // On success/missing the entire single response has been consumed.
+        if !matches!(&result,Ok(_)|Err(ExternalVerifyError::MissingObject)){
+            let _=child.kill();
+            let _=child.wait();
+            return result;
+        }
+        if !child.wait()?.success(){return Err(ExternalVerifyError::GitFailed);}
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicU64,Ordering};
+    static NEXT:AtomicU64=AtomicU64::new(0);
+    struct Temp(PathBuf);
+    impl Temp{
+        fn new()->Self{
+            let root=std::env::temp_dir();
+            loop{
+                let path=root.join(format!("rd-external-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+                match std::fs::create_dir(&path){
+                    Ok(())=>return Self(path),Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>continue,
+                    Err(e)=>panic!("{e}"),
+                }
+            }
+        }
+    }
+    impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
+    fn hex(bytes:&[u8])->String{bytes.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")}
+    #[test]
+    fn streaming_sha1_matches_known_vectors_and_split_boundaries(){
+        let mut h=Sha1State::new();for b in b"abc"{h.update(&[*b]);}
+        assert_eq!(hex(&h.finish()),"a9993e364706816aba3e25717850c26c9cd0d89d");
+        let body=vec![b'a';1_000_000];
+        for n in [1,55,56,63,64,65,4096]{
+            let mut h=Sha1State::new();for block in body.chunks(n){h.update(block);}
+            assert_eq!(hex(&h.finish()),"34aa973cd4c4daa4f61eeb2bdbad27316534016f");
+        }
+    }
+    #[test]
+    fn blob_pin_verifies_and_detects_changes_limits_and_absence(){
+        let temp=Temp::new();let payload=b"external bytes";
+        let oid=hex(&Sha256::digest(payload));
+        let path=temp.0.join(&oid);std::fs::write(&path,payload).unwrap();
+        let value=ExternalReference::new("objects",ExternalIdentity::BlobSha256,ExternalObjectKind::Blob,&oid).unwrap();
+        let mut store=VersionStore::new();let root=store.genesis();
+        let at=store.pin_external_refs("main",root,&[("report".into(),value)],"pin",1,4096).unwrap();
+        let mut registry=ExternalProviders::new();
+        assert!(matches!(store.verify_external_ref(at,"report",&registry,100),Err(ExternalVerifyError::UnknownProvider)));
+        registry.register("objects",LocalBlobProvider::new(&temp.0).unwrap()).unwrap();
+        assert!(matches!(registry.register("objects",LocalBlobProvider::new(&temp.0).unwrap()),Err(ExternalVerifyError::DuplicateProvider)));
+        assert_eq!(store.verify_external_ref(at,"report",&registry,100).unwrap().bytes,payload.len() as u64);
+        assert!(matches!(store.verify_external_ref(at,"report",&registry,1),Err(ExternalVerifyError::Limit)));
+        std::fs::write(&path,b"tampered").unwrap();
+        assert!(matches!(store.verify_external_ref(at,"report",&registry,100),Err(ExternalVerifyError::HashMismatch)));
+        std::fs::remove_file(path).unwrap();
+        assert!(matches!(store.verify_external_ref(at,"report",&registry,100),Err(ExternalVerifyError::MissingObject)));
+        assert_eq!(store.head("main").unwrap(),at);
+    }
+    #[test]
+    fn git_wire_checks_oid_kind_length_content_and_framing(){
+        let data=b"abc";
+        for identity in [ExternalIdentity::GitSha1,ExternalIdentity::GitSha256]{
+            let oid=match identity{
+                ExternalIdentity::GitSha1=>"f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f".to_owned(),
+                _=>hex(&Sha256::digest(b"blob 3\0abc")),
+            };
+            let reference=ExternalReference::new("repo",identity,ExternalObjectKind::Blob,&oid).unwrap();
+            let wire=|kind:&str,body:&[u8]|{
+                let mut out=format!("{oid} {kind} 3\n").into_bytes();out.extend(body);out.push(b'\n');out
+            };
+            assert_eq!(verify_git_stream(&mut Cursor::new(wire("blob",data)),&reference,3).unwrap().bytes,3);
+            assert!(matches!(verify_git_stream(&mut Cursor::new(wire("blob",b"xyz")),&reference,3),Err(ExternalVerifyError::HashMismatch)));
+            assert!(matches!(verify_git_stream(&mut Cursor::new(wire("tree",data)),&reference,3),Err(ExternalVerifyError::WrongKind)));
+            assert!(matches!(verify_git_stream(&mut Cursor::new(wire("blob",data)),&reference,2),Err(ExternalVerifyError::Limit)));
+            let mut extra=wire("blob",data);extra.push(b'x');
+            assert!(verify_git_stream(&mut Cursor::new(extra),&reference,3).is_err());
+        }
+    }
+    #[test]
+    fn local_git_reads_loose_and_packed_objects_if_git_available(){
+        if Command::new("git").arg("--version").output().is_err(){return;}
+        let temp=Temp::new();
+        assert!(Command::new("git").args(["init","--bare","--object-format=sha1"])
+            .arg(&temp.0).output().unwrap().status.success());
+        let mut child=Command::new("git").arg("--git-dir").arg(&temp.0)
+            .args(["hash-object","-w","--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(b"abc").unwrap();
+        let result=child.wait_with_output().unwrap();assert!(result.status.success());
+        let oid=std::str::from_utf8(&result.stdout).unwrap().trim();
+        let value=ExternalReference::new("repo",ExternalIdentity::GitSha1,ExternalObjectKind::Blob,oid).unwrap();
+        let provider=LocalGitProvider::new(&temp.0).unwrap();
+        assert_eq!(provider.verify(&value,3).unwrap().bytes,3);
+        // pack-objects --all would omit an unreachable blob; supply its ID.
+        let mut pack=Command::new("git").arg("--git-dir").arg(&temp.0)
+            .args(["pack-objects","--non-empty"]).arg(temp.0.join("objects/pack/pack"))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        writeln!(pack.stdin.take().unwrap(),"{oid}").unwrap();
+        assert!(pack.wait_with_output().unwrap().status.success());
+        std::fs::remove_file(temp.0.join("objects").join(&oid[..2]).join(&oid[2..])).unwrap();
+        assert_eq!(provider.verify(&value,3).unwrap().bytes,3);
+    }
+}
