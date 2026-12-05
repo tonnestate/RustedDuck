@@ -104,16 +104,37 @@ fn sub(a:u128,b:u128,m:&mut Meter)->Result<u128,Gf2Error>{
 fn mul(a:u128,b:u128,m:&mut Meter)->Result<u128,Gf2Error>{
     m.arithmetic()?;a.checked_mul(b).ok_or(Gf2Error::Overflow)
 }
-fn power(mut base:u128,mut n:usize,m:&mut Meter)->Result<u128,Gf2Error>{
-    let mut result=1u128;
-    while n!=0{
-        if n&1!=0{result=mul(result,base,m)?;}
-        n>>=1;
-        if n!=0{base=mul(base,base,m)?;}
+// Count exactly the checked multiplications of the specialized
+// binary exponentiation. The leading set bit initializes the result
+// without multiplying by one. Neutral bases need no arithmetic.
+fn power_cost(base:u128,n:usize)->usize{
+    if n<=1||base<=1{return 0;}
+    (usize::BITS-1-n.leading_zeros()) as usize+(n.count_ones()-1) as usize
+}
+fn power(base:u128,n:usize,m:&mut Meter)->Result<u128,Gf2Error>{
+    if n==0{return Ok(1);}
+    if n==1||base<=1{return Ok(base);}
+    let mut result=base;
+    let top=usize::BITS-1-n.leading_zeros();
+    for bit in (0..top).rev(){
+        result=mul(result,result,m)?;
+        if n&(1usize<<bit)!=0{result=mul(result,base,m)?;}
     }
     Ok(result)
 }
-fn weighted(v:u128,n:usize,m:&mut Meter)->Result<u128,Gf2Error>{mul(v,n as u128,m)}
+fn weighted(v:u128,n:usize,m:&mut Meter)->Result<u128,Gf2Error>{
+    match (v,n){
+        (0,_)|(_,0)=>Ok(0),
+        (_,1)=>Ok(v),
+        (1,_)=>Ok(n as u128),
+        _=>mul(v,n as u128,m),
+    }
+}
+fn multiply_nonzero(a:u128,b:u128,m:&mut Meter)->Result<u128,Gf2Error>{
+    if a==1{return Ok(b);}
+    if b==1{return Ok(a);}
+    mul(a,b,m)
+}
 
 /// A zero-annihilated product may retain an unrepresentable nonzero
 /// part. Arithmetic budget exhaustion is never swallowed as overflow.
@@ -121,7 +142,7 @@ fn append_product(p:Option<u128>,v:u128,n:usize,m:&mut Meter)
     ->Result<Option<u128>,Gf2Error>
 {
     let Some(p)=p else{return Ok(None);};
-    match power(v,n,m).and_then(|v|mul(p,v,m)){
+    match power(v,n,m).and_then(|v|multiply_nonzero(p,v,m)){
         Ok(v)=>Ok(Some(v)),
         Err(Gf2Error::Overflow)=>Ok(None),
         Err(e)=>Err(e),
@@ -265,22 +286,89 @@ impl DeltaPlan{
         ->Result<State,Gf2Error>
     {
         let mut value=old;
-        // Remove all old terms first. This avoids signed differences and
-        // intermediate overflow when one input rises and another falls.
+        // Exact unsigned differences. Apply every decrease before
+        // every increase: the decrements are bounded by the previous
+        // sum, and the final additions cannot exceed the final sum.
+        // This avoids scaling two potentially large predecessor
+        // contributions, and preserves cancellation across a batch.
         for e in changes{
-            let v=weighted(self.slots[e.slot].state.value,e.multiplicity,m)?;
-            value=sub(value,v,m)?;
+            let before=self.slots[e.slot].state.value;
+            let after=self.current(e.slot,journal);
+            if before>after{
+                let diff=sub(before,after,m)?;
+                value=sub(value,weighted(diff,e.multiplicity,m)?,m)?;
+            }
         }
         for e in changes{
-            let v=weighted(self.current(e.slot,journal),e.multiplicity,m)?;
-            value=add(value,v,m)?;
+            let before=self.slots[e.slot].state.value;
+            let after=self.current(e.slot,journal);
+            if after>before{
+                let diff=sub(after,before,m)?;
+                value=add(value,weighted(diff,e.multiplicity,m)?,m)?;
+            }
         }
         Ok(State::scalar(value))
+    }
+
+    /// The dense update trial is limited to complete replacements or
+    /// small, nearly fully changed products. In the latter case its
+    /// estimated checked arithmetic excludes common new-power work
+    /// and includes an upper bound for multiplying the rebuilt powers.
+    /// No trial mutates cached product metadata.
+    fn prefer_rebuild(&self,old:ProductMeta,edges:&[Edge],changes:&[Edge],
+        journal:&BTreeMap<usize,State>,m:&mut Meter)->Result<bool,Gf2Error>
+    {
+        if changes.len()==edges.len(){
+            return Ok(edges.len()<=m.budget.edges.saturating_sub(m.stats.edges));
+        }
+        // Avoid discovery scans for sparse or large products. Unknown
+        // hidden products retain the ordinary zero-aware recovery path.
+        if old.nonzero.is_none()||edges.len()>16||changes.len()<edges.len()/2+edges.len()%2{
+            return Ok(false);
+        }
+        // Charge both inspection passes; if optional planning cannot
+        // fit, keep the already available ordinary delta route.
+        let scan=edges.len().checked_add(changes.len()).ok_or(Gf2Error::StateBudget)?;
+        // A rebuild additionally scans all edges. Reserve that scan
+        // before selecting it; no hidden edge-budget exhaustion.
+        let reserve=scan.checked_add(edges.len()).ok_or(Gf2Error::StateBudget)?;
+        if reserve>m.budget.edges.saturating_sub(m.stats.edges){return Ok(false);}
+        m.edges(scan)?;
+        let mut rebuild=0usize;
+        let mut first=true;
+        for e in edges{
+            let v=self.current(e.slot,journal);
+            if v<=1{continue;}
+            rebuild=rebuild.saturating_add(power_cost(v,e.multiplicity));
+            if !first{rebuild=rebuild.saturating_add(1);}
+            first=false;
+        }
+        let mut delta=0usize;
+        for e in changes{
+            let before=self.slots[e.slot].state.value;
+            let after=self.current(e.slot,journal);
+            if before>1{
+                delta=delta.saturating_add(power_cost(before,e.multiplicity)).saturating_add(1);
+            }
+            if after>1{
+                // Power work is unavoidable in the ordinary delta
+                // path as long as its nonzero product stays finite.
+                // Do not assume the final multiply is necessary.
+                delta=delta.saturating_add(power_cost(after,e.multiplicity));
+            }
+        }
+        // This is a conservative operation-count heuristic for
+        // non-overflowing products, not a wall-clock guarantee.
+        Ok(rebuild<delta)
     }
 
     fn product_delta(&self,old:ProductMeta,edges:&[Edge],changes:&[Edge],
         journal:&BTreeMap<usize,State>,m:&mut Meter)->Result<State,Gf2Error>
     {
+        if self.prefer_rebuild(old,edges,changes,journal,m)?{
+            m.stats.rebuilt_products+=1;
+            return rebuild_product(edges,|i|self.current(i,journal),m);
+        }
         let mut zeros=old.zeros;
         let mut nonzero=old.nonzero;
         // Remove all predecessor factors before inserting replacements.
@@ -291,11 +379,13 @@ impl DeltaPlan{
             let v=self.slots[e.slot].state.value;
             if v==0{
                 zeros=zeros.checked_sub(e.multiplicity).ok_or(Gf2Error::NonIntegral)?;
-            }else if let Some(p)=nonzero{
+            }else if v!=1{
+                if let Some(p)=nonzero{
                 let d=power(v,e.multiplicity,m)?;
                 m.arithmetic()?;
                 if d==0||p%d!=0{return Err(Gf2Error::NonIntegral);}
                 nonzero=Some(p/d);
+                }
             }
         }
         for e in changes{
@@ -567,5 +657,76 @@ mod tests{
         assert_eq!(p.value(a),Some(8));
         assert_eq!(p.value(root),Some(24));
         assert_eq!(original.evaluate(root),Ok(6));
+    }
+
+    #[test]
+    fn neutral_and_small_powers_use_exact_specialized_arithmetic(){
+        let mut m=Meter{budget:UpdateBudget{nodes:0,edges:0,arithmetic:0},stats:UpdateStats::default()};
+        assert_eq!(power(u128::MAX,1,&mut m),Ok(u128::MAX));
+        assert_eq!(power(0,usize::MAX,&mut m),Ok(0));
+        assert_eq!(power(1,usize::MAX,&mut m),Ok(1));
+        assert_eq!(power(0,0,&mut m),Ok(1));
+        assert_eq!(weighted(u128::MAX,1,&mut m),Ok(u128::MAX));
+        assert_eq!(weighted(0,usize::MAX,&mut m),Ok(0));
+        assert_eq!(append_product(Some(1),u128::MAX,1,&mut m),Ok(Some(u128::MAX)));
+        for exponent in 1..=16usize{
+            let cost=power_cost(3,exponent);
+            let mut m=Meter{budget:UpdateBudget{nodes:0,edges:0,arithmetic:cost},stats:UpdateStats::default()};
+            assert_eq!(power(3,exponent,&mut m),Ok(3u128.pow(exponent as u32)));
+            assert_eq!(m.stats.arithmetic,cost);
+        }
+    }
+
+    #[test]
+    fn weighted_sum_changes_cancel_across_the_unsigned_range(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let root=s.sum(&[a,a,b,b]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[a,b],plan()).unwrap();
+        let half=u128::MAX/2;
+        p.apply(&[(a,half),(b,0)],update()).unwrap();
+        let stats=p.apply(&[(a,0),(b,half)],update()).unwrap();
+        assert_eq!(p.value(root),Some(u128::MAX-1));
+        assert_eq!(stats.arithmetic,6);
+        assert_eq!(p.apply(&[(a,1)],update()),Err(Gf2Error::Overflow));
+        assert_eq!(p.value(a),Some(0));
+    }
+
+    #[test]
+    fn complete_product_replacement_rebuilds_without_old_power_divisions(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);
+        let root=s.product(&[a,a,b,b]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[a,b],plan()).unwrap();
+        let stats=p.apply(&[(a,4),(b,5)],UpdateBudget{arithmetic:3,..update()}).unwrap();
+        assert_eq!(p.value(root),Some(400));
+        assert_eq!(stats.rebuilt_products,1);
+        assert_eq!(stats.arithmetic,3);
+        assert_eq!(p.apply(&[(a,7),(b,8)],UpdateBudget{arithmetic:2,..update()}),
+            Err(Gf2Error::StateBudget));
+        assert_eq!(p.value(root),Some(400));assert_eq!(p.value(a),Some(4));
+    }
+
+    #[test]
+    fn dense_power_edits_choose_rebuild_while_sparse_edits_keep_delta(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);let c=leaf(&mut s,4);
+        let root=s.product(&[a,a,a,a,b,b,b,b,c]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[a,b,c],plan()).unwrap();
+        let dense=p.apply(&[(a,3),(b,2)],update()).unwrap();
+        assert_eq!(p.value(root),Some(5184));
+        assert_eq!(dense.rebuilt_products,1);
+        let sparse=p.apply(&[(c,5)],update()).unwrap();
+        assert_eq!(p.value(root),Some(6480));
+        assert_eq!(sparse.delta_products,1);
+        assert_eq!(sparse.rebuilt_products,0);
+    }
+
+    #[test]
+    fn fully_replaced_zero_product_can_recover_from_hidden_overflow(){
+        let mut s=session();let a=leaf(&mut s,2);let b=leaf(&mut s,3);let c=leaf(&mut s,4);
+        let root=s.product(&[a,b,c]).unwrap();
+        let mut p=s.prepare_delta(&[root],&[a,b,c],plan()).unwrap();
+        p.apply(&[(a,0),(b,u128::MAX),(c,2)],update()).unwrap();
+        assert_eq!(p.value(root),Some(0));
+        let stats=p.apply(&[(a,1),(b,5),(c,3)],update()).unwrap();
+        assert_eq!(p.value(root),Some(15));assert_eq!(stats.rebuilt_products,1);
     }
 }
