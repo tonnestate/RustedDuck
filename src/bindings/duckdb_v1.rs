@@ -509,25 +509,40 @@ pub unsafe extern "C" fn duckdb_parameter_name(p:*mut DuckHandle,i:u64)->*const 
 pub unsafe extern "C" fn duckdb_clear_bindings(p:*mut DuckHandle)->u32{
     unsafe{handle_id(p,2)}.map_or(1,|id|u32::from(rd_clear_bindings(id)!=OK))
 }
-unsafe fn bind_bytes(p:*mut DuckHandle,index:u64,kind:u32,bytes:&[u8])->u32{
+// This native metadata path reports the bound domain, not a speculative
+// catalog-derived type for an unresolved parameter.
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_param_type(p:*mut DuckHandle,index:u64)->u32{
+    let (Some(id),Ok(i))=(unsafe{handle_id(p,2)},usize::try_from(index))else{return 0;};
+    prepared::bound_parameter_type(id,i).ok().flatten().map_or(0,type_id)
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_param_logical_type(p:*mut DuckHandle,index:u64)->*mut DuckHandle{
+    let (Some(id),Ok(i))=(unsafe{handle_id(p,2)},usize::try_from(index))else{return ptr::null_mut();};
+    logical_handle(prepared::bound_parameter_type(id,i).ok().flatten())
+}
+unsafe fn bind_bytes_typed(p:*mut DuckHandle,index:u64,kind:u32,bytes:&[u8],ty:Option<T>)->u32{
     let (Some(id),Ok(i))=(unsafe{handle_id(p,2)},usize::try_from(index))else{return 1;};
-    u32::from(unsafe{rd_bind(id,i,kind,bytes.as_ptr(),bytes.len())}!=OK)
+    u32::from(unsafe{prepared::bind_with_type(id,i,kind,bytes.as_ptr(),bytes.len(),ty)}!=OK)
+}
+unsafe fn bind_bytes(p:*mut DuckHandle,index:u64,kind:u32,bytes:&[u8])->u32{
+    unsafe{bind_bytes_typed(p,index,kind,bytes,None)}
 }
 macro_rules! integer_bind{
-    ($name:ident,$type:ty,$wide:ty,$kind:expr)=>{
+    ($name:ident,$type:ty,$wide:ty,$kind:expr,$domain:ident)=>{
         #[no_mangle]pub unsafe extern "C" fn $name(p:*mut DuckHandle,i:u64,value:$type)->u32{
-            unsafe{bind_bytes(p,i,$kind,&(value as $wide).to_le_bytes())}
+            unsafe{bind_bytes_typed(p,i,$kind,&(value as $wide).to_le_bytes(),Some(T::$domain))}
         }
     };
 }
-integer_bind!(duckdb_bind_int8,i8,i128,1);
-integer_bind!(duckdb_bind_int16,i16,i128,1);
-integer_bind!(duckdb_bind_int32,i32,i128,1);
-integer_bind!(duckdb_bind_int64,i64,i128,1);
-integer_bind!(duckdb_bind_uint8,u8,u128,2);
-integer_bind!(duckdb_bind_uint16,u16,u128,2);
-integer_bind!(duckdb_bind_uint32,u32,u128,2);
-integer_bind!(duckdb_bind_uint64,u64,u128,2);
+integer_bind!(duckdb_bind_int8,i8,i128,1,TinyInt);
+integer_bind!(duckdb_bind_int16,i16,i128,1,SmallInt);
+integer_bind!(duckdb_bind_int32,i32,i128,1,Integer);
+integer_bind!(duckdb_bind_int64,i64,i128,1,BigInt);
+integer_bind!(duckdb_bind_uint8,u8,u128,2,UTinyInt);
+integer_bind!(duckdb_bind_uint16,u16,u128,2,USmallInt);
+integer_bind!(duckdb_bind_uint32,u32,u128,2,UInteger);
+integer_bind!(duckdb_bind_uint64,u64,u128,2,UBigInt);
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
 pub struct DuckHugeInt{pub lower:u64,pub upper:i64}
@@ -541,11 +556,11 @@ fn signed(v:DuckHugeInt)->i128{((v.upper as i128)<<64)|(v.lower as i128)}
 fn unsigned(v:DuckUHugeInt)->u128{((v.upper as u128)<<64)|(v.lower as u128)}
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_bind_hugeint(p:*mut DuckHandle,i:u64,v:DuckHugeInt)->u32{
-    unsafe{bind_bytes(p,i,1,&signed(v).to_le_bytes())}
+    unsafe{bind_bytes_typed(p,i,1,&signed(v).to_le_bytes(),Some(T::HugeInt))}
 }
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_bind_uhugeint(p:*mut DuckHandle,i:u64,v:DuckUHugeInt)->u32{
-    unsafe{bind_bytes(p,i,2,&unsigned(v).to_le_bytes())}
+    unsafe{bind_bytes_typed(p,i,2,&unsigned(v).to_le_bytes(),Some(T::UHugeInt))}
 }
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_bind_decimal(p:*mut DuckHandle,i:u64,v:DuckDecimal)->u32{
@@ -561,7 +576,9 @@ pub unsafe extern "C" fn duckdb_bind_double(p:*mut DuckHandle,i:u64,v:f64)->u32{
     unsafe{bind_bytes(p,i,5,&v.to_le_bytes())}
 }
 #[no_mangle]
-pub unsafe extern "C" fn duckdb_bind_float(p:*mut DuckHandle,i:u64,v:f32)->u32{unsafe{duckdb_bind_double(p,i,v as f64)}}
+pub unsafe extern "C" fn duckdb_bind_float(p:*mut DuckHandle,i:u64,v:f32)->u32{
+    unsafe{bind_bytes_typed(p,i,5,&(v as f64).to_le_bytes(),Some(T::Float))}
+}
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_bind_null(p:*mut DuckHandle,i:u64)->u32{unsafe{bind_bytes(p,i,0,&[])}}
 #[no_mangle]
@@ -1131,10 +1148,10 @@ temporal_value!(duckdb_create_timestamp_ns,duckdb_get_timestamp_ns,DuckTimestamp
     let Some(v)=(unsafe{owned_value(v)})else{return 1;};
     match &v.value{
         Value::Null=>unsafe{duckdb_bind_null(p,i)},
-        Value::Integer(n)=>unsafe{bind_bytes(p,i,1,&n.to_le_bytes())},
-        Value::Unsigned(n)|Value::Count(n)=>unsafe{bind_bytes(p,i,2,&n.to_le_bytes())},
+        Value::Integer(n)=>unsafe{bind_bytes_typed(p,i,1,&n.to_le_bytes(),v.ty)},
+        Value::Unsigned(n)|Value::Count(n)=>unsafe{bind_bytes_typed(p,i,2,&n.to_le_bytes(),v.ty)},
         Value::Boolean(b)=>unsafe{duckdb_bind_boolean(p,i,*b)},
-        Value::Float(_)=>unsafe{duckdb_bind_double(p,i,v.value.as_float().unwrap_or_default())},
+        Value::Float(_)=>unsafe{bind_bytes_typed(p,i,5,&v.value.as_float().unwrap_or_default().to_le_bytes(),v.ty)},
         Value::Decimal(d)=>unsafe{duckdb_bind_decimal(p,i,c_decimal(*d))},
         Value::Text(s)=>unsafe{bind_bytes(p,i,26,s.as_bytes())},
         Value::Blob(b)=>unsafe{bind_bytes(p,i,16,b)},
@@ -3076,6 +3093,37 @@ mod tests{
             let null=duckdb_value_string(&mut r,2,0);
             assert!(null.data.is_null());assert_eq!(null.size,0);
             duckdb_destroy_result(&mut r);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
+        }
+    }
+    #[test]fn parameter_metadata_preserves_bound_domains_and_failed_rebinds(){
+        unsafe{
+            let(mut db,mut conn,mut stmt)=(ptr::null_mut(),ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);
+            assert_eq!(duckdb_connect(db,&mut conn),0);
+            assert_eq!(duckdb_prepare(conn,b"SELECT ? AS x\0".as_ptr().cast(),&mut stmt),0);
+            assert_eq!(duckdb_param_type(stmt,1),0);
+            assert!(duckdb_param_logical_type(stmt,0).is_null());
+            assert!(duckdb_param_logical_type(stmt,2).is_null());
+            assert_eq!(duckdb_bind_int8(stmt,1,7),0);assert_eq!(duckdb_param_type(stmt,1),2);
+            assert_eq!(duckdb_bind_int64(stmt,1,7),0);assert_eq!(duckdb_param_type(stmt,1),5);
+            assert_eq!(duckdb_bind_uint16(stmt,1,7),0);assert_eq!(duckdb_param_type(stmt,1),7);
+            assert_eq!(duckdb_bind_float(stmt,1,1.0),0);assert_eq!(duckdb_param_type(stmt,1),10);
+            assert_ne!(duckdb_bind_double(stmt,1,f64::NAN),0);assert_eq!(duckdb_param_type(stmt,1),10);
+            assert_eq!(duckdb_bind_decimal(stmt,1,DuckDecimal{width:18,scale:3,value:DuckHugeInt{lower:1234,upper:0}}),0);
+            let mut ty=duckdb_param_logical_type(stmt,1);
+            assert_eq!(duckdb_get_type_id(ty),19);
+            assert_eq!(duckdb_decimal_width(ty),18);assert_eq!(duckdb_decimal_scale(ty),3);
+            assert_eq!(duckdb_clear_bindings(stmt),0);assert_eq!(duckdb_param_type(stmt,1),0);
+            assert!(duckdb_param_logical_type(stmt,1).is_null());
+            assert_eq!(duckdb_bind_date(stmt,1,DuckDate{days:0}),0);assert_eq!(duckdb_param_type(stmt,1),13);
+            assert_eq!(duckdb_bind_null(stmt,1),0);assert_eq!(duckdb_param_type(stmt,1),0);
+            assert_eq!(duckdb_bind_int32(stmt,1,42),0);
+            let mut r=DuckResult::default();assert_eq!(duckdb_execute_prepared(stmt,&mut r),0);
+            assert_eq!(duckdb_param_type(stmt,1),4);duckdb_destroy_result(&mut r);
+            duckdb_destroy_prepare(&mut stmt);
+            // Logical type owns its metadata independently of the statement.
+            assert_eq!(duckdb_decimal_scale(ty),3);duckdb_destroy_logical_type(&mut ty);
+            duckdb_disconnect(&mut conn);duckdb_close(&mut db);
         }
     }
     #[test]fn extracted_prepared_and_pending_statements_preserve_native_kind_and_lifetime(){
