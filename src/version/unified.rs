@@ -17,6 +17,7 @@ mod delta;
 mod sql_delta;
 mod bridge;
 mod freshness;
+mod lane_memo;
 pub use freshness::{SqlObservationStatus,SqlAffectedObject,SqlFreshnessReport,SqlObservationCheck};
 use crate::version::transaction::Savepoint;
 
@@ -211,7 +212,7 @@ pub enum UnifiedReply{SqlAffected(usize),Knowledge(String)}
 pub struct UnifiedReceipt{pub revision:UnifiedRevision,pub replies:Vec<UnifiedReply>,pub writes:UnifiedWriteStats}
 pub struct UnifiedDatabase{
     root:PathBuf,_owner:File,head:Head,limits:UnifiedLimits,poisoned:bool,
-    lane_memo:std::sync::Mutex<crate::database::storage::PairedLaneMemo>,
+    lane_memo:std::sync::Mutex<lane_memo::PersistentMemo>,
 }
 fn charge(total:&mut usize,n:usize,max:usize,label:&'static str)->Result<()>{
     let next=total.checked_add(n).ok_or(UnifiedError::Limit(label))?;
@@ -293,7 +294,8 @@ impl UnifiedDatabase{
             }
             publish(&root,0,None,Some(&Database::new(limits.sql)),Some(&VersionStore::new()),None,None,limits)?.0
         };
-        Ok(Self{root,_owner:owner,head,limits,poisoned:false,lane_memo:std::sync::Mutex::default()})
+        let lane_memo=lane_memo::PersistentMemo::restore(&root,head);
+        Ok(Self{root,_owner:owner,head,limits,poisoned:false,lane_memo:std::sync::Mutex::new(lane_memo)})
     }
     pub fn revision(&self)->Result<UnifiedRevision>{
         if self.poisoned{return Err(UnifiedError::Poisoned);}
@@ -422,7 +424,7 @@ impl UnifiedDatabase{
                 // Only a published, verified mutation may advance the
                 // warm-cache provenance. Unknown footprints clear all pins.
                 if sql_changed{
-                    self.lane_memo.get_mut().unwrap_or_else(|e|e.into_inner()).invalidate(affected_tables.as_ref());
+                    self.lane_memo.get_mut().unwrap_or_else(|e|e.into_inner()).advance(&self.root,head,affected_tables.as_ref());
                 }
                 self.head=head;Ok(UnifiedReceipt{revision:head.revision,replies,writes})
             }
@@ -1109,8 +1111,8 @@ mod tests{
         let db=UnifiedDatabase::open(&t.0,l).unwrap();
         assert_eq!(db.revision().unwrap(),fourth.revision);
         let reopened=db.audit_sql_freshness(at,10).unwrap();
-        assert_eq!(reopened.warm_lane_blocks,0);
-        assert_eq!(reopened.hashed_lane_blocks,2);
+        assert_eq!(reopened.warm_lane_blocks,2);
+        assert_eq!(reopened.hashed_lane_blocks,0);
         assert_eq!(reopened.affected.len(),warm.affected.len());
         assert_eq!(reopened.observations.iter().map(|o|(&o.source,o.dependencies_match,&o.changed_blocks)).collect::<Vec<_>>(),
             warm.observations.iter().map(|o|(&o.source,o.dependencies_match,&o.changed_blocks)).collect::<Vec<_>>());
