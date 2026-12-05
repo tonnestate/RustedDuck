@@ -8,7 +8,7 @@
 //! verified Newton-polynomial differences or sparse replacements.
 //! V3 adds exact structural record deltas and a cost-selected key dictionary.
 //! Snapshots share immutable payloads and compressed Merkle trie subtrees.
-//! Detached read-only SQL snapshot projections; no shared SQL/write transaction.
+//! Detached SQL snapshot projections and opt-in Unix atomic paired checkpoints.
 
 mod codec;
 mod structural_codec;
@@ -24,6 +24,10 @@ mod knowledge;
 mod association;
 mod search;
 mod sql_view;
+#[cfg(unix)]
+mod unified;
+#[cfg(unix)]
+pub use unified::{UnifiedDatabase, UnifiedLimits, UnifiedError, UnifiedRevision, UnifiedCommand, UnifiedReply, UnifiedReceipt};
 pub use sql_view::{KnowledgeSqlLimits, KnowledgeSqlError, KnowledgeSqlStats, KnowledgeSqlView};
 pub use search::{KnowledgeSearchLimits, KnowledgeSearchError, KnowledgeSearchIndex, KnowledgeSearchIndexStats,
     SearchMatch, KnowledgeSearchQuery, SearchPath, KnowledgeSearchHit, KnowledgeSearchStats, KnowledgeSearchResult,
