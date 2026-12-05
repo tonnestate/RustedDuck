@@ -58,7 +58,7 @@ mod tests{
 
 use crate::types::LogicalType;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,CharLength,TextBitLength,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Prefix,Suffix,Contains,ParseDirname,ParseDirpath,ParseFilename,ParsePath,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf,Random,Setseed,RandomUuid,Try,SqlError,DistinctFrom(bool),Between(bool),TupleIn(bool),LikeMatch(bool,bool),SubqueryScalar,SubqueryExists,SubqueryQuantified(crate::predicate::Compare,bool),Quantified(crate::predicate::Compare,bool,bool),PreparedScalar(LogicalType),Window(crate::sql::WindowSpec)}
+pub(crate) enum Function{Hex,Unhex,ToBase64,FromBase64,OctetLength,Encode,Decode,Concat,Md5,Sha1,Sha256,Strlen,CharLength,TextBitLength,Unicode,Ascii,Bin,Unbin,Trim,LTrim,RTrim,TextConcat,Upper,Lower,Replace,Translate,Substring,Left,Right,Lpad,Rpad,Repeat,Reverse,ConcatMany,ConcatWs,Instr,Prefix,Suffix,Contains,ParseDirname,ParseDirpath,ParseFilename,ParsePath,Split,SplitPart,Chr,Levenshtein,Damerau,Hamming,Jaccard,Jaro,JaroWinkler,UrlEncode,UrlDecode,NfcNormalize,StripAccents,LengthGrapheme,SubstringGrapheme,LeftGrapheme,RightGrapheme,RegexpEscape,Math(crate::numeric::MathFunction),CaseWhen,CaseValue,If,Coalesce,IfNull,NullIf,TypeOf,Random,Setseed,RandomUuid,Try,SqlError,DistinctFrom(bool),Between(bool),TupleIn(bool),LikeMatch(bool,bool),SubqueryScalar,SubqueryExists,SubqueryQuantified(crate::predicate::Compare,bool),Quantified(crate::predicate::Compare,bool,bool),PreparedScalar(LogicalType),External(&'static str),Window(crate::sql::WindowSpec)}
 pub(crate) enum Output{Bytes(Vec<u8>),Text(String),Length(i64)}
 impl Function{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -93,7 +93,7 @@ impl Function{
             "regexp_escape"=>Self::RegexpEscape,
             "if"=>Self::If,"coalesce"=>Self::Coalesce,"ifnull"=>Self::IfNull,"nullif"=>Self::NullIf,"typeof"=>Self::TypeOf,
             "random"=>Self::Random,"setseed"=>Self::Setseed,"uuid"|"gen_random_uuid"|"uuidv4"=>Self::RandomUuid,"try"=>Self::Try,"error"=>Self::SqlError,
-            _=>return crate::numeric::MathFunction::parse(s).map(Self::Math),
+            _=>return crate::numeric::MathFunction::parse(s).map(Self::Math).or_else(||crate::bindings::foreign_scalar::parse_name(s).map(Self::External)),
         })
     }
     pub(crate) fn name(self)->&'static str{match self{
@@ -122,11 +122,12 @@ impl Function{
         Self::LikeMatch(false,false)=>"like",Self::LikeMatch(true,false)=>"ilike",
         Self::LikeMatch(false,true)=>"not like",Self::LikeMatch(true,true)=>"not ilike",
         Self::SubqueryScalar=>"scalar subquery",Self::SubqueryExists=>"exists",
-        Self::SubqueryQuantified(_,false)|Self::Quantified(_,false,_)=>"any",Self::SubqueryQuantified(_,true)|Self::Quantified(_,true,_)=>"all",Self::PreparedScalar(_)=>"subquery value",Self::Window(spec)=>spec.kind.name(),
+        Self::SubqueryQuantified(_,false)|Self::Quantified(_,false,_)=>"any",Self::SubqueryQuantified(_,true)|Self::Quantified(_,true,_)=>"all",Self::PreparedScalar(_)=>"subquery value",Self::External(name)=>name,Self::Window(spec)=>spec.kind.name(),
     }}
     pub(crate) fn arity(self)->usize{if matches!(self,Self::Concat|Self::TextConcat){2}else{1}}
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         match self{
+            Self::External(name)=>!crate::bindings::foreign_scalar::candidates(name,n).is_empty(),
             Self::Math(f)=>f.accepts_arity(n),
             Self::SubqueryScalar|Self::SubqueryExists=>n==1,Self::SubqueryQuantified(..)=>n==2,Self::Quantified(..)=>(2..=258).contains(&n),Self::PreparedScalar(_)=>n==1,
             Self::DistinctFrom(_)=>n==2,Self::Between(_)=>n==3,Self::TupleIn(_)=>(2..=65).contains(&n),Self::LikeMatch(..)=>(2..=3).contains(&n),
