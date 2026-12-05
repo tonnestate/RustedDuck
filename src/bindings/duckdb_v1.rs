@@ -9,7 +9,7 @@ use std::ptr;
 #[repr(C)]
 pub struct DuckHandle{pub internal_ptr:*mut c_void}
 enum Handle{
-    Database(u64),Connection(u64),Prepared(u64,Option<CString>),Logical(T),
+    Database(u64),Connection(u64),Prepared(u64,Option<CString>),Logical(T),BorrowedLogical(Option<T>),NullLogical,
 }
 fn make_handle(value:Handle)->*mut DuckHandle{
     Box::into_raw(Box::new(DuckHandle{internal_ptr:Box::into_raw(Box::new(value)).cast()}))
@@ -30,7 +30,7 @@ unsafe fn release_handle(p:*mut *mut DuckHandle,kind:u8){
     if p.is_null()||!p.is_aligned(){return;}
     let raw=unsafe{*p};
     let Some(value)=(unsafe{handle(raw)})else{return;};
-    let valid=matches!((value,kind),(Handle::Database(_),0)|(Handle::Connection(_),1)|(Handle::Prepared(..),2)|(Handle::Logical(_),3));
+    let valid=matches!((value,kind),(Handle::Database(_),0)|(Handle::Connection(_),1)|(Handle::Prepared(..),2)|(Handle::Logical(_),3)|(Handle::NullLogical,3));
     if !valid{return;}
     let outer=unsafe{Box::from_raw(raw)};
     let inner=unsafe{Box::from_raw(outer.internal_ptr.cast::<Handle>())};
@@ -260,7 +260,7 @@ fn scalar_type(id:u32)->Option<T>{
     })
 }
 unsafe fn logical(p:*mut DuckHandle)->Option<T>{
-    match unsafe{handle(p)}?{Handle::Logical(t)=>Some(*t),_=>None}
+    match unsafe{handle(p)}?{Handle::Logical(t)|Handle::BorrowedLogical(Some(t))=>Some(*t),_=>None}
 }
 fn logical_handle(t:Option<T>)->*mut DuckHandle{t.map_or(ptr::null_mut(),|t|make_handle(Handle::Logical(t)))}
 unsafe fn schema(p:*mut DuckHandle)->Option<N>{
@@ -278,13 +278,13 @@ pub unsafe extern "C" fn duckdb_column_logical_type(result:*mut DuckResult,col:u
     logical_handle(unsafe{result_state(result)}.and_then(|r|r.types.get(col).copied()))
 }
 #[no_mangle]
-pub extern "C" fn duckdb_create_logical_type(id:u32)->*mut DuckHandle{logical_handle(scalar_type(id))}
+pub extern "C" fn duckdb_create_logical_type(id:u32)->*mut DuckHandle{if id==36{make_handle(Handle::NullLogical)}else{logical_handle(scalar_type(id))}}
 #[no_mangle]
 pub extern "C" fn duckdb_create_decimal_type(width:u8,scale:u8)->*mut DuckHandle{
     logical_handle(crate::numeric::DecimalType::new(width,scale).ok().map(T::Decimal))
 }
 #[no_mangle]
-pub unsafe extern "C" fn duckdb_get_type_id(p:*mut DuckHandle)->u32{unsafe{logical(p)}.map_or(0,type_id)}
+pub unsafe extern "C" fn duckdb_get_type_id(p:*mut DuckHandle)->u32{match unsafe{handle(p)}{Some(Handle::NullLogical|Handle::BorrowedLogical(None))=>36,_=>unsafe{logical(p)}.map_or(0,type_id)}}
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_destroy_logical_type(p:*mut *mut DuckHandle){unsafe{release_handle(p,3)}}
 #[no_mangle]
@@ -727,6 +727,372 @@ pub unsafe extern "C" fn duckdb_value_uhugeint(result:*mut DuckResult,col:u64,ro
 pub extern "C" fn duckdb_hugeint_to_double(v:DuckHugeInt)->f64{signed(v) as f64}
 #[no_mangle]
 pub extern "C" fn duckdb_uhugeint_to_double(v:DuckUHugeInt)->f64{unsigned(v) as f64}
+
+// Owned C values and their borrowed logical type handles. A value's type
+// pointer remains stable until duckdb_destroy_value, as required by v1.
+pub struct DuckValue{
+    value:Value,ty:Option<T>,type_handle:Box<DuckHandle>,_type_inner:Box<Handle>,
+}
+fn make_value(ty:Option<T>,value:Value)->*mut DuckValue{
+    let mut type_inner=Box::new(Handle::BorrowedLogical(ty));
+    let type_handle=Box::new(DuckHandle{internal_ptr:(&mut *type_inner as *mut Handle).cast()});
+    Box::into_raw(Box::new(DuckValue{value,ty,type_handle,_type_inner:type_inner}))
+}
+unsafe fn owned_value<'a>(p:*mut DuckValue)->Option<&'a DuckValue>{
+    if p.is_null()||!p.is_aligned(){None}else{unsafe{p.as_ref()}}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_destroy_value(p:*mut *mut DuckValue){
+    if output(p).is_err(){return;}
+    let v=unsafe{ptr::replace(p,ptr::null_mut())};
+    if !v.is_null(){drop(unsafe{Box::from_raw(v)});}
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_get_value_type(p:*mut DuckValue)->*mut DuckHandle{
+    unsafe{owned_value(p)}.map_or(ptr::null_mut(),|v|(&*v.type_handle as *const DuckHandle).cast_mut())
+}
+#[no_mangle]
+pub extern "C" fn duckdb_create_null_value()->*mut DuckValue{make_value(None,Value::Null)}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_is_null_value(p:*mut DuckValue)->bool{
+    unsafe{owned_value(p)}.map_or(true,|v|matches!(v.value,Value::Null))
+}
+macro_rules! value_integer{
+    ($make:ident,$get:ident,$ty:ty,$logical:ident,$variant:ident,$wide:ty,$convert:ident)=>{
+        #[no_mangle]pub extern "C" fn $make(v:$ty)->*mut DuckValue{
+            make_value(Some(T::$logical),Value::$variant(v as $wide))
+        }
+        #[no_mangle]pub unsafe extern "C" fn $get(v:*mut DuckValue)->$ty{
+            unsafe{owned_value(v)}.and_then(|v|$convert(&v.value)).and_then(|n|<$ty>::try_from(n).ok()).unwrap_or_default()
+        }
+    };
+}
+value_integer!(duckdb_create_int8,duckdb_get_int8,i8,TinyInt,Integer,i128,integer);
+value_integer!(duckdb_create_int16,duckdb_get_int16,i16,SmallInt,Integer,i128,integer);
+value_integer!(duckdb_create_int32,duckdb_get_int32,i32,Integer,Integer,i128,integer);
+value_integer!(duckdb_create_int64,duckdb_get_int64,i64,BigInt,Integer,i128,integer);
+value_integer!(duckdb_create_uint8,duckdb_get_uint8,u8,UTinyInt,Unsigned,u128,positive);
+value_integer!(duckdb_create_uint16,duckdb_get_uint16,u16,USmallInt,Unsigned,u128,positive);
+value_integer!(duckdb_create_uint32,duckdb_get_uint32,u32,UInteger,Unsigned,u128,positive);
+value_integer!(duckdb_create_uint64,duckdb_get_uint64,u64,UBigInt,Unsigned,u128,positive);
+#[no_mangle]pub extern "C" fn duckdb_create_bool(v:bool)->*mut DuckValue{make_value(Some(T::Boolean),Value::Boolean(v))}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_bool(v:*mut DuckValue)->bool{
+    unsafe{owned_value(v)}.and_then(|v|double(&v.value)).is_some_and(|n|n!=0.0&&!n.is_nan())
+}
+#[no_mangle]pub extern "C" fn duckdb_create_float(v:f32)->*mut DuckValue{make_value(Some(T::Float),Value::float(v as f64))}
+#[no_mangle]pub extern "C" fn duckdb_create_double(v:f64)->*mut DuckValue{make_value(Some(T::Double),Value::float(v))}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_double(v:*mut DuckValue)->f64{
+    unsafe{owned_value(v)}.and_then(|v|double(&v.value)).unwrap_or_default()
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_float(v:*mut DuckValue)->f32{(unsafe{duckdb_get_double(v)}) as f32}
+fn huge(n:i128)->DuckHugeInt{DuckHugeInt{lower:n as u64,upper:(n>>64) as i64}}
+fn uhuge(n:u128)->DuckUHugeInt{DuckUHugeInt{lower:n as u64,upper:(n>>64) as u64}}
+#[no_mangle]pub extern "C" fn duckdb_create_hugeint(v:DuckHugeInt)->*mut DuckValue{make_value(Some(T::HugeInt),Value::Integer(signed(v)))}
+#[no_mangle]pub extern "C" fn duckdb_create_uhugeint(v:DuckUHugeInt)->*mut DuckValue{make_value(Some(T::UHugeInt),Value::Unsigned(unsigned(v)))}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_hugeint(v:*mut DuckValue)->DuckHugeInt{
+    huge(unsafe{owned_value(v)}.and_then(|v|integer(&v.value)).unwrap_or_default())
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_uhugeint(v:*mut DuckValue)->DuckUHugeInt{
+    uhuge(unsafe{owned_value(v)}.and_then(|v|positive(&v.value)).unwrap_or_default())
+}
+#[no_mangle]pub extern "C" fn duckdb_create_uuid(v:DuckUHugeInt)->*mut DuckValue{make_value(Some(T::Uuid),Value::Uuid(unsigned(v)))}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_uuid(v:*mut DuckValue)->DuckUHugeInt{
+    match unsafe{owned_value(v)}.map(|v|&v.value){Some(Value::Uuid(n))=>uhuge(*n),_=>DuckUHugeInt::default()}
+}
+fn c_decimal(d:crate::numeric::Decimal)->DuckDecimal{
+    DuckDecimal{width:d.ty().width(),scale:d.ty().scale(),value:huge(d.coefficient())}
+}
+#[no_mangle]pub extern "C" fn duckdb_create_decimal(v:DuckDecimal)->*mut DuckValue{
+    let Ok(t)=crate::numeric::DecimalType::new(v.width,v.scale)else{return ptr::null_mut();};
+    let Ok(d)=crate::numeric::Decimal::from_scaled(t,signed(v.value))else{return ptr::null_mut();};
+    make_value(Some(T::Decimal(t)),Value::Decimal(d))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_decimal(v:*mut DuckValue)->DuckDecimal{
+    match unsafe{owned_value(v)}.map(|v|&v.value){Some(Value::Decimal(d))=>c_decimal(*d),_=>DuckDecimal::default()}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_value_decimal(r:*mut DuckResult,c:u64,row:u64)->DuckDecimal{
+    match unsafe{cell_value(r,c,row)}{Some(Value::Decimal(d))=>c_decimal(*d),_=>DuckDecimal::default()}
+}
+#[no_mangle]pub extern "C" fn duckdb_decimal_to_double(v:DuckDecimal)->f64{
+    signed(v.value) as f64/10f64.powi(i32::from(v.scale))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_create_varchar_length(v:*const c_char,n:u64)->*mut DuckValue{
+    let Ok(n)=usize::try_from(n)else{return ptr::null_mut();};
+    if n>crate::text::MAX_BYTES||v.is_null()&&n!=0{return ptr::null_mut();}
+    let bytes=if n==0{&[][..]}else{unsafe{std::slice::from_raw_parts(v.cast::<u8>(),n)}};
+    let Ok(text)=std::str::from_utf8(bytes)else{return ptr::null_mut();};
+    make_value(Some(T::Varchar),Value::Text(text.into()))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_create_varchar(v:*const c_char)->*mut DuckValue{
+    let Ok(bytes)=(unsafe{c_input(v,crate::text::MAX_BYTES)})else{return ptr::null_mut();};
+    unsafe{duckdb_create_varchar_length(v,bytes.len() as u64)}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_create_blob(v:*const u8,n:u64)->*mut DuckValue{
+    let Ok(n)=usize::try_from(n)else{return ptr::null_mut();};
+    if n>crate::text::MAX_BYTES||v.is_null()&&n!=0{return ptr::null_mut();}
+    let bytes=if n==0{&[][..]}else{unsafe{std::slice::from_raw_parts(v,n)}};
+    make_value(Some(T::Blob),Value::Blob(bytes.into()))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_blob(v:*mut DuckValue)->DuckBlob{
+    let Some(Value::Blob(b))=unsafe{owned_value(v)}.map(|v|&v.value)else{return DuckBlob{data:ptr::null_mut(),size:0};};
+    let data=allocated(b,false);DuckBlob{data,size:if data.is_null(){0}else{b.len() as u64}}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_varchar(v:*mut DuckValue)->*mut c_char{
+    unsafe{owned_value(v)}.and_then(|v|value_text(&v.value)).map_or(ptr::null_mut(),|s|allocated(s.as_bytes(),true).cast())
+}
+#[repr(C)]#[derive(Clone,Copy,Default)]
+pub struct DuckDate{pub days:i32}
+#[repr(C)]#[derive(Clone,Copy,Default)]
+pub struct DuckTime{pub micros:i64}
+#[repr(C)]#[derive(Clone,Copy,Default)]
+pub struct DuckTimestamp{pub micros:i64}
+#[repr(C)]#[derive(Clone,Copy,Default)]
+pub struct DuckTimestampS{pub seconds:i64}
+#[repr(C)]#[derive(Clone,Copy,Default)]
+pub struct DuckTimestampMs{pub millis:i64}
+#[repr(C)]#[derive(Clone,Copy,Default)]
+pub struct DuckTimestampNs{pub nanos:i64}
+#[repr(C)]#[derive(Clone,Copy,Default)]
+pub struct DuckInterval{pub months:i32,pub days:i32,pub micros:i64}
+macro_rules! temporal_value{
+    ($make:ident,$get:ident,$ty:ident,$field:ident,$logical:ident,$variant:ident)=>{
+        #[no_mangle]pub extern "C" fn $make(v:$ty)->*mut DuckValue{make_value(Some(T::$logical),Value::$variant(v.$field))}
+        #[no_mangle]pub unsafe extern "C" fn $get(v:*mut DuckValue)->$ty{
+            match unsafe{owned_value(v)}.map(|v|&v.value){Some(Value::$variant(n))=>$ty{$field:*n},_=>$ty::default()}
+        }
+    };
+}
+temporal_value!(duckdb_create_date,duckdb_get_date,DuckDate,days,Date,Date);
+temporal_value!(duckdb_create_time,duckdb_get_time,DuckTime,micros,Time,Time);
+temporal_value!(duckdb_create_timestamp,duckdb_get_timestamp,DuckTimestamp,micros,Timestamp,Timestamp);
+temporal_value!(duckdb_create_timestamp_tz,duckdb_get_timestamp_tz,DuckTimestamp,micros,TimestampTz,TimestampTz);
+temporal_value!(duckdb_create_timestamp_s,duckdb_get_timestamp_s,DuckTimestampS,seconds,TimestampS,TimestampS);
+temporal_value!(duckdb_create_timestamp_ms,duckdb_get_timestamp_ms,DuckTimestampMs,millis,TimestampMs,TimestampMs);
+temporal_value!(duckdb_create_timestamp_ns,duckdb_get_timestamp_ns,DuckTimestampNs,nanos,TimestampNs,TimestampNs);
+#[no_mangle]pub extern "C" fn duckdb_create_interval(v:DuckInterval)->*mut DuckValue{
+    make_value(Some(T::Interval),Value::Interval(crate::temporal::Interval{months:v.months,days:v.days,micros:v.micros}))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_interval(v:*mut DuckValue)->DuckInterval{
+    match unsafe{owned_value(v)}.map(|v|&v.value){
+        Some(Value::Interval(i))=>DuckInterval{months:i.months,days:i.days,micros:i.micros},_=>DuckInterval::default(),
+    }
+}
+macro_rules! temporal_result{
+    ($name:ident,$ty:ident,$field:ident,$variant:ident)=>{
+        #[no_mangle]pub unsafe extern "C" fn $name(r:*mut DuckResult,c:u64,row:u64)->$ty{
+            match unsafe{cell_value(r,c,row)}{Some(Value::$variant(n))=>$ty{$field:*n},_=>$ty::default()}
+        }
+    };
+}
+temporal_result!(duckdb_value_date,DuckDate,days,Date);
+temporal_result!(duckdb_value_time,DuckTime,micros,Time);
+temporal_result!(duckdb_value_timestamp,DuckTimestamp,micros,Timestamp);
+#[no_mangle]pub unsafe extern "C" fn duckdb_value_interval(r:*mut DuckResult,c:u64,row:u64)->DuckInterval{
+    match unsafe{cell_value(r,c,row)}{
+        Some(Value::Interval(i))=>DuckInterval{months:i.months,days:i.days,micros:i.micros},_=>DuckInterval::default(),
+    }
+}
+unsafe fn bind_typed_text(p:*mut DuckHandle,i:u64,t:T,text:&str)->u32{
+    let mut bytes=Vec::with_capacity(text.len()+1);bytes.push(t.tag());bytes.extend_from_slice(text.as_bytes());
+    unsafe{bind_bytes(p,i,100,&bytes)}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_bind_blob(p:*mut DuckHandle,i:u64,v:*const c_void,n:u64)->u32{
+    let Ok(n)=usize::try_from(n)else{return 1;};
+    if n>crate::text::MAX_BYTES||v.is_null()&&n!=0{return 1;}
+    let bytes=if n==0{&[][..]}else{unsafe{std::slice::from_raw_parts(v.cast::<u8>(),n)}};
+    unsafe{bind_bytes(p,i,16,bytes)}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_bind_date(p:*mut DuckHandle,i:u64,v:DuckDate)->u32{
+    unsafe{bind_typed_text(p,i,T::Date,&crate::temporal::format_date(v.days))}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_bind_time(p:*mut DuckHandle,i:u64,v:DuckTime)->u32{
+    unsafe{bind_typed_text(p,i,T::Time,&crate::temporal::format_time(v.micros))}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_bind_timestamp(p:*mut DuckHandle,i:u64,v:DuckTimestamp)->u32{
+    unsafe{bind_typed_text(p,i,T::Timestamp,&crate::temporal::format_timestamp(v.micros))}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_bind_timestamp_tz(p:*mut DuckHandle,i:u64,v:DuckTimestamp)->u32{
+    unsafe{bind_typed_text(p,i,T::TimestampTz,&crate::temporal::format_timestamp_tz(v.micros))}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_bind_interval(p:*mut DuckHandle,i:u64,v:DuckInterval)->u32{
+    let interval=crate::temporal::Interval{months:v.months,days:v.days,micros:v.micros};
+    unsafe{bind_typed_text(p,i,T::Interval,&interval.format())}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_bind_value(p:*mut DuckHandle,i:u64,v:*mut DuckValue)->u32{
+    let Some(v)=(unsafe{owned_value(v)})else{return 1;};
+    match &v.value{
+        Value::Null=>unsafe{duckdb_bind_null(p,i)},
+        Value::Integer(n)=>unsafe{bind_bytes(p,i,1,&n.to_le_bytes())},
+        Value::Unsigned(n)|Value::Count(n)=>unsafe{bind_bytes(p,i,2,&n.to_le_bytes())},
+        Value::Boolean(b)=>unsafe{duckdb_bind_boolean(p,i,*b)},
+        Value::Float(_)=>unsafe{duckdb_bind_double(p,i,v.value.as_float().unwrap_or_default())},
+        Value::Decimal(d)=>unsafe{duckdb_bind_decimal(p,i,c_decimal(*d))},
+        Value::Text(s)=>unsafe{bind_bytes(p,i,26,s.as_bytes())},
+        Value::Blob(b)=>unsafe{bind_bytes(p,i,16,b)},
+        _=>{
+            let Some(t)=v.ty else{return 1;};
+            if matches!(t,T::Nested(_)|T::Map(..))||crate::list::sequence_element(t).is_some(){return 1;}
+            let Some(text)=value_text(&v.value)else{return 1;};
+            unsafe{bind_typed_text(p,i,t,&text)}
+        }
+    }
+}
+
+// Composite values reuse the validated recursive catalog codec. Null
+// members are accepted; incompatible member types are rejected.
+fn nested_atom(v:&Value,t:&N)->Option<nested::NestedValue>{
+    use nested::NestedValue as V;
+    if matches!(v,Value::Null){return Some(V::Null);}
+    if let Value::Nested(schema,bytes)=v{
+        let schema=N::decode_schema(schema).ok()?;
+        if &schema!=t{return None;}
+        return schema.decode_value(bytes).ok();
+    }
+    Some(match (t,v){
+        (N::Scalar(T::Boolean),Value::Boolean(v))=>V::Boolean(*v),
+        (N::Scalar(T::Varchar),Value::Text(v))=>V::Text(v.to_string()),
+        (N::Scalar(T::Blob),Value::Blob(v))=>V::Blob(v.to_vec()),
+        (N::Scalar(T::Float|T::Double),Value::Float(k))=>V::FloatKey(*k),
+        (N::Scalar(T::Decimal(d)),Value::Decimal(v)) if *d==v.ty()=>V::Decimal(v.coefficient()),
+        (N::Scalar(_),Value::Integer(v))=>V::Integer(*v),
+        (N::Scalar(_),Value::Unsigned(v)|Value::Count(v))=>V::Integer(i128::try_from(*v).ok()?),
+        _=>return None,
+    })
+}
+fn make_nested(t:N,v:nested::NestedValue)->*mut DuckValue{
+    let Ok(ty)=nested::catalog_type(&t)else{return ptr::null_mut();};
+    if matches!(v,nested::NestedValue::Null){return make_value(Some(ty),Value::Null);}
+    let Ok(bytes)=t.encode_value(&v)else{return ptr::null_mut();};
+    let Ok(T::Nested(schema))=nested::intern_catalog_schema(&t)else{return ptr::null_mut();};
+    make_value(Some(ty),Value::Nested(schema,bytes.into()))
+}
+fn nested_member(t:&N,v:nested::NestedValue)->*mut DuckValue{
+    use nested::NestedValue as V;
+    if let N::Scalar(ty)=t{
+        let value=match v{
+            V::Null=>Value::Null,V::Boolean(v)=>Value::Boolean(v),V::Text(v)=>Value::Text(v.into()),
+            V::Blob(v)=>Value::Blob(v.into()),V::FloatKey(k)=>Value::Float(k),
+            V::Integer(n) if ty.unsigned()=>match u128::try_from(n){Ok(n)=>Value::Unsigned(n),Err(_)=>return ptr::null_mut()},
+            V::Integer(n)=>Value::Integer(n),
+            V::Decimal(n)=>match ty{T::Decimal(d)=>match crate::numeric::Decimal::from_scaled(*d,n){Ok(d)=>Value::Decimal(d),Err(_)=>return ptr::null_mut()},_=>return ptr::null_mut()},
+            _=>return ptr::null_mut(),
+        };
+        return make_value(Some(*ty),value);
+    }
+    make_nested(t.clone(),v)
+}
+fn decode_owned(v:&DuckValue)->Option<(N,nested::NestedValue)>{
+    let Value::Nested(schema,bytes)=&v.value else{return None;};
+    let t=N::decode_schema(schema).ok()?;let value=t.decode_value(bytes).ok()?;Some((t,value))
+}
+unsafe fn value_array(values:*const *mut DuckValue,n:usize,types:impl Iterator<Item=N>)->Option<Vec<nested::NestedValue>>{
+    if n>nested::MAX_ELEMENTS||n!=0&&(values.is_null()||!values.is_aligned()){return None;}
+    let mut result=Vec::with_capacity(n);
+    for (i,t) in types.enumerate(){
+        if i>=n{return None;}
+        let v=unsafe{owned_value(*values.add(i))}?;
+        result.push(nested_atom(&v.value,&t)?);
+    }
+    if result.len()!=n{return None;}Some(result)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_create_struct_value(t:*mut DuckHandle,values:*const *mut DuckValue)->*mut DuckValue{
+    let Some(t@N::Struct(_))=(unsafe{schema(t)})else{return ptr::null_mut();};
+    let N::Struct(fields)=&t else{unreachable!()};
+    let Some(v)=(unsafe{value_array(values,fields.len(),fields.iter().map(|f|f.ty.clone()))})else{return ptr::null_mut();};
+    make_nested(t,nested::NestedValue::Struct(v))
+}
+unsafe fn sequence_value(t:*mut DuckHandle,values:*const *mut DuckValue,n:u64,array:bool)->*mut DuckValue{
+    let (Some(t),Ok(n))=(unsafe{schema(t)},usize::try_from(n))else{return ptr::null_mut();};
+    let Some(values)=(unsafe{value_array(values,n,std::iter::repeat(t.clone()).take(n))})else{return ptr::null_mut();};
+    let ty=if array{if n==0{return ptr::null_mut();}N::Array(Box::new(t),n as u32)}else{N::List(Box::new(t))};
+    make_nested(ty,nested::NestedValue::Sequence(values))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_create_list_value(t:*mut DuckHandle,values:*const *mut DuckValue,n:u64)->*mut DuckValue{
+    unsafe{sequence_value(t,values,n,false)}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_create_array_value(t:*mut DuckHandle,values:*const *mut DuckValue,n:u64)->*mut DuckValue{
+    unsafe{sequence_value(t,values,n,true)}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_create_map_value(t:*mut DuckHandle,keys:*const *mut DuckValue,values:*const *mut DuckValue,n:u64)->*mut DuckValue{
+    let (Some(t@N::Map(..)),Ok(n))=(unsafe{schema(t)},usize::try_from(n))else{return ptr::null_mut();};
+    let N::Map(k,v)=&t else{unreachable!()};
+    let Some(keys)=(unsafe{value_array(keys,n,std::iter::repeat((**k).clone()).take(n))})else{return ptr::null_mut();};
+    let Some(values)=(unsafe{value_array(values,n,std::iter::repeat((**v).clone()).take(n))})else{return ptr::null_mut();};
+    make_nested(t,nested::NestedValue::Map(keys.into_iter().zip(values).collect()))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_create_union_value(t:*mut DuckHandle,i:u64,v:*mut DuckValue)->*mut DuckValue{
+    let (Some(t@N::Union(_)),Some(v),Ok(i))=(unsafe{schema(t)},unsafe{owned_value(v)},usize::try_from(i))else{return ptr::null_mut();};
+    let N::Union(fields)=&t else{unreachable!()};
+    let Some(field)=fields.get(i)else{return ptr::null_mut();};
+    let Some(value)=nested_atom(&v.value,&field.ty)else{return ptr::null_mut();};
+    let Ok(tag)=u8::try_from(i)else{return ptr::null_mut();};
+    make_nested(t,nested::NestedValue::Union(tag,Box::new(value)))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_create_enum_value(t:*mut DuckHandle,i:u64)->*mut DuckValue{
+    let (Some(t@N::Enum(_)),Ok(i))=(unsafe{schema(t)},u16::try_from(i))else{return ptr::null_mut();};
+    make_nested(t,nested::NestedValue::Enum(i))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_enum_value(v:*mut DuckValue)->u64{
+    match unsafe{owned_value(v)}.and_then(decode_owned){Some((N::Enum(_),nested::NestedValue::Enum(i)))=>i as u64,_=>0}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_list_size(v:*mut DuckValue)->u64{
+    match unsafe{owned_value(v)}.and_then(decode_owned){
+        Some((N::List(_),nested::NestedValue::Sequence(v)))=>v.len() as u64,_=>0,
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_list_child(v:*mut DuckValue,i:u64)->*mut DuckValue{
+    let Ok(i)=usize::try_from(i)else{return ptr::null_mut();};
+    match unsafe{owned_value(v)}.and_then(decode_owned){
+        Some((N::List(t),nested::NestedValue::Sequence(v)))=>v.into_iter().nth(i).map_or(ptr::null_mut(),|v|nested_member(&t,v)),
+        _=>ptr::null_mut(),
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_struct_child(v:*mut DuckValue,i:u64)->*mut DuckValue{
+    let Ok(i)=usize::try_from(i)else{return ptr::null_mut();};
+    match unsafe{owned_value(v)}.and_then(decode_owned){
+        Some((N::Struct(fields),nested::NestedValue::Struct(values)))=>{
+            match (fields.get(i),values.into_iter().nth(i)){(Some(f),Some(v))=>nested_member(&f.ty,v),_=>ptr::null_mut()}
+        }
+        _=>ptr::null_mut(),
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_map_size(v:*mut DuckValue)->u64{
+    match unsafe{owned_value(v)}.and_then(decode_owned){Some((N::Map(..),nested::NestedValue::Map(v)))=>v.len() as u64,_=>0}
+}
+unsafe fn map_member(v:*mut DuckValue,i:u64,key:bool)->*mut DuckValue{
+    let Ok(i)=usize::try_from(i)else{return ptr::null_mut();};
+    match unsafe{owned_value(v)}.and_then(decode_owned){
+        Some((N::Map(k,v),nested::NestedValue::Map(values)))=>{
+            match values.into_iter().nth(i){Some((a,b))=>if key{nested_member(&k,a)}else{nested_member(&v,b)},None=>ptr::null_mut()}
+        }
+        _=>ptr::null_mut(),
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_map_key(v:*mut DuckValue,i:u64)->*mut DuckValue{unsafe{map_member(v,i,true)}}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_map_value(v:*mut DuckValue,i:u64)->*mut DuckValue{unsafe{map_member(v,i,false)}}
+
+#[cfg(test)]
+mod c_value_tests{
+    use super::*;
+    #[test]fn scalar_and_composite_lifecycle(){
+        unsafe{
+            let mut null=duckdb_create_null_value();
+            assert!(duckdb_is_null_value(null));assert_eq!(duckdb_get_type_id(duckdb_get_value_type(null)),36);
+            let mut v=duckdb_create_int32(-7);
+            assert_eq!(duckdb_get_int32(v),-7);
+            let mut borrowed=duckdb_get_value_type(v);assert_eq!(duckdb_get_type_id(borrowed),4);
+            duckdb_destroy_logical_type(&mut borrowed);assert_eq!(duckdb_get_type_id(duckdb_get_value_type(v)),4);
+            let mut t=duckdb_create_logical_type(4);
+            let entries=[v,null];
+            let mut list=duckdb_create_list_value(t,entries.as_ptr(),2);
+            assert!(!list.is_null());assert_eq!(duckdb_get_list_size(list),2);
+            duckdb_destroy_value(&mut v);duckdb_destroy_value(&mut null);duckdb_destroy_logical_type(&mut t);
+            let mut child=duckdb_get_list_child(list,0);assert_eq!(duckdb_get_int32(child),-7);duckdb_destroy_value(&mut child);
+            let mut child=duckdb_get_list_child(list,1);assert!(duckdb_is_null_value(child));duckdb_destroy_value(&mut child);
+            duckdb_destroy_value(&mut list);assert!(list.is_null());
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests{
