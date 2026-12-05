@@ -34,13 +34,14 @@ impl std::fmt::Write for JournalSql{
 fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
     use std::fmt::Write;
     let Statement::Insert(name,columns,rows,conflict)=stmt else{return Err(error("expected materialized INSERT"));};
+    let name=sql::quote_identifier(name);
     let mut out=JournalSql(String::new());
     let result=(||->std::fmt::Result{
         if matches!(conflict,sql::ConflictAction::Replace){write!(&mut out,"INSERT OR REPLACE INTO {name}")?;}
         else{write!(&mut out,"INSERT INTO {name}")?;}
         if let Some(columns)=columns{
             out.write_char('(')?;
-            for (i,c) in columns.iter().enumerate(){if i>0{out.write_char(',')?;}out.write_str(c)?;}
+            for (i,c) in columns.iter().enumerate(){if i>0{out.write_char(',')?;}out.write_str(&sql::quote_identifier(c))?;}
             out.write_char(')')?;
         }
         out.write_str(" VALUES ")?;
@@ -74,7 +75,7 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
             out.write_str(" ON CONFLICT")?;
             if let Some(columns)=target{
                 out.write_char('(')?;
-                for (i,c) in columns.iter().enumerate(){if i>0{out.write_char(',')?;}out.write_str(c)?;}
+                for (i,c) in columns.iter().enumerate(){if i>0{out.write_char(',')?;}out.write_str(&sql::quote_identifier(c))?;}
                 out.write_char(')')?;
             }
             match conflict{
@@ -83,9 +84,9 @@ fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
                     out.write_str(" DO UPDATE SET ")?;
                     for (i,(name,value)) in assignments.iter().enumerate(){
                         if i>0{out.write_char(',')?;}
-                        write!(&mut out,"{name}=")?;
+                        write!(&mut out,"{}=",sql::quote_identifier(name))?;
                         match value{
-                            sql::UpsertValue::Excluded(name)=>write!(&mut out,"EXCLUDED.{name}")?,
+                            sql::UpsertValue::Excluded(name)=>write!(&mut out,"EXCLUDED.{}",sql::quote_identifier(name))?,
                             sql::UpsertValue::Default=>out.write_str("DEFAULT")?,
                             sql::UpsertValue::Literal(None)=>out.write_str("NULL")?,
                             sql::UpsertValue::Literal(Some(sql::Input::Number(n)))=>write!(&mut out,"{n}")?,
@@ -115,11 +116,12 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
     if !checks.is_empty()||!keys.is_empty()||!foreign.is_empty(){return Err(error("CTAS must not copy constraints"));}
     let mut out=JournalSql(String::new());
     let result=(||->std::fmt::Result{
-        write!(&mut out,"CREATE TABLE {name} (")?;
+        write!(&mut out,"CREATE TABLE {} (",sql::quote_identifier(name))?;
         for (i,(name,ty,default,required)) in columns.iter().enumerate(){
             // CTAS deliberately copies only names and types.
             if default.is_some()||*required{return Err(std::fmt::Error);}
             if i!=0{out.write_char(',')?;}
+            let name=sql::quote_identifier(name);
             if ty.is_nested()||ty.is_map(){
                 write!(&mut out,"{name} {}",crate::nested::catalog_sql_type(*ty).map_err(|_|std::fmt::Error)?)?;
             }else if let super::LogicalType::Decimal(d)=ty{
@@ -956,6 +958,26 @@ mod tests {
         db.checkpoint().unwrap();drop(db);
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT id,label,extra FROM renamed ORDER BY id").unwrap()else{panic!("expected rows")};
+        assert_eq!(rows,expected);
+    }
+    #[test]
+    fn quoted_catalog_names_survive_materialized_wal_and_checkpoint(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute(r#"CREATE TABLE "source table" ("a""b" BIGINT, "größe" BIGINT)"#).unwrap();
+        db.execute(r#"INSERT INTO "source table" VALUES (1,2)"#).unwrap();
+        db.checkpoint().unwrap();
+        db.execute(r#"CREATE TABLE "copy; table" AS SELECT "a""b","größe" FROM "source table""#).unwrap();
+        db.execute(r#"INSERT INTO "copy; table" ("a""b","größe") SELECT "a""b","größe" FROM "source table""#).unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let sql=r#"SELECT "a""b","größe" FROM "copy; table""#;
+        let expected=vec![vec![Value::Integer(1),Value::Integer(2)];2];
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
+        assert_eq!(rows,expected);
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute(sql).unwrap()else{panic!("rows");};
         assert_eq!(rows,expected);
     }
     #[test]

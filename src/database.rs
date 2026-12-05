@@ -770,13 +770,10 @@ impl Database{
         if columns.len()!=types.len()||rows.iter().any(|r|r.len()!=types.len()){
             return Err(error("CTAS source schema mismatch"));
         }
-        // The current grammar and snapshot support unquoted ASCII
-        // identifiers. Require aliases for expression-generated names.
+        // Apply the same identifier contract as the persistent catalog.
         let mut seen=BTreeSet::new();
         for c in &columns{
-            let mut b=c.bytes();
-            if !b.next().is_some_and(|v|v.is_ascii_lowercase()||v==b'_')||
-                !b.all(|v|v.is_ascii_lowercase()||v.is_ascii_digit()||v==b'_'){
+            if !sql::catalog_identifier(c){
                 return Err(error("CTAS output requires a supported identifier; use AS alias"));
             }
             if !seen.insert(c){return Err(error("duplicate CTAS output column; use AS alias"));}
@@ -2059,7 +2056,7 @@ mod native_map_sql_tests{
 
 
 fn valid_type_alias_name(name:&str)->bool{
-    !name.is_empty()&&name.len()<=255&&name.bytes().enumerate().all(|(i,b)|b==b'_'||b.is_ascii_lowercase()||(i>0&&b.is_ascii_digit()))&&
+    name.len()<=255&&sql::catalog_identifier(name)&&
         LogicalType::parse(name).is_none()&&!matches!(name,"tuple"|"struct"|"union"|"enum"|"map"|"decimal"|"numeric"|"time"|"timestamp"|"double"|"json")
 }
 

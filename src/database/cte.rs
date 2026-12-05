@@ -319,9 +319,7 @@ fn names(columns:Vec<String>,aliases:Option<Vec<String>>)->Result<Vec<String>,Da
         return Err(error("invalid or duplicate CTE column name; use explicit aliases"));
     }
     for n in &out{
-        let mut b=n.bytes();
-        if !b.next().is_some_and(|v|v.is_ascii_lowercase()||v==b'_')||
-            !b.all(|v|v.is_ascii_lowercase()||v.is_ascii_digit()||v==b'_'){
+        if !crate::sql::catalog_identifier(n){
             return Err(error("CTE output requires supported identifiers; use aliases"));
         }
     }

@@ -895,8 +895,8 @@ pub(crate) fn catalog_sql_type(t:LogicalType)->Result<String,NestedError>{
             NestedType::Struct(fields)|NestedType::Union(fields)=>{
                 let mut out=Vec::new();
                 for f in fields{
-                    if !f.name.bytes().enumerate().all(|(i,b)|b==b'_'||b.is_ascii_lowercase()||(i>0&&b.is_ascii_digit())){return Err(NestedError::InvalidSchema);}
-                    out.push(format!("{} {}",f.name,spelling(&f.ty)?));
+                    if !crate::sql::catalog_identifier(&f.name){return Err(NestedError::InvalidSchema);}
+                    out.push(format!("{} {}",crate::sql::quote_identifier(&f.name),spelling(&f.ty)?));
                 }
                 format!("{}({})",if matches!(s,NestedType::Union(_)){"UNION"}else{"STRUCT"},out.join(","))
             }

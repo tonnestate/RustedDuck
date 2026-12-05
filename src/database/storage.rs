@@ -111,9 +111,7 @@ impl<R:Read> Decoder<R>{
     }
 }
 fn identifier(s:&str)->bool{
-    let b=s.as_bytes();
-    !b.is_empty()&&b.len()<=MAX_NAME&&(b[0].is_ascii_lowercase()||b[0]==b'_')
-        &&b.iter().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||*c==b'_')
+    s.len()<=MAX_NAME&&crate::sql::catalog_identifier(s)
 }
 fn valid(words:Option<&[u64]>,i:usize)->bool{
     words.map_or(true,|w|w[i/64]&(1u64<<(i%64))!=0)

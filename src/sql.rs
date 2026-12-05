@@ -1,6 +1,6 @@
 //! Restricted native SQL syntax. Every statement is fully parsed before
-//! execution. Identifiers use the bounded ASCII catalog alphabet and ASCII case folding.
-//! Double-quoted identifiers are distinguished from SQL keywords.
+//! execution. Identifiers use ASCII case folding; quoted identifiers admit UTF-8.
+//! Dots and control characters are reserved by the current internal namespace.
 use crate::predicate::Compare;
 use crate::expression::Arithmetic;
 use crate::types::LogicalType;
@@ -357,6 +357,20 @@ pub(crate) enum Statement {
     Delete(String,Option<Condition>),Alter(String,AlterAction),
     Begin,Commit,Rollback,
 }
+// A dot is currently an internal namespace separator (including
+// recurring.<cte> and synthetic aliases). Keep it out of user names
+// until catalog names and internal scope identities are separate types.
+pub(crate) fn catalog_identifier(s:&str)->bool{
+    !s.is_empty()&&s.len()<=1_048_576&&
+        !s.chars().any(|c|c=='.'||c.is_control()||c.is_ascii_uppercase())
+}
+pub(crate) fn quote_identifier(s:&str)->String{
+    if s.bytes().enumerate().all(|(i,b)|b==b'_'||b.is_ascii_lowercase()||(i>0&&b.is_ascii_digit()))&&!s.is_empty(){
+        s.to_owned()
+    }else{
+        format!("\"{}\"",s.replace('"',"\"\""))
+    }
+}
 fn lex(sql:&str)->Result<Vec<Token>,String> {
     if sql.len()>1_048_576 {return Err("statement too large".into());}
     let b=sql.as_bytes();let mut i=0;let mut out=Vec::new();
@@ -415,14 +429,9 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
                         else{break;}
                     }else{value.push(c);}
                 }
-                // The current durable catalog and SQL journal use the same
-                // bounded identifier alphabet. Do not admit names they
-                // cannot store or safely replay.
-                if value.is_empty()||value.len()>255||
-                    !value.iter().enumerate().all(|(j,c)|*c==b'_'||c.is_ascii_alphabetic()||(j>0&&c.is_ascii_digit())){
-                    return Err("quoted identifier outside supported catalog alphabet".into());
-                }
-                Token::QuotedIdent(String::from_utf8(value).map_err(|_|"invalid identifier UTF-8")?.to_ascii_lowercase())
+                let name=String::from_utf8(value).map_err(|_|"invalid identifier UTF-8")?.to_ascii_lowercase();
+                if !catalog_identifier(&name){return Err("invalid or reserved quoted identifier".into());}
+                Token::QuotedIdent(name)
             }
             b'\''=>{
                 let mut value=Vec::new();
@@ -479,7 +488,7 @@ pub(crate) const MAX_CHECK_BYTES:usize=4096;
 // that could escape the expression grammar during recovery.
 fn render_tokens(tokens:&[Token])->String{
     tokens.iter().map(|t|match t{
-        Token::Word(w)=>w.clone(),Token::QuotedIdent(w)=>format!("\"{w}\""),Token::Text(s)=>format!("'{}'",s.replace('\'',"''")),
+        Token::Word(w)=>w.clone(),Token::QuotedIdent(w)=>format!("\"{}\"",w.replace('"',"\"\"")),Token::Text(s)=>format!("'{}'",s.replace('\'',"''")),
         Token::Int(n)=>n.to_string(),Token::Real(n)=>n.clone(),
         Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::Concat=>"||".into(),Token::JsonArrow(text)=>if *text{"->>".into()}else{"->".into()},Token::BitOp(f)=>f.name().into(),Token::LB=>"[".into(),Token::RB=>"]".into(),Token::L=>"(".into(),Token::R=>")".into(),
         Token::Comma=>",".into(),Token::Dot=>".".into(),Token::Star=>"*".into(),Token::Slash=>"/".into(),Token::IntSlash=>"//".into(),Token::Percent=>"%".into(),Token::Power=>"^".into(),Token::Semi=>";".into(),Token::Colon=>":".into(),
@@ -4487,7 +4496,7 @@ mod quoted_identifier_compatibility_tests{
         assert_eq!(tokens[3],Token::QuotedIdent("select".into()));
         assert_eq!(tokens[5],Token::Text("select".into()));
         assert_eq!(lex(&render_tokens(&tokens)).unwrap(),tokens);
-        for bad in [r#""""#,r#""a b""#,r#""a""b""#,"\"unclosed",r#""9a""#]{
+        for bad in [r#""""#,r#"".derived""#,r#""recurring.t""#,"\"unclosed","\"a\0b\""]{
             assert!(lex(bad).is_err());
         }
     }
@@ -4509,5 +4518,34 @@ mod quoted_identifier_compatibility_tests{
         db.execute("INSERT INTO t VALUES (8)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute(r#"SELECT "Q"."ID" FROM (SELECT "ID" FROM "T") "Q""#).unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(8)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod extended_identifier_compatibility_tests{
+    use super::{lex,render_tokens};
+    use crate::database::{Database,ResultSet,Value};
+
+    #[test]
+    fn escaped_quotes_unicode_spaces_and_keyword_names_round_trip(){
+        let tokens=lex(r#"SELECT "A""B", "Größe", "9 x", "semi;colon" FROM "My Table""#).unwrap();
+        assert_eq!(lex(&render_tokens(&tokens)).unwrap(),tokens);
+        let mut db=Database::default();
+        db.execute(r#"CREATE TABLE "My Table" ("A""B" BIGINT, "Größe" BIGINT, "9 x" BIGINT)"#).unwrap();
+        db.execute(r#"INSERT INTO "my table" VALUES (1,2,3)"#).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute(r#"SELECT "A""B","größe","9 x" FROM "MY TABLE""#).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1),Value::Integer(2),Value::Integer(3)]]);
+    }
+
+    #[test]
+    fn quoted_names_survive_cte_and_ctas(){
+        let mut db=Database::default();
+        db.execute(r#"CREATE TABLE "source table" ("source value" BIGINT)"#).unwrap();
+        db.execute(r#"INSERT INTO "source table" VALUES (9)"#).unwrap();
+        db.execute(r#"CREATE TABLE "copy table" AS SELECT "source value" AS "new value" FROM "source table""#).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute(r#"WITH "cte name" ("cte column") AS (SELECT "new value" FROM "copy table") SELECT "cte column" FROM "cte name""#).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(9)]]);
+        assert!(db.execute(r#"CREATE TABLE "recurring.hidden" (x BIGINT)"#).is_err());
     }
 }
