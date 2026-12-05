@@ -955,6 +955,86 @@ impl VersionStore{
                     f.text("message")?,limits.context.knowledge)?;
                 acknowledgement(id,max)
             }
+            "plan_cognitive_context"=>{
+                f.allow(&["op","at","profile","candidates","known","budget"])?;
+                let mut context=limits.context;
+                let b=Fields::parse(f.required("budget")?)?;
+                b.allow(&["expanded_payload_bytes","objects","edges","key_bytes","logical_payload_bytes","transfer_bytes"])?;
+                let expanded=commit_id(b.text("expanded_payload_bytes")?)?.0;
+                for (field,cap) in [
+                    ("objects",&mut context.max_objects),("edges",&mut context.max_edges),
+                    ("key_bytes",&mut context.max_key_bytes),
+                    ("logical_payload_bytes",&mut context.max_logical_payload_bytes),
+                    ("transfer_bytes",&mut context.max_transfer_bytes)]{
+                    if let Some(value)=b.optional(field){*cap=(*cap).min(commit_id(text(value)?)?.0);}
+                }
+                let d=ContextPlanLimits::default();
+                let plan_limits=ContextPlanLimits{context,max_candidates:d.max_candidates.min(limits.max_edits),..d};
+                let mut candidates=Vec::new();
+                for n in array(f.required("candidates")?,plan_limits.max_candidates)?{
+                    let c=Fields::parse(n)?;
+                    c.allow(&["revision","criticality","relevance"])?;
+                    let criticality=match c.text("criticality")?{
+                        "C0"=>Criticality::C0,"C1"=>Criticality::C1,"C2"=>Criticality::C2,
+                        "C3"=>Criticality::C3,"C4"=>Criticality::C4,"C5"=>Criticality::C5,
+                        _=>return Err(MemoryJsonError::Invalid("criticality")),
+                    };
+                    let raw=c.text("relevance")?;
+                    if raw.is_empty()||!raw.bytes().all(|b|b.is_ascii_digit()){
+                        return Err(MemoryJsonError::Invalid("relevance"));
+                    }
+                    let relevance=raw.parse::<u32>().map_err(|_|MemoryJsonError::Invalid("relevance"))?;
+                    candidates.push(CognitiveCandidate{revision:revision(c.required("revision")?)?,criticality,relevance});
+                }
+                let at=f.id("at")?;
+                let known=inventory(&f,context)?;
+                let compiled=self.plan_cognitive_context(at,f.text("profile")?,&candidates,&known,
+                    CognitiveLimits{plan:plan_limits,max_expanded_payload_bytes:expanded})
+                    .map_err(|e|match e{
+                        CognitiveError::Plan(e)=>MemoryJsonError::ContextPlan(e),
+                        CognitiveError::Invalid(s)=>MemoryJsonError::Invalid(s),
+                        CognitiveError::StaleRevision(k)=>MemoryJsonError::Reason(ReasonError::StaleRevision(k)),
+                        CognitiveError::Fidelity(_)=>MemoryJsonError::Invalid("cognitive fidelity failure"),
+                    })?;
+                let p=&compiled.plan.package;
+                let mut w=Writer::new(max);
+                w.manifest_header(p.manifest())?;
+                w.raw(",\"profile\":")?;w.string(&compiled.profile)?;
+                w.raw(",\"fidelity\":\"exact_revision_retention\"")?;
+                w.raw(",\"entries\":")?;w.entries(p.manifest().entries())?;
+                w.raw(",\"payloads\":")?;w.payloads(p)?;w.transfer_stats(p)?;
+                w.raw(&format!(",\"expanded_payload_bytes\":{},\"expanded_payload_budget\":{},\"receipt\":[",
+                    compiled.plan.stats.expanded_payload_bytes,expanded))?;
+                for (i,r) in compiled.receipt.iter().enumerate(){
+                    if i>0{w.raw(",")?;}
+                    w.raw("{\"revision\":")?;w.revision(&r.candidate.revision)?;
+                    w.raw(",\"criticality\":")?;w.string(match r.candidate.criticality{
+                        Criticality::C0=>"C0",Criticality::C1=>"C1",Criticality::C2=>"C2",
+                        Criticality::C3=>"C3",Criticality::C4=>"C4",Criticality::C5=>"C5",
+                    })?;
+                    w.raw(&format!(",\"relevance\":{},\"disposition\":",r.candidate.relevance))?;
+                    w.string(match &r.disposition{
+                        CognitiveDisposition::Root=>"root",CognitiveDisposition::Dependency=>"dependency",
+                        CognitiveDisposition::Deferred(_)=>"deferred",CognitiveDisposition::Noise=>"noise",
+                    })?;
+                    match &r.disposition{
+                        CognitiveDisposition::Deferred(ContextOmission::Budget(label))=>{
+                            w.raw(",\"limit\":")?;w.string(label)?;
+                        }
+                        CognitiveDisposition::Deferred(ContextOmission::Review{key,state})=>{
+                            w.raw(",\"blocked_key\":")?;w.key(key)?;
+                            w.raw(",\"review\":")?;w.string(match state{
+                                ReviewState::Untracked=>"untracked",ReviewState::Current=>"current",
+                                ReviewState::NeedsReview=>"needs_review",ReviewState::DeclaredRefuted=>"declared_refuted",
+                                ReviewState::Missing=>"missing",
+                            })?;
+                        }
+                        _=>{}
+                    }
+                    w.raw("}")?;
+                }
+                w.raw("]}")?;Ok(w.out)
+            }
             "plan_context"=>{
                 f.allow(&["op","at","roots","optional","known","policy","budget","certificate","previous"])?;
                 let mut context=limits.context;
@@ -1557,6 +1637,28 @@ mod work_state_protocol_tests{
         let full=s.execute_memory_json(r#"{"op":"work_state_read","at":"1","work":"job:1","include_payload":true}"#,limits).unwrap();
         assert!(full.contains(r#""payload":"spec""#));
         assert!(matches!(s.execute_memory_json(write,limits),Err(MemoryJsonError::Version(VersionError::StaleHead{..}))));
+        assert_eq!(s.commit_count(),2);
+    }
+}
+
+#[cfg(test)]
+mod cognitive_protocol_tests{
+    use super::*;
+    #[test]
+    fn exact_cognitive_receipt_and_capacity(){
+        let mut s=VersionStore::new();
+        let k=ObjectKey::new(ObjectKind::Fact,"constraint");
+        let at=s.commit("main",s.genesis(),vec![Edit::Put(k.clone(),b"keep".to_vec())],"base").unwrap();
+        let r=s.revision(at,&k).unwrap();
+        let mut w=Writer::new(1024);
+        w.revision(&r).unwrap();
+        let request=format!(r#"{{"op":"plan_cognitive_context","at":"1","profile":"small-worker","candidates":[{{"revision":{},"criticality":"C0","relevance":"0"}}],"budget":{{"expanded_payload_bytes":"4"}}}}"#,w.out);
+        let reply=s.execute_memory_json(&request,MemoryJsonLimits::default()).unwrap();
+        assert!(reply.contains(r#""fidelity":"exact_revision_retention""#));
+        assert!(reply.contains(r#""expanded_payload_bytes":4"#));
+        assert!(reply.contains(r#""disposition":"root""#));
+        let tight=request.replace(r#""expanded_payload_bytes":"4""#,r#""expanded_payload_bytes":"3""#);
+        assert!(s.execute_memory_json(&tight,MemoryJsonLimits::default()).is_err());
         assert_eq!(s.commit_count(),2);
     }
 }
