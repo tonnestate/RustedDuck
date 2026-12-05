@@ -1711,4 +1711,29 @@ mod tests{
         assert_eq!(db.query_sql(sql).unwrap(),expected);
     }
 
+
+    #[test]
+    fn incremental_join_append_keeps_old_pair_identity_after_stride_change(){
+        let t=Temp::new();let mut db=UnifiedDatabase::open(&t.0,UnifiedLimits::default()).unwrap();
+        let n=crate::query::BLOCK_ROWS;
+        let a=(0..=n).map(|i|format!("({i})")).collect::<Vec<_>>().join(",");
+        let b=(0..n).map(|i|format!("({i})")).collect::<Vec<_>>().join(",");
+        let a=format!("INSERT INTO a VALUES {a}");let b=format!("INSERT INTO b VALUES {b}");
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE a(k BIGINT)"),
+            UnifiedCommand::Sql("CREATE TABLE b(k BIGINT)"),
+            UnifiedCommand::Sql(&a),UnifiedCommand::Sql(&b)
+        ]).unwrap();
+        let sql="SELECT COUNT(*) FROM a JOIN b ON a.k=b.k";
+        let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,db.read_sql().unwrap().execute(sql).unwrap());
+        assert_eq!(stats.executed_blocks,2);
+        let insert=format!("INSERT INTO b VALUES ({n})");
+        db.execute(first.revision,&[UnifiedCommand::Sql(&insert)]).unwrap();
+        let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,db.read_sql().unwrap().execute(sql).unwrap());
+        assert!(stats.join_pairs);
+        assert_eq!(stats.reused_blocks,2);assert_eq!(stats.executed_blocks,2);
+    }
+
 }
