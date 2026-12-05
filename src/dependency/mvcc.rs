@@ -243,6 +243,21 @@ impl MathematicalStore{
         }
         Ok(stats)
     }
+    /// Atomically compare-and-replace source factor rows at a pinned
+    /// mathematical version. Retains the same single-writer WAL,
+    /// reader publication and compaction boundaries as apply().
+    pub fn apply_rows(&mut self,expected:u64,edits:Vec<super::FactorRowEdit>,max_work:usize)
+        ->Result<DependencyUpdateStats>{
+        self.ready()?;
+        let actual=self.wal.graph().version();
+        if expected!=actual{return Err(DependencyError::VersionConflict{expected,actual});}
+        if self.wal.log_bytes()>=self.threshold{self.compact()?;}
+        let stats=self.wal.apply_rows(edits,max_work)?;
+        if self.wal.graph().version()!=actual{
+            *self.reader.current.write().unwrap_or_else(|e|e.into_inner())=Arc::new(self.wal.graph().clone());
+        }
+        Ok(stats)
+    }
     /// Retain the previous generation files until explicit pruning.
     /// If manifest publication fails, stop writing until reopen: after
     /// a rename followed by failed directory sync, the commit outcome
