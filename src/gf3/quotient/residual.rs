@@ -313,10 +313,11 @@ impl ResidualPlan{
     pub(super) fn compile_symbolic(&self,stats:&mut ReachStats,l:ReachLimits)
         ->Result<Vec<crate::gf3::symbolic::SymbolicComponent>,Gf3Error>{
         let mut remaining=l.max_states;
+        let mut cache=crate::gf3::symbolic::FactorCache::default();
         let mut components=Vec::with_capacity(self.components.len());
         for component in &self.components{
             components.push(crate::gf3::symbolic::SymbolicComponent::build(
-                component.mask,&component.basis,&component.groups,&mut remaining,stats,l)?);
+                component.mask,&component.basis,&component.groups,&mut remaining,&mut cache,stats,l)?);
         }
         Ok(components)
     }
