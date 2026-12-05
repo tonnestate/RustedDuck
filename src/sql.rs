@@ -3480,8 +3480,13 @@ mod native_upsert_tests{
         let mut db=Database::default();
         db.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, s VARCHAR)").unwrap();
         assert!(db.execute("INSERT INTO t SELECT * FROM t ON CONFLICT DO UPDATE SET absent=1").is_err());
-        assert!(db.execute("INSERT INTO t SELECT * FROM t ON CONFLICT DO UPDATE SET s=EXCLUDED.id").is_err());
+        assert!(db.execute("INSERT INTO t SELECT * FROM t ON CONFLICT DO UPDATE SET s=EXCLUDED.missing").is_err());
+        assert!(matches!(db.execute("INSERT INTO t SELECT * FROM t ON CONFLICT DO UPDATE SET s=EXCLUDED.id").unwrap(),ResultSet::Affected(0)));
         assert!(matches!(db.execute("INSERT INTO t SELECT * FROM t ON CONFLICT DO UPDATE SET s=EXCLUDED.s").unwrap(),ResultSet::Affected(0)));
+        db.execute("INSERT INTO t VALUES (1,'old')").unwrap();
+        db.execute("INSERT INTO t VALUES (1,'ignored') ON CONFLICT DO UPDATE SET s=EXCLUDED.id").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT s FROM t").unwrap()else{panic!("expected rows");};
+        assert_eq!(rows,vec![vec![Value::Text("1".into())]]);
     }
     #[test]
     fn upsert_foreign_and_nonarbiter_collisions_are_atomic(){
