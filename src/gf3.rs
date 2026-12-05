@@ -210,6 +210,7 @@ pub struct ReachStats{
     pub symbolic_transport_memo_hits:usize,
     pub symbolic_transport_equations:usize,
     pub symbolic_stabilizer_rank:usize,
+    pub symbolic_stabilizer_count_shortcuts:usize,
     pub symbolic_quotient_dimensions:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
