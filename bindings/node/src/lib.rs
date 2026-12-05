@@ -128,10 +128,8 @@ impl Connection{
         Ok(AsyncTask::new(ArrowRegistrationTask{permit:Some(permit),name,bytes:None}))
     }
     #[napi]
-    pub fn query_arrow_stream(&self,sql:String)->Result<AsyncTask<ArrowOpenTask>>{
-        if sql.len()>16*1024*1024{return Err(invalid("SQL byte limit"));}
-        let permit=self.shared.acquire()?;
-        Ok(AsyncTask::new(ArrowOpenTask{permit:Some(permit),sql}))
+    pub fn query_arrow_stream(&self,sql:String,parameters:Option<Vec<Parameter>>)->Result<AsyncTask<ArrowOpenTask>>{
+        ArrowOpenTask::schedule(&self.shared,request(sql,parameters)?)
     }
     #[napi]
     pub fn transaction_state(&self)->Result<String>{
@@ -160,6 +158,12 @@ impl PreparedStatement{
         let p=self.template.as_ref().ok_or_else(||fail("statement is closed"))?;
         let values=value::bind_parameters(p,parameters)?;
         QueryTask::schedule(&self.shared,Request::Prepared(p.clone(),values))
+    }
+    #[napi]
+    pub fn query_arrow_stream(&self,parameters:Vec<Parameter>)->Result<AsyncTask<ArrowOpenTask>>{
+        let p=self.template.as_ref().ok_or_else(||fail("statement is closed"))?;
+        let values=value::bind_parameters(p,parameters)?;
+        ArrowOpenTask::schedule(&self.shared,Request::Prepared(p.clone(),values))
     }
     #[napi]
     pub fn close(&mut self){self.template.take();}
@@ -248,7 +252,12 @@ impl Task for ArrowRegistrationTask{
     }
     fn resolve(&mut self,_env:Env,output:bool)->Result<bool>{Ok(output)}
 }
-pub struct ArrowOpenTask{permit:Option<Permit>,sql:String}
+pub struct ArrowOpenTask{permit:Option<Permit>,request:Option<Request>}
+impl ArrowOpenTask{
+    fn schedule(session:&Shared,request:Request)->Result<AsyncTask<Self>>{
+        Ok(AsyncTask::new(Self{permit:Some(session.acquire()?),request:Some(request)}))
+    }
+}
 impl Task for ArrowOpenTask{
     type Output=(ArrowSqlScan,Vec<u8>);
     type JsValue=ArrowStreamResult;
@@ -256,7 +265,11 @@ impl Task for ArrowOpenTask{
         let permit=self.permit.take().ok_or_else(||fail("operation already executed"))?;
         let mut guard=permit.0.connection.lock().map_err(|_|poisoned())?;
         let c=guard.as_mut().ok_or_else(||fail("connection is closed"))?;
-        let reader=c.query_arrow_stream(&self.sql).map_err(engine)?;
+        let request=self.request.take().ok_or_else(||fail("operation already executed"))?;
+        let reader=match request{
+            Request::Direct(sql)=>c.query_arrow_stream(&sql),
+            Request::Prepared(template,values)=>c.query_prepared_arrow_stream(&template,&values),
+        }.map_err(engine)?;
         let schema=ipc(RecordBatchIterator::new(Vec::<std::result::Result<RecordBatch,_>>::new(),reader.schema()))?;
         Ok((reader,schema))
     }
@@ -394,6 +407,28 @@ impl QueryResult{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn prepared_arrow_worker_owns_snapshot_and_ipc_chunks(){
+        let db=MvccDatabase::default();let session=Session::new(db.connect());
+        {
+            let mut guard=session.connection.lock().unwrap();
+            guard.as_mut().unwrap().execute("CREATE TABLE t(x BIGINT); INSERT INTO t VALUES (1),(2),(3)").unwrap();
+        }
+        let template=PreparedSql::new("SELECT x FROM t WHERE x>=?").unwrap();
+        let mut task=ArrowOpenTask{permit:Some(session.acquire().unwrap()),request:Some(Request::Prepared(template,vec![ParameterValue::Signed(2)]))};
+        let (reader,schema)=task.compute().unwrap();
+        assert!(!schema.is_empty());
+        session.connection.lock().unwrap().take();drop(session);drop(db);
+        let state=Arc::new(ArrowStreamState{reader:Mutex::new(Some(reader)),busy:AtomicBool::new(false)});
+        let mut next=ArrowNextTask{permit:Some(state.acquire().unwrap())};
+        let bytes=next.compute().unwrap().unwrap();
+        let source=IpcScanSource::try_new(bytes).unwrap();
+        use rd::database::arrow::{ArrowScanSource,ArrowScanRequest};
+        let batches=source.scan(&ArrowScanRequest{projection:vec![0],predicate:None}).unwrap().collect::<std::result::Result<Vec<_>,_>>().unwrap();
+        assert_eq!(batches[0].column(0).as_any().downcast_ref::<arrow_array::Int64Array>().unwrap().values().as_ref(),&[2,3]);
+        let mut next=ArrowNextTask{permit:Some(state.acquire().unwrap())};
+        assert!(next.compute().unwrap().is_none());
+    }
     #[test]
     fn one_in_flight_per_connection(){
         let db=MvccDatabase::default();let session=Session::new(db.connect());
