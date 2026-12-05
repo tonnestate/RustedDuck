@@ -117,6 +117,37 @@ const ASSOCIATIONS:&[(&str,LogicalType)]=&[
     ("relation_name",T),("relation_digest",T),("source_kind",T),("source_name",T),("source_digest",T),
     ("target_kind",T),("target_name",T),("target_digest",T),("label",T),("active",B),
 ];
+// Identity domains are explicit: Git IDs are not MVC metadata digests.
+const EXTERNAL_REFS:&[(&str,LogicalType)]=&[
+    ("reference_name",T),("storage_id",T),("identity_domain",T),("external_kind",T),
+    ("external_oid",T),("metadata_digest",T),("review_state",T),("availability",T),
+];
+const EXTERNAL_CHANGES:&[(&str,LogicalType)]=&[
+    ("reference_name",T),("change_type",T),
+    ("before_storage",T),("before_identity",T),("before_kind",T),("before_oid",T),("before_digest",T),
+    ("after_storage",T),("after_identity",T),("after_kind",T),("after_oid",T),("after_digest",T),
+];
+const EXTERNAL_COMPARISON:&[(&str,LogicalType)]=&[
+    ("before_commit",I),("after_commit",I),("before_snapshot",T),("after_snapshot",T),
+    ("changed_references",I),("compared_subtrees",I),("shared_subtrees",I),("skipped_entries",I),
+];
+fn valid_external_name(key:&ObjectKey)->Result<Option<&str>>{
+    let Some(name)=external_reference_name(key) else{return Ok(None);};
+    if external_reference_key(name).map_err(|_|KnowledgeSqlError::Invalid("external reference name"))?!=*key{
+        return Err(KnowledgeSqlError::Invalid("external reference key"));
+    }
+    Ok(Some(name))
+}
+fn external_record(bytes:&[u8])->Result<ExternalReference>{
+    ExternalReference::decode(bytes).map_err(|_|KnowledgeSqlError::Invalid("external reference metadata"))
+}
+fn external_fields(store:&VersionStore,id:Option<ContentId>)->Result<Vec<Value>>{
+    let Some(id)=id else{return Ok(vec![Value::Null;5]);};
+    let bytes=store.content(id).ok_or(KnowledgeSqlError::Invalid("external reference content"))?;
+    let r=external_record(bytes)?;
+    let digest=store.content_digest(id).ok_or(KnowledgeSqlError::Invalid("external reference digest"))?;
+    Ok(vec![text(r.storage()),text(r.identity().as_str()),text(r.kind().as_str()),text(r.oid()),hex(&digest)])
+}
 const SNAPSHOT:&[(&str,LogicalType)]=&[
     ("commit_id",I),("snapshot_digest",T),("includes_payload",B),
     ("object_count",I),("declaration_count",I),("dependency_count",I),("association_count",I),
@@ -127,12 +158,20 @@ impl VersionStore{
     /// Payloads are absent by default; inclusion is an explicit capability
     /// of the caller, with a separate logical byte cap.
     pub fn knowledge_sql_view(&self,at:CommitId,include_payload:bool,l:KnowledgeSqlLimits)->Result<KnowledgeSqlView>{
+        self.knowledge_sql_view_between(at,None,include_payload,l)
+    }
+    /// Optional comparison to another immutable snapshot. The existing
+    /// Merkle diff skips shared subtrees, and only external metadata is
+    /// decoded into the comparison relation. No provider I/O.
+    pub fn knowledge_sql_view_between(&self,at:CommitId,before:Option<CommitId>,
+        include_payload:bool,l:KnowledgeSqlLimits)->Result<KnowledgeSqlView>{
         let snapshot=self.get_commit(at)?.snapshot();
         let digest=self.snapshot_digest(at)?;
         let audit=self.audit_knowledge(at,l.knowledge)?;
         let mut stats=KnowledgeSqlStats::default();
         let mut objects=Vec::new();let mut declarations=Vec::new();
         let mut dependencies=Vec::new();let mut associations=Vec::new();
+        let mut external_refs=Vec::new();
         for (key,id) in snapshot.iter(){
             let bytes=self.content(*id).expect("snapshot content");
             if knowledge::is_metadata(key){
@@ -162,6 +201,12 @@ impl VersionStore{
             let mut row=revision(&r);
             row.extend([text(state(&audit,key)),num(bytes.len()),payload]);
             push(&mut objects,row,&mut stats,l)?;
+            if let Some(name)=valid_external_name(key)?{
+                let reference=external_record(bytes)?;
+                push(&mut external_refs,vec![text(name),text(reference.storage()),
+                    text(reference.identity().as_str()),text(reference.kind().as_str()),
+                    text(reference.oid()),hex(&r.digest),text(state(&audit,key)),text("unchecked")],&mut stats,l)?;
+            }
             if association::is_association(key){
                 let a=Association::decode(bytes)?;
                 if a.key()?!=*key{return Err(KnowledgeSqlError::Invalid("association identity mismatch"));}
@@ -180,11 +225,39 @@ impl VersionStore{
         let row=vec![num(at.0),hex(&digest),Value::Boolean(include_payload),num(stats.objects),
             num(stats.declarations),num(stats.dependencies),num(stats.associations)];
         let mut metadata=Vec::new();push(&mut metadata,row,&mut stats,l)?;
+        let mut changes=Vec::new();
+        let mut comparison=Vec::new();
+        if let Some(before)=before{
+            let previous=self.get_commit(before)?.snapshot();
+            // The core diff currently materializes changed keys, not payloads.
+            // Cap both snapshot cardinalities before requesting that diff.
+            if previous.len()>l.knowledge.max_objects || snapshot.len()>l.knowledge.max_objects{
+                return Err(KnowledgeSqlError::Limit("external comparison snapshot objects"));
+            }
+            let (delta,ds)=self.diff_with_stats(before,at)?;
+            for change in delta{
+                let Some(name)=valid_external_name(&change.key)? else{continue;};
+                let mode=match(change.before,change.after){
+                    (None,Some(_))=>"added",(Some(_),None)=>"removed",
+                    (Some(_),Some(_))=>"updated",
+                    _=>return Err(KnowledgeSqlError::Invalid("empty external change")),
+                };
+                let mut row=vec![text(name),text(mode)];
+                row.extend(external_fields(self,change.before)?);
+                row.extend(external_fields(self,change.after)?);
+                push(&mut changes,row,&mut stats,l)?;
+            }
+            push(&mut comparison,vec![num(before.0),num(at.0),hex(&self.snapshot_digest(before)?),hex(&digest),
+                num(changes.len()),num(ds.compared_subtrees),num(ds.shared_subtrees),num(ds.skipped_entries)],&mut stats,l)?;
+        }
         let mut db=Database::new(l.sql);
         for (name,schema,rows) in [
             ("knowledge_snapshot",SNAPSHOT,metadata),("knowledge_objects",OBJECTS,objects),
             ("knowledge_declarations",DECLARATIONS,declarations),("knowledge_dependencies",DEPENDENCIES,dependencies),
             ("knowledge_associations",ASSOCIATIONS,associations),
+            ("external_references",EXTERNAL_REFS,external_refs),
+            ("external_reference_changes",EXTERNAL_CHANGES,changes),
+            ("external_reference_comparison",EXTERNAL_COMPARISON,comparison),
         ]{db.install_snapshot_relation(name,schema,rows)?;}
         Ok(KnowledgeSqlView{at,digest,db,stats})
     }
@@ -244,5 +317,57 @@ mod tests{
         let mut new=s.knowledge_sql_view(d,false,l).unwrap();
         assert_eq!(rows(new.query("SELECT active FROM knowledge_associations").unwrap()),vec![vec![Value::Boolean(false)]]);
         assert_eq!(rows(new.query("SELECT target_name FROM knowledge_declarations WHERE declaration_type = 'refutation'").unwrap()),vec![vec![text("a")]]);
+    }
+}
+
+#[cfg(test)]
+mod external_sql_tests{
+    use super::*;
+    fn rows(r:ResultSet)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=r else{panic!("expected rows")};rows
+    }
+    fn git(oid:&str)->ExternalReference{
+        ExternalReference::new("git/project",ExternalIdentity::GitSha1,ExternalObjectKind::Commit,oid).unwrap()
+    }
+    #[test]
+    fn typed_reference_projection_and_exact_change_classification(){
+        let mut s=VersionStore::new();let root=s.genesis();
+        let a=git(&"a".repeat(40));let b=git(&"b".repeat(40));
+        let base=s.pin_external_refs("main",root,&[("code".into(),a.clone()),("deleted".into(),a.clone()),
+            ("unchanged".into(),a.clone())],"pins",10,8192).unwrap();
+        let next=s.pin_external_refs("main",base,&[("code".into(),b.clone()),("added".into(),b.clone())],"update",10,8192).unwrap();
+        let at=s.commit("main",next,vec![Edit::Remove(external_reference_key("deleted").unwrap())],"remove").unwrap();
+        let mut old=s.knowledge_sql_view(base,false,KnowledgeSqlLimits::default()).unwrap();
+        assert_eq!(rows(old.query("SELECT external_oid FROM external_references WHERE reference_name = 'code'").unwrap()),vec![vec![text(a.oid())]]);
+        let mut v=s.knowledge_sql_view_between(at,Some(base),false,KnowledgeSqlLimits::default()).unwrap();
+        let out=rows(v.query("SELECT reference_name, change_type, before_oid, after_oid FROM external_reference_changes ORDER BY reference_name").unwrap());
+        assert_eq!(out,vec![vec![text("added"),text("added"),Value::Null,text(b.oid())],
+            vec![text("code"),text("updated"),text(a.oid()),text(b.oid())],
+            vec![text("deleted"),text("removed"),text(a.oid()),Value::Null]]);
+        assert_eq!(rows(v.query("SELECT identity_domain, availability FROM external_references WHERE reference_name = 'code'").unwrap()),
+            vec![vec![text("git-sha1"),text("unchecked")]]);
+        assert_eq!(rows(v.query("SELECT changed_references FROM external_reference_comparison").unwrap()),vec![vec![num(3)]]);
+        assert_eq!(s.head("main").unwrap(),at);
+        assert!(v.query("DELETE FROM external_references").is_err());
+    }
+    #[test]
+    fn no_comparison_is_empty_and_same_snapshot_has_no_changes(){
+        let mut s=VersionStore::new();let root=s.genesis();
+        let at=s.pin_external_refs("main",root,&[("code".into(),git(&"a".repeat(40)))],"pin",1,4096).unwrap();
+        let l=KnowledgeSqlLimits::default();
+        let mut view=s.knowledge_sql_view(at,false,l).unwrap();
+        assert!(rows(view.query("SELECT * FROM external_reference_comparison").unwrap()).is_empty());
+        let mut view=s.knowledge_sql_view_between(at,Some(at),false,l).unwrap();
+        assert!(rows(view.query("SELECT * FROM external_reference_changes").unwrap()).is_empty());
+        assert_eq!(rows(view.query("SELECT skipped_entries FROM external_reference_comparison").unwrap()),vec![vec![num(1)]]);
+    }
+    #[test]
+    fn invalid_reference_fails_closed_and_projection_budget_is_enforced(){
+        let mut s=VersionStore::new();let root=s.genesis();
+        let at=s.pin_external_refs("main",root,&[("code".into(),git(&"a".repeat(40)))],"pin",1,4096).unwrap();
+        let l=KnowledgeSqlLimits::default();
+        assert!(matches!(s.knowledge_sql_view_between(at,Some(root),false,KnowledgeSqlLimits{max_rows:2,..l}),Err(KnowledgeSqlError::Limit(_))));
+        let bad=s.commit("main",at,vec![Edit::Put(external_reference_key("bad").unwrap(),b"invalid".to_vec())],"bad").unwrap();
+        assert!(matches!(s.knowledge_sql_view(bad,false,l),Err(KnowledgeSqlError::Invalid(_))));
     }
 }

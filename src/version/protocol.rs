@@ -1168,8 +1168,9 @@ impl VersionStore{
                 Ok(w.out)
             }
             "knowledge_sql"=>{
-                f.allow(&["op","at","sql","include_payload","budget"])?;
+                f.allow(&["op","at","before","sql","include_payload","budget"])?;
                 let at=f.id("at")?;
+                let before=f.optional("before").map(|v|commit_id(text(v)?)).transpose()?;
                 let include=match f.optional("include_payload"){
                     None=>false,
                     Some(n) if matches!(&n.kind,Kind::Bool)=>n.raw(input)=="true",
@@ -1197,7 +1198,7 @@ impl VersionStore{
                     KnowledgeSqlError::Association(_)=>MemoryJsonError::Invalid("association projection"),
                     KnowledgeSqlError::Sql(_)=>MemoryJsonError::Invalid("knowledge SQL query or projection"),
                 };
-                let mut view=self.knowledge_sql_view(at,include,caps).map_err(map_error)?;
+                let mut view=self.knowledge_sql_view_between(at,before,include,caps).map_err(map_error)?;
                 let result=view.query(f.text("sql")?).map_err(map_error)?;
                 let crate::database::ResultSet::Rows{columns,rows}=result else{
                     return Err(MemoryJsonError::Invalid("knowledge SQL requires rows"));

@@ -30,3 +30,13 @@ rustedduck --verify-external memory ./memory 1 project/report objects/project bl
 ```
 
 The caller supplies the provider binding and byte limit; no paths or credentials are read from pinned metadata. The CLI returns JSON status and the number of bytes hashed, never the object payload. Errors include missing_object, wrong_kind, hash_mismatch, unknown_provider and limit. A successful hash match is a point-in-time integrity check, not an assurance of future availability or provenance. The host must provide trusted local roots, Git configuration and executable; this is not a sandbox for hostile repositories. A byte limit bounds bytes read by Rust, not subprocess runtime or all Git resource costs. No external data or verification receipt is automatically written into the database.
+
+## SQL metadata and historical comparisons
+
+The existing read-only `knowledge_sql` and unified `query_federated_sql` commands expose three additional typed relations. `external_references` lists the pinned name, storage ID, identity domain, external kind/OID, MVC metadata digest, knowledge review state and unchecked availability. `external_reference_changes` lists additions, updates and removals between optional `before` and `at` commits, with NULL fields for absent revisions. `external_reference_comparison` records both commits, snapshot identities and Merkle diff diagnostics. Without `before`, both comparison relations are empty. Neither an equal digest nor a shared subtree claims external availability. These relations contain only metadata, independent of include_payload; no provider is contacted. Malformed source records in the external reference namespace fail closed. Existing projection limits apply; comparison additionally bounds both snapshot object counts before materializing the core metadata diff. The Merkle statistics cover all changed snapshot keys, not exclusively external references.
+
+```json
+{"op":"knowledge_sql","at":"2","before":"1","sql":"SELECT reference_name, change_type, before_oid, after_oid FROM external_reference_changes ORDER BY reference_name"}
+```
+
+For the unified store, use `query_federated_sql` with the same `at`, optional `before`, and SQL statement. The existing catalog rejects collisions with projection relation names. No external mutation or retention operation occurs.
