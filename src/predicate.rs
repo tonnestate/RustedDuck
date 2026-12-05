@@ -296,10 +296,42 @@ pub struct CacheStats {
 pub struct Column {
     storage: ColumnStorage,
     len: usize,
-    validity: Option<Arc<[u64]>>,
+    validity: Option<Validity>,
     range: Option<(i64, i64)>,
 }
 
+// Keep the existing word-oriented predicate API while admitting aligned
+// Arrow validity buffers. Unaligned or partial-word imports are rebased.
+#[derive(Clone)]
+enum Validity{
+    Native(Arc<[u64]>),
+    #[cfg(all(feature="arrow",target_endian="little"))]
+    Arrow(arrow_buffer::ScalarBuffer<u64>),
+}
+impl From<Vec<u64>> for Validity{
+    fn from(v:Vec<u64>)->Self{Self::Native(v.into())}
+}
+impl std::ops::Deref for Validity{
+    type Target=[u64];
+    fn deref(&self)->&[u64]{
+        match self{
+            Self::Native(v)=>v.as_ref(),
+            #[cfg(all(feature="arrow",target_endian="little"))]
+            Self::Arrow(v)=>v.as_ref(),
+        }
+    }
+}
+#[cfg(all(feature="arrow",target_endian="little"))]
+fn shared_arrow_validity(n:&arrow_buffer::NullBuffer)->Option<Validity>{
+    let bits=n.inner();
+    let len=bits.len();let offset=bits.offset();
+    if len==0||len%64!=0||offset%64!=0{return None;}
+    let buffer=bits.inner();
+    let start=offset/8;let bytes=len/8;
+    if start.checked_add(bytes)?>buffer.len()||
+        !buffer.as_ptr().wrapping_add(start).cast::<u64>().is_aligned(){return None;}
+    Some(Validity::Arrow(arrow_buffer::ScalarBuffer::new(buffer.clone(),start/8,len/64)))
+}
 #[derive(Clone)]
 enum ColumnStorage {
     Flat { values: Arc<[i64]>, offset: usize },
@@ -372,18 +404,22 @@ impl Column {
             Some((lo, hi)) if lo == hi => ColumnStorage::Constant(lo),
             _ => ColumnStorage::Flat { values: Arc::from(values), offset: 0 },
         };
-        Self { storage, len, validity: if has_null { Some(Arc::from(valid)) } else { None }, range }
+        Self { storage, len, validity: if has_null { Some(Validity::from(valid)) } else { None }, range }
     }
 
     /// Retain the producer's immutable signed 64-bit values. The native
-    /// validity bitmap is normalized only when the producer contains NULLs.
+    /// validity bitmap is shared if word-aligned, otherwise normalized.
     /// No Arrow handle or allocator is required by the default feature set.
     #[cfg(feature="arrow")]
     pub(crate) fn from_arrow_i64(values:arrow_buffer::ScalarBuffer<i64>,nulls:Option<&arrow_buffer::NullBuffer>)->Result<Self,PredicateError>{
         let len=values.len();
         if nulls.is_some_and(|n|n.len()!=len){return Err(PredicateError::ColumnLength);}
         let nulls=nulls.filter(|n|n.null_count()!=0);
-        let mut valid=nulls.map(|_|vec![0u64;word_count(len)]);
+        #[cfg(target_endian="little")]
+        let shared=nulls.and_then(shared_arrow_validity);
+        #[cfg(not(target_endian="little"))]
+        let shared:Option<Validity>=None;
+        let mut valid=if shared.is_none(){nulls.map(|_|vec![0u64;word_count(len)])}else{None};
         let mut range=None;
         for (i,&v) in values.iter().enumerate(){
             if nulls.map_or(true,|n|n.is_valid(i)){
@@ -396,7 +432,7 @@ impl Column {
             Some((lo,hi)) if lo==hi=>ColumnStorage::Constant(lo),
             _=>ColumnStorage::ArrowFlat(values),
         };
-        Ok(Self{storage,len,validity:valid.map(Arc::from),range})
+        Ok(Self{storage,len,validity:shared.or_else(||valid.map(Validity::from)),range})
     }
     /// Construct a constant vector without allocating its logical values.
     pub fn constant(value: Option<i64>, len: usize) -> Self {
@@ -404,7 +440,7 @@ impl Column {
             storage: ColumnStorage::Constant(value.unwrap_or(0)),
             len,
             validity: if value.is_none() && len != 0 {
-                Some(Arc::from(vec![0u64; word_count(len)]))
+                Some(Validity::from(vec![0u64; word_count(len)]))
             } else { None },
             range: if len == 0 { None } else { value.map(|v| (v, v)) },
         }
@@ -477,7 +513,7 @@ impl Column {
             Some((lo, hi)) if lo == hi => ColumnStorage::Constant(lo),
             _ => ColumnStorage::Dictionary { values: Arc::from(values), codes: Arc::from(packed) },
         };
-        Ok(Self { storage, len, validity: if has_null { Some(Arc::from(valid)) } else { None }, range })
+        Ok(Self { storage, len, validity: if has_null { Some(Validity::from(valid)) } else { None }, range })
     }
 
     /// Strict offset over an immutable logical column. Exact extrema
@@ -503,9 +539,9 @@ impl Column {
     /// Validity is the intersection of the source masks (one bit per row).
     pub(crate) fn binary_view(a:&Self,b:&Self,op:ViewOp)->Result<Self,PredicateError>{
         if a.len!=b.len{return Err(PredicateError::ColumnLength);}
-        let validity:Option<Arc<[u64]>>=match (&a.validity,&b.validity){
+        let validity:Option<Validity>=match (&a.validity,&b.validity){
             (None,None)=>None,
-            (Some(w),None)|(None,Some(w))=>Some(Arc::clone(w)),
+            (Some(w),None)|(None,Some(w))=>Some(w.clone()),
             (Some(x),Some(y))=>Some(x.iter().zip(y.iter()).map(|(&p,&q)|p&q).collect::<Vec<_>>().into()),
         };
         let mut range=None;
@@ -616,7 +652,7 @@ impl Column {
         if self.len!=other.len||self.range!=other.range{return false;}
         match (&self.validity,&other.validity){
             (None,None)=>{},
-            (Some(a),Some(b)) if Arc::ptr_eq(a,b)=>{},
+            (Some(a),Some(b)) if a.as_ptr()==b.as_ptr()=>{},
             _=>return false,
         }
         use ColumnStorage::*;
@@ -812,7 +848,7 @@ impl Column {
                 range = extend_range(range, v);
             } else { has_null = true; }
         }
-        let validity = if has_null { Some(Arc::from(valid)) } else { None };
+        let validity = if has_null { Some(Validity::from(valid)) } else { None };
         let storage = match range {
             None => ColumnStorage::Constant(0),
             Some((lo, hi)) if lo == hi => ColumnStorage::Constant(lo),
