@@ -66,7 +66,7 @@ enum Kind{
     BlobLiteral(Option<Vec<u8>>),
     StringLiteral(Option<String>),
     BinaryCall(crate::blob::Function,Vec<Bound>),
-    ForeignScalar(std::sync::Arc<crate::bindings::foreign_scalar::ScalarSpec>,Vec<Bound>),
+    ForeignScalar(std::sync::Arc<crate::bindings::foreign_scalar::ScalarCallback>,Vec<Bound>),
     ListCall(crate::list::Function,Vec<Bound>),
     ArrayCast(Box<Bound>,bool),
     TextSequenceCall(crate::list::Function,Vec<Bound>),
@@ -1474,12 +1474,30 @@ fn bind_foreign_scalar(name:&str,args:&[Scalar],types:&[LogicalType],
         }
     }
     if ambiguous{return Err(error(format!("ambiguous foreign scalar overload: {name}")));}
-    let (_,spec,args)=best.ok_or_else(||error(format!("no matching foreign scalar overload: {name}")))?;
-    Ok(Bound{ty:spec.result,kind:Kind::ForeignScalar(spec,args)})
+    let (_,spec,bound)=best.ok_or_else(||error(format!("no matching foreign scalar overload: {name}")))?;
+    fn foldable(e:&Scalar)->bool{
+        match e{
+            Scalar::Literal(_)|Scalar::WideLiteral(_)|Scalar::RealLiteral(_)|Scalar::TextLiteral(_)|Scalar::Boolean(_)=>true,
+            Scalar::Cast(inner,_,_)=>foldable(inner),_=>false,
+        }
+    }
+    let metadata=args.iter().zip(&bound).map(|(e,b)|{
+        let folded=foldable(e).then(||->Result<Value,String>{
+            let mut dictionary=Dictionary::default();let mut work=0;
+            let block=PredicateBlock::from_columns(1,Vec::new(),cache_limit()).map_err(|e|format!("{e:?}"))?;
+            let lanes=b.eval(&block,None,1,&mut work,&mut dictionary).map_err(|e|format!("{e:?}"))?;
+            let output=PredicateBlock::from_columns(1,lanes,cache_limit()).map_err(|e|format!("{e:?}"))?;
+            Ok(super::wide_select::read_value_at(&output,b.ty,&dictionary,0,0))
+        });
+        crate::bindings::foreign_scalar::ScalarArgument{ty:b.ty,folded}
+    }).collect::<Vec<_>>();
+    let id=crate::bindings::foreign_scalar::connection_id().ok_or_else(||error("missing foreign scalar context"))?;
+    let callback=(spec.prepare)(id,&metadata).map_err(DatabaseError::Sql)?;
+    Ok(Bound{ty:spec.result,kind:Kind::ForeignScalar(callback,bound)})
 }
-fn eval_foreign_scalar(spec:&crate::bindings::foreign_scalar::ScalarSpec,args:&[Bound],
+fn eval_foreign_scalar(result:LogicalType,callback:&crate::bindings::foreign_scalar::ScalarCallback,args:&[Bound],
     block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
-    let width=wide::width(&[spec.result]);let mut out=vec![Vec::with_capacity(n);width];
+    let width=wide::width(&[result]);let mut out=vec![Vec::with_capacity(n);width];
     if n==0{return Ok(out.into_iter().map(crate::representation::choose).collect());}
     charge(work,n,args.len().max(1))?;
     let inputs=args.iter().map(|a|{
@@ -1493,7 +1511,7 @@ fn eval_foreign_scalar(spec:&crate::bindings::foreign_scalar::ScalarSpec,args:&[
         let end=(start+2048).min(n);
         let rows=(start..end).map(|row|inputs.iter().zip(&types)
             .map(|(input,&ty)|super::wide_select::read_value_at(input,ty,dictionary,0,row)).collect::<Vec<_>>()).collect::<Vec<_>>();
-        let values=(spec.call)(&types,&rows).map_err(QueryError::ScalarData)?;
+        let values=callback(&types,&rows).map_err(QueryError::ScalarData)?;
         if values.len()!=rows.len(){return Err(QueryError::InvalidBindings);}
         for value in values{
             let input=match value{
@@ -1506,7 +1524,7 @@ fn eval_foreign_scalar(spec:&crate::bindings::foreign_scalar::ScalarSpec,args:&[
                     crate::sql::InsertCell::Value(v)=>v,_=>return Err(QueryError::InvalidBindings),
                 }
             };
-            let lanes=dictionary.encode(spec.result,input).map_err(QueryError::ScalarData)?;
+            let lanes=dictionary.encode(result,input).map_err(QueryError::ScalarData)?;
             if lanes.len()!=width{return Err(QueryError::InvalidBindings);}
             for (dst,cell) in out.iter_mut().zip(lanes){dst.push(cell);}
         }
@@ -2611,7 +2629,7 @@ impl Bound{
             Kind::SequenceSelect(..)|Kind::VectorCross(..)|Kind::VectorFold(..)|Kind::SequenceSet(..)|Kind::SequencePush(..)|Kind::SequenceEdit(..)|Kind::TextSequenceCall(..)|Kind::ArrayCast(..)=>self.eval_group_8(block,selected,n,work,dictionary),
             Kind::ListCall(..)|Kind::BinaryCall(..)|Kind::BlobLiteral(..)|Kind::BitScalar(..)|Kind::BitStringCast(..)|Kind::BlobCast(..)|Kind::TextCast(..)|Kind::DecimalCast(..)=>self.eval_group_9(block,selected,n,work,dictionary),
             Kind::Binary(..)=>self.eval_group_10(block,selected,n,work,dictionary),
-            Kind::ForeignScalar(spec,args)=>eval_foreign_scalar(spec,args,block,selected,n,work,dictionary),
+            Kind::ForeignScalar(callback,args)=>eval_foreign_scalar(self.ty,callback.as_ref(),args,block,selected,n,work,dictionary),
         }
     }
     #[inline(never)]
