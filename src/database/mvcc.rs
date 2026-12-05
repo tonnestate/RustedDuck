@@ -1250,6 +1250,13 @@ impl SqlConnection{
     }
 
     pub(crate) fn client_context_id(&self)->u64{self.client_context_id}
+    /// Admit a C logical type alias through exactly the same durable
+    /// catalog and transaction checks as CREATE TYPE.
+    pub(crate) fn register_native_type_alias(&mut self,name:&str,ty:super::LogicalType)->Result<(),DatabaseError>{
+        if !sql::catalog_identifier(name){return Err(error("invalid type alias"));}
+        self.execute_parsed("",false,|_|Ok(Statement::CreateType(name.to_owned(),ty)))?;
+        Ok(())
+    }
     pub(crate) fn register_foreign_cast(&self,spec:crate::bindings::foreign_scalar::CastSpec)->Result<(),DatabaseError>{
         if self.active.is_some(){return Err(error("foreign cast registration requires autocommit"));}
         self.shared.foreign_scalars.register_cast(spec).map_err(DatabaseError::Sql)
