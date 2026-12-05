@@ -8,6 +8,18 @@ mod git_isolation;
 fn main()->io::Result<()>{
     let mut args=std::env::args_os().skip(1);
     let first=args.next();
+    if first.as_deref()==Some(std::ffi::OsStr::new("--check-git-isolation")){
+        #[cfg(all(target_os="linux",feature="gitoxide-isolation"))]
+        return git_isolation::check_cli(args);
+        #[cfg(not(all(target_os="linux",feature="gitoxide-isolation")))]
+        return Err(io::Error::new(io::ErrorKind::Unsupported,"Linux Git isolation feature required"));
+    }
+    if first.as_deref()==Some(std::ffi::OsStr::new("--internal-git-isolation-probe")){
+        #[cfg(all(target_os="linux",feature="gitoxide-isolation"))]
+        return git_isolation::probe_cli(args);
+        #[cfg(not(all(target_os="linux",feature="gitoxide-isolation")))]
+        return Err(io::Error::new(io::ErrorKind::Unsupported,"Linux Git isolation feature required"));
+    }
     if first.as_deref()==Some(std::ffi::OsStr::new("--internal-git-fetch-worker")){
         #[cfg(all(target_os="linux",feature="gitoxide-isolation"))]
         return git_isolation::worker_cli(args);
@@ -434,6 +446,7 @@ const SQL_USAGE: &str = "usage: rustedduck [database-file|:memory:] [options]\n\
     --retain-blob memory|unified DIRECTORY COMMIT NAME PROVIDER SOURCE_ROOT RETAINED_ROOT MAX_BYTES\n\
     --sync-git-native[-retained|-remote] (same arguments as corresponding Git CLI)\n\
     --sync-git-native-isolated-remote (Linux, same arguments as --sync-git-native-remote)\n\
+    --check-git-isolation GIT_DIR (Linux host resource/isolation probe)\n\
     --retain-git-native (same arguments as --retain-git)";
 
 enum ShellAction {
