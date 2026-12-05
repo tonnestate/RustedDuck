@@ -211,6 +211,88 @@ pub(crate) struct PairedResultMemo{
     queries:BTreeMap<String,std::sync::Arc<QueryPartials>>,
 }
 impl PairedResultMemo{
+    pub(crate) fn is_empty(&self)->bool{self.queries.is_empty()}
+    pub(crate) fn same_entries(&self,other:&Self)->bool{
+        self.queries.len()==other.queries.len()&&self.queries.iter().zip(&other.queries)
+            .all(|((a,x),(b,y))|a==b&&std::sync::Arc::ptr_eq(x,y))
+    }
+    /// Canonical bounded codec: only BIGINT-derived integer/count/NULL
+    /// partials are eligible. No executable plans or serialized pointers.
+    pub(crate) fn encode_memo(&self)->std::io::Result<Vec<u8>>{
+        let mut out=MemoEncoder(Vec::new());
+        out.number(self.queries.len())?;
+        for (sql,query) in &self.queries{
+            out.string(sql)?;
+            for names in [&query.schema,&query.headings]{
+                out.number(names.len())?;
+                for name in names{out.string(name)?;}
+            }
+            out.number(query.blocks.len())?;
+            for (pin,block) in &query.blocks{
+                out.put(pin)?;out.number(block.rows.len())?;
+                for row in &block.rows{
+                    out.number(row.len())?;
+                    for value in row{
+                        match value{
+                            Value::Null=>out.put(&[0])?,
+                            Value::Integer(n)=>{out.put(&[1])?;out.put(&n.to_le_bytes())?;}
+                            Value::Count(n)=>{out.put(&[2])?;out.put(&n.to_le_bytes())?;}
+                            _=>return Err(memo_invalid("partial value type")),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out.0)
+    }
+    pub(crate) fn decode_memo(input:&[u8])->std::io::Result<Self>{
+        if input.len()>MAX_PARTIAL_BYTES{return Err(memo_invalid("partial file limit"));}
+        let mut input=MemoDecoder(input);
+        let count=input.number(MAX_PARTIAL_QUERIES)?;
+        let mut memo=Self::default();let mut total=0usize;
+        for _ in 0..count{
+            let sql=input.string()?;
+            if sql.is_empty()||memo.queries.last_key_value().is_some_and(|(key,_)|key>=&sql){
+                return Err(memo_invalid("partial query identity"));
+            }
+            let schema=input.names(4096)?;let headings=input.names(256)?;
+            if schema.is_empty()||headings.is_empty(){return Err(memo_invalid("partial schema"));}
+            let n=input.number(storage::MAX_PAIRED_BLOCK_PINS)?;
+            let mut retained=sql.len().saturating_add(256)
+                .saturating_add(schema.iter().chain(&headings).map(|h|h.len().saturating_add(32)).sum::<usize>());
+            memo_charge(&mut total,retained)?;
+            let mut blocks=Vec::with_capacity(n);
+            for _ in 0..n{
+                let pin=input.take(32)?.try_into().unwrap();
+                let count=input.number(BLOCK_ROWS)?;
+                let mut bytes=64usize;
+                memo_charge(&mut total,128)?;
+                let mut rows=Vec::with_capacity(count);
+                for _ in 0..count{
+                    let width=input.number(256)?;
+                    if width==0{return Err(memo_invalid("partial row width"));}
+                    let charge=32+width*std::mem::size_of::<Value>();
+                    memo_charge(&mut total,charge)?;
+                    bytes+=charge;
+                    let mut row=Vec::with_capacity(width);
+                    for _ in 0..width{
+                        row.push(match input.take(1)?[0]{
+                            0=>Value::Null,
+                            1=>Value::Integer(i128::from_le_bytes(input.take(16)?.try_into().unwrap())),
+                            2=>Value::Count(u128::from_le_bytes(input.take(16)?.try_into().unwrap())),
+                            _=>return Err(memo_invalid("partial value tag")),
+                        });
+                    }
+                    rows.push(row);
+                }
+                retained+=bytes+64;
+                blocks.push((pin,std::sync::Arc::new(PartialResult{rows,bytes})));
+            }
+            memo.queries.insert(sql,std::sync::Arc::new(QueryPartials{schema,headings,blocks,bytes:retained}));
+        }
+        if !input.0.is_empty(){return Err(memo_invalid("trailing partial bytes"));}
+        Ok(memo)
+    }
     fn install(&mut self,sql:&str,entry:QueryPartials){
         if entry.bytes>MAX_PARTIAL_BYTES{return;}
         self.queries.remove(sql);
@@ -222,6 +304,46 @@ impl PairedResultMemo{
         self.queries.insert(sql.to_owned(),std::sync::Arc::new(entry));
     }
 }
+
+fn memo_invalid(s:&'static str)->std::io::Error{std::io::Error::new(std::io::ErrorKind::InvalidData,s)}
+fn memo_charge(total:&mut usize,n:usize)->std::io::Result<()>{
+    *total=total.checked_add(n).ok_or_else(||memo_invalid("partial size overflow"))?;
+    if *total>MAX_PARTIAL_BYTES{return Err(memo_invalid("partial memory budget"));}
+    Ok(())
+}
+struct MemoEncoder(Vec<u8>);
+impl MemoEncoder{
+    fn put(&mut self,bytes:&[u8])->std::io::Result<()>{
+        if bytes.len()>MAX_PARTIAL_BYTES.saturating_sub(self.0.len()){return Err(memo_invalid("partial file limit"));}
+        self.0.extend_from_slice(bytes);Ok(())
+    }
+    fn number(&mut self,n:usize)->std::io::Result<()>{self.put(&u32::try_from(n).map_err(|_|memo_invalid("partial count"))?.to_le_bytes())}
+    fn string(&mut self,s:&str)->std::io::Result<()>{
+        if s.len()>65536{return Err(memo_invalid("partial string limit"));}
+        self.number(s.len())?;self.put(s.as_bytes())
+    }
+}
+struct MemoDecoder<'a>(&'a [u8]);
+impl<'a> MemoDecoder<'a>{
+    fn take(&mut self,n:usize)->std::io::Result<&'a [u8]>{
+        if n>self.0.len(){return Err(memo_invalid("truncated partial cache"));}
+        let (head,rest)=self.0.split_at(n);self.0=rest;Ok(head)
+    }
+    fn number(&mut self,max:usize)->std::io::Result<usize>{
+        let n=u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize;
+        if n>max{return Err(memo_invalid("partial count limit"));}
+        Ok(n)
+    }
+    fn string(&mut self)->std::io::Result<String>{
+        let n=self.number(65536)?;
+        Ok(std::str::from_utf8(self.take(n)?).map_err(|_|memo_invalid("partial UTF-8"))?.to_owned())
+    }
+    fn names(&mut self,max:usize)->std::io::Result<Vec<String>>{
+        let n=self.number(max)?;
+        (0..n).map(|_|self.string()).collect()
+    }
+}
+
 #[derive(Clone,Copy)]
 enum PartialOutput{
     Group(usize),
@@ -281,10 +403,8 @@ impl Database{
         let old=memo.queries.get(sql_text).filter(|m|m.schema==entry.names).cloned();
         // Validate the full query on the empty input for native binding
         // and headings, including empty-table and aggregate semantics.
-        let headings=if let Some(old)=&old{old.headings.clone()}else{
-            let ResultSet::Rows{columns,..}=self.paired_partial_select(&table,None,&s)?else{return Ok(None);};
-            columns
-        };
+        let ResultSet::Rows{columns:headings,..}=self.paired_partial_select(&table,None,&s)?else{return Ok(None);};
+        let old=old.filter(|m|m.headings==headings);
         let plan=if !s.groups.is_empty()||s.items.iter().all(|i|matches!(i,Item::Aggregate(..))){
             // SUM/COUNT is the same exact accumulator used by the native
             // AVG implementation. BIGINT rows cannot overflow i128 under
@@ -440,7 +560,9 @@ impl Database{
                 finish_rows(rows,headings.clone(),&keys,s.offset,s.limit,self.limits.max_result_rows)?
             }
         };
-        memo.install(sql_text,QueryPartials{schema:entry.names.clone(),headings,blocks,bytes:retained});
+        if stats.executed_blocks!=0||old.as_ref().map_or(true,|m|m.blocks.len()!=blocks.len()){
+            memo.install(sql_text,QueryPartials{schema:entry.names.clone(),headings,blocks,bytes:retained});
+        }
         Ok(Some((result,stats)))
     }
 }
