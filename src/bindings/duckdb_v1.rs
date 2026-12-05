@@ -2588,6 +2588,40 @@ pub struct DuckTableDescription{columns:Vec<(String,T,bool)>,error:Option<CStrin
 #[cfg(test)]
 mod c_pending_catalog_tests{
     use super::*;
+    #[cfg(feature="arrow")]
+    #[test]fn prepared_and_pending_streaming_results_own_bound_values_and_snapshots(){
+        unsafe{
+            let(mut db,mut conn,mut stmt)=(ptr::null_mut(),ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);assert_eq!(duckdb_connect(db,&mut conn),0);
+            assert_eq!(duckdb_query(conn,c"CREATE TABLE t(x BIGINT); INSERT INTO t VALUES (1),(2),(3),(4)".as_ptr(),ptr::null_mut()),0);
+            assert_eq!(duckdb_prepare(conn,c"SELECT x FROM t WHERE x>=? ORDER BY x".as_ptr(),&mut stmt),0);
+            assert_eq!(duckdb_bind_int64(stmt,1,2),0);
+            let mut r=DuckResult::default();
+            assert_eq!(duckdb_execute_prepared_streaming(stmt,&mut r),0);
+            assert!(duckdb_result_is_streaming(r));assert_eq!(duckdb_column_count(&mut r),1);
+            assert_eq!(duckdb_row_count(&mut r),0);assert_eq!(duckdb_result_chunk_count(r),0);
+            assert!(duckdb_result_get_chunk(r,0).is_null());
+            assert_eq!(duckdb_bind_int64(stmt,1,3),0);
+            let mut pending=ptr::null_mut();
+            assert_eq!(duckdb_pending_prepared_streaming(stmt,&mut pending),0);
+            assert_eq!(duckdb_bind_int64(stmt,1,4),0);
+            assert_eq!(duckdb_pending_execute_task(pending),0);
+            let mut r2=DuckResult::default();assert_eq!(duckdb_execute_pending(pending,&mut r2),0);
+            assert!(duckdb_result_is_streaming(r2));
+            duckdb_destroy_pending(&mut pending);duckdb_destroy_prepare(&mut stmt);
+            assert_eq!(duckdb_query(conn,c"UPDATE t SET x=100 WHERE x=3".as_ptr(),ptr::null_mut()),0);
+            duckdb_disconnect(&mut conn);duckdb_close(&mut db);
+            for (r,expected) in [(&mut r,vec![2i64,3,4]),(&mut r2,vec![3i64,4])]{
+                let mut chunk=duckdb_stream_fetch_chunk(*r);
+                assert!(!chunk.is_null());assert_eq!(duckdb_data_chunk_get_size(chunk),expected.len() as u64);
+                let vector=duckdb_data_chunk_get_vector(chunk,0);
+                assert_eq!(std::slice::from_raw_parts(duckdb_vector_get_data(vector).cast::<i64>(),expected.len()),expected);
+                assert!(duckdb_fetch_chunk(*r).is_null());assert!(duckdb_result_error(r).is_null());
+                duckdb_destroy_result(r);duckdb_destroy_data_chunk(&mut chunk);
+            }
+        }
+    }
+
     #[test]fn pending_owns_parameter_snapshot(){
         unsafe{
             let(mut db,mut conn,mut stmt)=(ptr::null_mut(),ptr::null_mut(),ptr::null_mut());
