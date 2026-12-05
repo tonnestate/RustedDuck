@@ -5,6 +5,9 @@ use super::*;
 use super::knowledge;
 use crate::json::{self, Kind, Node};
 
+#[cfg(unix)]
+mod unified_cli;
+
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryJsonLimits {
     pub max_request_bytes: usize,
