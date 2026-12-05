@@ -110,31 +110,54 @@ multiplicities of witnesses or implement a general SQL predicate optimizer.
   is enabled for components with at least 16 free variables; optional
   forest/probe work is bounded relative to remaining work.
 * Reuse structurally identical affine subproblems through a bounded exact
-  permutation normal form. Represent a system by its rank, normalized
-  ternary target, and sorted multiset of free columns in densely numbered
-  pivot coordinates. Partition rows by their invariant target and counts
-  of coefficients one and two. Enumerate permutations within these
-  signature classes and retain the lexicographically least full key.
-  Exact twin rows (identical coefficients and target) are interchangeable,
-  so enumerate the multiset of twin classes rather than individual
-  twins. Each twin retains a distinct original pivot index for lifting.
-  This is complete for row and free-column permutations when the
-  configured enumeration fits. The signature itself is not a cache key:
-  matrices with the same degrees but different incidences stay distinct.
-  No equivalence under arbitrary basis changes is claimed.
-* A scoped canonical cache is shared across the original residual
+  signed-permutation normal form. Center the Boolean variables:
+  u=2*x-1, v=2*z-1 over F3, so that u+C*v=h with
+  h=2*y-1-C*1. The centered variables take precisely the nonzero
+  field values {1,2}. Complementing a free variable negates its
+  column and preserves h; complementing a pivot variable negates
+  its row and the corresponding entry of h. Both are invertible
+  Boolean transformations, with inverse witness mapping by XOR of
+  the complement bits. For a fixed signed row order, orient each
+  free column by the lexicographically smaller of c and -c, then
+  sort the full column multiset.
+* Nonzero centered target rows have a unique sign making their
+  centered target one. Zero-centered rows have no preferred sign.
+  Group their coefficient rows by exact proportionality modulo sign.
+  Within such a projective twin class, restricting all rows to the
+  same oriented coefficients preserves a representative of every
+  complement-equivalence orbit. Enumerate the two common orientations
+  of each class, except that one orientation is fixed in each
+  support component whose entire centered target is zero. Simultaneous
+  negation of that component's rows then negates only its incident
+  columns, which are already canonically oriented. This removes
+  an independent redundant sign choice per unanchored component.
+  All-zero coefficient rows require no sign enumeration.
+* Partition rows by their invariant zero/nonzero centered target
+  and nonzero coefficient count. For each admitted sign configuration,
+  enumerate permutations within these signature classes; exactly
+  identical signed coefficient rows within a class are interchangeable.
+  Enumerate the multiset of twin classes, not individual twins, while
+  retaining distinct original pivot indices. Take the least complete
+  key (rank, centered target, sorted signed free-column multiset).
+  This is complete under pivot/free permutations and Boolean
+  complements whenever the full restricted enumeration fits.
+  Neither degree signatures nor hashes establish equivalence.
+  Arbitrary changes of the selected column basis are not covered.
+* The scoped canonical cache is shared across the original residual
   components and, separately, across children of each separator
   invocation. It admits exact negative outcomes and complete Boolean
-  witnesses in canonical index order. On a hit, the receiving inverse
-  permutation maps every pivot and free-variable value back to its
-  original index; a positive hit is checked against the receiving
-  equation before reuse. No resource error is memoized. Normalization
-  is optional, capped at 720 distinct row orders and a charged work
-  allowance of min(200,000, remaining_work/8) per attempt. When the cap
-  is exceeded, solve the original system without reuse. Cache limits
-  are min(max_states,128) entries and 128 KiB charged logical bytes per
-  scope (not exact allocator usage). max_states=0 disables this cache.
-  There is no persisted or global cross-query cache.
+  witnesses in canonical index order. Positive cache admission and
+  replay independently check the witness in the centered canonical
+  equation and the receiving original affine equation. The inverse
+  mapping includes every variable's complement bit as well as its
+  permutation. No resource error is memoized. Normalization is
+  optional, capped at 720 total distinct signed row orders across
+  all sign configurations and a charged work allowance of
+  min(200,000, remaining_work/8) per attempt. Exceeding a cap abandons
+  the entire partial normal form and solves without canonical reuse.
+  Cache limits remain min(max_states,128) entries and 128 KiB charged
+  logical bytes per scope (not allocator telemetry). max_states=0
+  disables this cache. No persisted or global cross-query cache.
 * For each reduced affine component, compare the remaining free assignment bound 2^d
   with the reachable-state upper bound 3^r. When the conservative
   enumeration work bound fits the remaining work budget and the free
@@ -169,6 +192,23 @@ search when its enumeration bound fits; it forbids the table fallback. These are
 bounds, not precise allocator or runtime measurements.
 
 ## Structural consequences and validation scope
+
+Complement normalization regression fixtures cover all 729 matrices
+and targets with two pivot coordinates and two free columns, each
+under all 16 Boolean complement combinations (11,664 transformed
+systems). Every transformed system checks all 16 Boolean assignments
+against the original and centered canonical relations. Other fixtures
+cover positive and negative signed-cache reuse, rejection of a
+corrupted canonical witness, 32 zero-centered projective twin rows
+requiring only one sign pattern, and 12 independent zero-centered
+support components with only one necessary sign configuration
+rather than 2^12. The independent row-permutation cap still applies
+after sign reduction. These are prepared regression cases and
+mathematical structural bounds, not measured execution.
+
+ReachStats adds normal_sign_patterns, normal_complemented_variables
+and normal_projective_twins. Sign-pattern and twin diagnostics count
+normalization work or symmetry reductions, not eliminated equations.
 
 Sixteen disjoint affine blocks with the same two-coordinate restriction
 and one free column have the same normal form despite distinct original
