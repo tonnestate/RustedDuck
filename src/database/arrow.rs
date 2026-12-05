@@ -89,6 +89,10 @@ fn logical_type(f:&Field)->Result<LogicalType,ArrowError>{logical_type_at(f,0)}
 fn logical_type_at(f:&Field,depth:usize)->Result<LogicalType,ArrowError>{
     use LogicalType::*;
     if depth>16{return Err(invalid("Arrow type depth limit"));}
+    if let DataType::RunEndEncoded(ends,values)=f.data_type(){
+        if !matches!(ends.data_type(),DataType::Int16|DataType::Int32|DataType::Int64){return Err(invalid("invalid Arrow run end type"));}
+        return logical_type_at(values,depth+1);
+    }
     if nested_bridge::is_structural(f){return nested_bridge::logical_type(f,depth);}
     if let DataType::Dictionary(_,values)=f.data_type(){
         let plain=Field::new(f.name(),values.as_ref().clone(),f.is_nullable()).with_metadata(f.metadata().clone());
@@ -242,8 +246,30 @@ fn decimal256_signed(n:i256)->Result<i128,ArrowError>{
     if bytes[16..].iter().any(|b|*b!=sign){return Err(invalid("decimal coefficient exceeds native range"));}
     Ok(lo)
 }
+// Resolve the run without allocating a dense array; physical indices
+// include the logical offset of sliced RunArrays.
+fn run_value(a:&dyn Array,i:usize)->Result<(&dyn Array,usize),ArrowError>{
+    if i>=a.len(){return Err(invalid("Arrow run index out of bounds"));}
+    let DataType::RunEndEncoded(ends,_)=a.data_type()else{return Err(mismatch());};
+    macro_rules! run {($t:ty)=>{{
+        let r=down::<RunArray<$t>>(a)?;
+        let p=r.get_physical_index(i);
+        if p>=r.values().len(){return Err(invalid("Arrow run value out of bounds"));}
+        Ok((r.values().as_ref(),p))
+    }};}
+    use arrow_array::types::*;
+    match ends.data_type(){
+        DataType::Int16=>run!(Int16Type),DataType::Int32=>run!(Int32Type),DataType::Int64=>run!(Int64Type),
+        _=>Err(invalid("invalid Arrow run end type")),
+    }
+}
 fn value(a:&dyn Array,t:LogicalType,i:usize)->Result<Value,ArrowError>{
     use LogicalType::*;
+    if i>=a.len(){return Err(invalid("Arrow value index out of bounds"));}
+    if matches!(a.data_type(),DataType::RunEndEncoded(..)){
+        let (values,p)=run_value(a,i)?;
+        return value(values,t,p);
+    }
     if a.is_null(i){return Ok(Value::Null);}
     if t.is_nested()||t.is_map(){return nested_bridge::value(a,t,i);}
     // Decode dictionary coordinates without expanding an entire array or
@@ -607,6 +633,22 @@ mod tests{
     use std::io::Cursor;
     fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
         let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn run_end_import_preserves_nulls_and_slices(){
+        use arrow_array::types::Int32Type;
+        let ends=Int32Array::from(vec![2,5,7]);
+        let values=Int64Array::from(vec![Some(7),None,Some(9)]);
+        let run=RunArray::<Int32Type>::try_new(&ends,&values).unwrap();
+        let a:ArrayRef=Arc::new(run);
+        let a=a.slice(1,5);
+        let f=Field::new("x",a.data_type().clone(),true);
+        assert_eq!(logical_type(&f).unwrap(),LogicalType::BigInt);
+        let schema=Arc::new(Schema::new(vec![f]));
+        let b=RecordBatch::try_new(schema.clone(),vec![a]).unwrap();
+        let mut db=Database::default();
+        db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(b)],schema),ImportMode::Create).unwrap();
+        assert_eq!(rows(&mut db,"SELECT x FROM t"),vec![vec![Value::Integer(7)],vec![Value::Null],vec![Value::Null],vec![Value::Null],vec![Value::Integer(9)]]);
     }
     #[test]
     fn typed_query_keeps_empty_schema_and_nullable_values(){
