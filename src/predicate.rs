@@ -300,13 +300,15 @@ pub struct Column {
     range: Option<(i64, i64)>,
 }
 
-// Keep the existing word-oriented predicate API while admitting aligned
-// Arrow validity buffers. Unaligned or partial-word imports are rebased.
+// Keep original Arrow validity allocations at arbitrary bit offsets.
+// A normalized word view is initialized only when a word operator needs it.
 #[derive(Clone)]
 enum Validity{
     Native(Arc<[u64]>),
     #[cfg(all(feature="arrow",target_endian="little"))]
     Arrow(arrow_buffer::ScalarBuffer<u64>),
+    #[cfg(feature="arrow")]
+    ArrowBits{bits:arrow_buffer::NullBuffer,words:Arc<std::sync::OnceLock<Vec<u64>>>},
 }
 impl From<Vec<u64>> for Validity{
     fn from(v:Vec<u64>)->Self{Self::Native(v.into())}
@@ -318,8 +320,27 @@ impl std::ops::Deref for Validity{
             Self::Native(v)=>v.as_ref(),
             #[cfg(all(feature="arrow",target_endian="little"))]
             Self::Arrow(v)=>v.as_ref(),
+            #[cfg(feature="arrow")]
+            Self::ArrowBits{bits,words}=>words.get_or_init(||{
+                let mut out=vec![0u64;word_count(bits.len())];
+                for i in 0..bits.len(){if bits.is_valid(i){out[i/64]|=1u64<<(i%64);}}
+                out
+            }).as_slice(),
         }
     }
+}
+impl Validity{
+    fn contains(&self,row:usize)->bool{
+        #[cfg(feature="arrow")]
+        if let Self::ArrowBits{bits,..}=self{return bits.is_valid(row);}
+        self[row/64]&(1u64<<(row%64))!=0
+    }
+}
+#[cfg(feature="arrow")]
+fn retained_arrow_validity(n:&arrow_buffer::NullBuffer)->Validity{
+    #[cfg(target_endian="little")]
+    if let Some(v)=shared_arrow_validity(n){return v;}
+    Validity::ArrowBits{bits:n.clone(),words:Arc::new(std::sync::OnceLock::new())}
 }
 #[cfg(all(feature="arrow",target_endian="little"))]
 fn shared_arrow_validity(n:&arrow_buffer::NullBuffer)->Option<Validity>{
@@ -410,23 +431,18 @@ impl Column {
     }
 
     /// Retain the producer's immutable signed 64-bit values. The native
-    /// validity bitmap is shared if word-aligned, otherwise normalized.
+    /// validity bitmap is retained, with a lazy native word view.
     /// No Arrow handle or allocator is required by the default feature set.
     #[cfg(feature="arrow")]
     pub(crate) fn from_arrow_i64(values:arrow_buffer::ScalarBuffer<i64>,nulls:Option<&arrow_buffer::NullBuffer>)->Result<Self,PredicateError>{
         let len=values.len();
         if nulls.is_some_and(|n|n.len()!=len){return Err(PredicateError::ColumnLength);}
         let nulls=nulls.filter(|n|n.null_count()!=0);
-        #[cfg(target_endian="little")]
-        let shared=nulls.and_then(shared_arrow_validity);
-        #[cfg(not(target_endian="little"))]
-        let shared:Option<Validity>=None;
-        let mut valid=if shared.is_none(){nulls.map(|_|vec![0u64;word_count(len)])}else{None};
+        let validity=nulls.map(retained_arrow_validity);
         let mut range=None;
         for (i,&v) in values.iter().enumerate(){
             if nulls.map_or(true,|n|n.is_valid(i)){
                 range=extend_range(range,v);
-                if let Some(words)=valid.as_mut(){words[i/64]|=1u64<<(i%64);}
             }
         }
         let storage=match range{
@@ -434,7 +450,7 @@ impl Column {
             Some((lo,hi)) if lo==hi=>ColumnStorage::Constant(lo),
             _=>ColumnStorage::ArrowFlat(values),
         };
-        Ok(Self{storage,len,validity:shared.or_else(||valid.map(Validity::from)),range})
+        Ok(Self{storage,len,validity,range})
     }
     // Retain narrow, unsigned, packed boolean and IEEE producer arrays.
     // Interpret each value in the native ordered coordinate only when
@@ -475,17 +491,12 @@ impl Column {
         };
         if !supported{return Ok(None);}
         let len=a.len();let nulls=a.nulls().filter(|n|n.null_count()!=0);
-        #[cfg(target_endian="little")]
-        let shared=nulls.and_then(shared_arrow_validity);
-        #[cfg(not(target_endian="little"))]
-        let shared:Option<Validity>=None;
-        let mut valid=if shared.is_none(){nulls.map(|_|vec![0u64;word_count(len)])}else{None};
+        let validity=nulls.map(retained_arrow_validity);
         let mut range=None;
         for row in 0..len{
             if a.is_null(row){continue;}
             let v=Self::arrow_coordinate(a.as_ref(),t,row).ok_or(PredicateError::SchemaWidth)?;
             range=extend_range(range,v);
-            if let Some(words)=valid.as_mut(){words[row/64]|=1u64<<(row%64);}
         }
         if !t.accepts(range){return Err(PredicateError::ArithmeticOverflow);}
         let storage=match range{
@@ -493,7 +504,7 @@ impl Column {
             Some((lo,hi)) if lo==hi=>ColumnStorage::Constant(lo),
             _=>ColumnStorage::ArrowNative(a,t),
         };
-        Ok(Some(Self{storage,len,validity:shared.or_else(||valid.map(Validity::from)),range}))
+        Ok(Some(Self{storage,len,validity,range}))
     }
     #[cfg(feature="arrow")]
     pub(crate) fn arrow_native(&self,t:crate::types::LogicalType)->Option<arrow_array::ArrayRef>{
@@ -717,6 +728,19 @@ impl Column {
         (0..self.len).map(|row| self.get(row)).collect()
     }
     pub fn validity_words(&self) -> Option<&[u64]> { self.validity.as_deref() }
+    #[cfg(feature="arrow")]
+    pub(crate) fn original_arrow_nulls(&self)->Option<arrow_buffer::NullBuffer>{
+        match self.validity.as_ref()?{
+            Validity::ArrowBits{bits,..}=>Some(bits.clone()),
+            #[cfg(target_endian="little")]
+            Validity::Arrow(words)=>Some(arrow_buffer::NullBuffer::new(
+                arrow_buffer::BooleanBuffer::new(words.inner().clone(),0,self.len))),
+            _=>None,
+        }
+    }
+    #[cfg(feature="arrow")]
+    pub(crate) fn has_nulls(&self)->bool{self.validity.is_some()}
+
     /// Sufficient (not necessary) certificate of identical native encoding
     /// inputs. Shared immutable allocations, exact scalar parameters and
     /// matching validity representations suffice; no row materialization.
@@ -773,7 +797,7 @@ impl Column {
     pub fn get(&self, row: usize) -> Option<i64> {
         if row >= self.len { return None; }
         if let Some(valid) = &self.validity {
-            if valid[row / 64] & (1u64 << (row % 64)) == 0 { return None; }
+            if !valid.contains(row) { return None; }
         }
         Some(self.raw_value(row))
     }
@@ -925,6 +949,11 @@ impl Column {
             } else { has_null = true; }
         }
         let validity = if has_null { Some(Validity::from(valid)) } else { None };
+        #[cfg(feature="arrow")]
+        let validity=if rows.windows(2).all(|w|w[0].checked_add(1)==Some(w[1])){
+            self.original_arrow_nulls().map(|n|n.slice(rows[0],len))
+                .filter(|n|n.null_count()!=0).map(|n|retained_arrow_validity(&n)).or(validity)
+        }else{validity};
         let storage = match range {
             None => ColumnStorage::Constant(0),
             Some((lo, hi)) if lo == hi => ColumnStorage::Constant(lo),
