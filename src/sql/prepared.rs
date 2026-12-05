@@ -160,6 +160,118 @@ impl PreparedSql{
     pub(crate) fn statement_kind(&self)->StatementKind{self.kind}
     pub fn parameter_count(&self)->usize{self.names.len()}
     pub fn parameter_name(&self,index:usize)->Option<&str>{self.names.get(index).map(String::as_str)}
+    /// Infer only domains witnessed by every occurrence of a parameter.
+    /// No execution, callback, or value-dependent coercion takes place.
+    pub(crate) fn infer_parameter_types(&self,aliases:&BTreeMap<String,LogicalType>,
+        table:impl Fn(&str)->Option<Vec<(String,LogicalType)>>)->Vec<Option<LogicalType>>{
+        use super::{Parser,Input,InsertCell,Condition,Name};
+        const MARKER:&str="\0rd_parameter_occurrence:";
+        let mut evidence=vec![None;self.parts.len()];
+        let word=|i:usize,w:&str|matches!(self.parts.get(i),Some(Part::Literal(Token::Word(s))) if s==w);
+        // Parse the complete type with the ordinary type grammar. The
+        // narrow CAST(parameter AS type) shape excludes expression operands.
+        for (i,p) in self.parts.iter().enumerate(){
+            if !matches!(p,Part::Parameter(_))||i<2||!(word(i-2,"cast")||word(i-2,"try_cast"))||
+                !matches!(self.parts.get(i-1),Some(Part::Literal(Token::L)))||!word(i+1,"as"){continue;}
+            let mut depth=0usize;let mut tokens=Vec::new();let mut closed=false;
+            for part in self.parts.iter().skip(i+2).take(4096){
+                let Part::Literal(t)=part else{break;};
+                match t{
+                    Token::L=>depth+=1,
+                    Token::R if depth==0=>{closed=true;break;},
+                    Token::R=>depth-=1,
+                    _=>{},
+                }
+                tokens.push(t.clone());
+            }
+            if !closed{continue;}
+            let mut parser=Parser{tokens,at:0,boolean_nodes:0,scalar_nodes:0,values_nodes:0,with_depth:0,aliases,having_aggregates:None};
+            if let Ok(ty)=parser.logical_type(){if parser.peek().is_none(){evidence[i]=Some(ty);}}
+        }
+        // Substitute a unique, non-executable literal per occurrence to
+        // recover target positions through the existing AST. Original SQL
+        // text can contain NULs inside quotes, so disallow marker collisions.
+        let collision=self.parts.iter().any(|p|matches!(p,Part::Literal(Token::Text(s)) if s.contains(MARKER)));
+        if !collision{
+            let tokens=self.parts.iter().enumerate().map(|(i,p)|match p{
+                Part::Literal(t)=>t.clone(),Part::Parameter(_)=>Token::Text(format!("{MARKER}{i}")),
+            }).collect();
+            let marker=|s:&str|s.strip_prefix(MARKER).and_then(|s|s.parse::<usize>().ok())
+                .filter(|&i|matches!(self.parts.get(i),Some(Part::Parameter(_))));
+            fn col(columns:&[(String,LogicalType)],name:&str)->Option<LogicalType>{
+                columns.iter().find(|(n,_)|n==name).map(|(_,t)|*t)
+            }
+            fn condition(c:&Condition,columns:&[(String,LogicalType)],alias:&str,
+                marker:&impl Fn(&str)->Option<usize>,evidence:&mut[Option<LogicalType>]){
+                match c{
+                    Condition::TextCompare(Name{qualifier,column},_,text) if qualifier.as_deref().map_or(true,|q|q==alias)=>{
+                        if let Some(i)=marker(text){evidence[i]=col(columns,column);}
+                    }
+                    Condition::And(a,b)|Condition::Or(a,b)=>{
+                        condition(a,columns,alias,marker,evidence);condition(b,columns,alias,marker,evidence);
+                    }
+                    Condition::Not(a)=>condition(a,columns,alias,marker,evidence),
+                    _=>{},
+                }
+            }
+            if let Ok(stmt)=parse_tokens(tokens,aliases){
+                let stmt=match stmt{Statement::Returning(inner,_)=>*inner,other=>other};
+                match stmt{
+                    Statement::Insert(name,target,rows,_)=>{
+                        if let Some(columns)=table(&name){
+                            let target=target.unwrap_or_else(||columns.iter().map(|(n,_)|n.clone()).collect());
+                            let domains=target.iter().map(|n|col(&columns,n)).collect::<Option<Vec<_>>>();
+                            if let Some(domains)=domains{
+                                if target.iter().collect::<BTreeSet<_>>().len()==target.len()&&rows.iter().all(|r|r.len()==domains.len()){
+                                    for row in rows{
+                                        for (cell,ty) in row.into_iter().zip(domains.iter().copied()){
+                                            if let InsertCell::Value(Some(Input::Text(s)))=cell{
+                                                if let Some(i)=marker(&s){evidence[i]=Some(ty);}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Statement::Update(name,assignments,filter)=>{
+                        if let Some(columns)=table(&name){
+                            for (column,value) in assignments{
+                                if let Some(Input::Text(s))=value{if let Some(i)=marker(&s){evidence[i]=col(&columns,&column);}}
+                            }
+                            if let Some(c)=filter{condition(&c,&columns,super::object_leaf(&name),&marker,&mut evidence);}
+                        }
+                    }
+                    Statement::Delete(name,filter)=>{
+                        if let (Some(columns),Some(c))=(table(&name),filter){
+                            condition(&c,&columns,super::object_leaf(&name),&marker,&mut evidence);
+                        }
+                    }
+                    Statement::Select(q) if q.ctes.is_empty()&&q.set_ops.is_empty()&&q.relations.len()==1=>{
+                        let r=&q.relations[0];
+                        if r.derived.is_none()&&r.json_source.is_none()&&r.series_source.is_none()&&r.unnest_source.is_none()&&r.ppr_source.is_none(){
+                            if let (Some(columns),Some(c))=(table(super::base_relation_name(&r.table)),q.filter.as_ref()){
+                                condition(c,&columns,&r.alias,&marker,&mut evidence);
+                            }
+                        }
+                    }
+                    _=>{},
+                }
+            }
+        }
+        let mut inferred=vec![None;self.names.len()];
+        let mut unresolved=vec![false;self.names.len()];
+        for (p,ty) in self.parts.iter().zip(evidence){
+            if let Part::Parameter(index)=p{
+                match ty{
+                    None=>unresolved[*index]=true,
+                    Some(ty)=>{if inferred[*index].is_some_and(|old|old!=ty){unresolved[*index]=true;}else{inferred[*index]=Some(ty);}}
+                }
+            }
+        }
+        for (ty,unknown) in inferred.iter_mut().zip(unresolved){if unknown{*ty=None;}}
+        inferred
+    }
     pub(crate) fn parse(&self,values:&[ParameterValue],aliases:&BTreeMap<String,LogicalType>)
         ->Result<Statement,String>{
         if values.len()!=self.names.len(){return Err("wrong number of bound parameters".into());}
@@ -192,6 +304,23 @@ impl PreparedSql{
 mod tests{
     use super::*;
     use crate::database::{MvccDatabase,ResultSet,Value};
+    #[test]
+    fn inference_uses_exact_casts_and_native_target_positions_without_execution(){
+        use LogicalType as T;
+        let aliases=BTreeMap::new();
+        let table=|name:&str|(name=="t").then(||vec![("id".into(),T::BigInt),("s".into(),T::Varchar)]);
+        let infer=|sql|PreparedSql::new(sql).unwrap().infer_parameter_types(&aliases,table);
+        assert_eq!(infer("INSERT INTO t(s,id) VALUES (?,?),(?,?)"),vec![Some(T::Varchar),Some(T::BigInt),Some(T::Varchar),Some(T::BigInt)]);
+        assert_eq!(infer("UPDATE t SET s=? WHERE id=?"),vec![Some(T::Varchar),Some(T::BigInt)]);
+        assert_eq!(infer("SELECT id FROM t AS x WHERE x.id BETWEEN ? AND ?"),vec![Some(T::BigInt);2]);
+        assert_eq!(infer("DELETE FROM t WHERE id IN ($x,$x)"),vec![Some(T::BigInt)]);
+        assert_eq!(infer("INSERT INTO t VALUES ($x,$x)"),vec![None]);
+        assert_eq!(infer("SELECT CAST($x AS BIGINT),TRY_CAST($x AS VARCHAR)"),vec![None]);
+        assert_eq!(infer("SELECT CAST($x AS BIGINT),$x"),vec![None]);
+        assert_eq!(infer("SELECT CAST(? AS BIGINT),TRY_CAST(? AS DECIMAL(18,3)),?"),vec![Some(T::BigInt),Some(T::Decimal(crate::numeric::DecimalType::new(18,3).unwrap())),None]);
+        assert_eq!(infer("SELECT id FROM t WHERE id=? UNION ALL SELECT id FROM t"),vec![None]);
+        assert_eq!(infer("SELECT CAST(?+1 AS BIGINT)"),vec![None]);
+    }
     #[test]
     fn prepared_ddl_and_transaction_control_use_native_snapshot_execution(){
         let db=MvccDatabase::default();let mut c=db.connect();
