@@ -303,7 +303,9 @@ const _:()={
     assert!(std::mem::size_of::<ArrayParts>()==std::mem::size_of::<FFI_ArrowArray>());
     assert!(std::mem::align_of::<ArrayParts>()==std::mem::align_of::<FFI_ArrowArray>());
 };
-unsafe extern "C" fn borrowed_array_release(_array:*mut FFI_ArrowArray){}
+unsafe extern "C" fn borrowed_array_release(array:*mut FFI_ArrowArray){
+    if !array.is_null(){unsafe{(*array.cast::<ArrayParts>()).release=None;}}
+}
 const COPY_ROWS:usize=1_000_000;
 const COPY_BYTES:usize=256*1024*1024;
 const COPY_BATCHES:usize=65_536;
@@ -452,6 +454,32 @@ mod tests{
             let root=StructArray::from(from_ffi_and_data_type(output,dt).unwrap());
             let values=root.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
             assert_eq!(values.value(0),7);assert!(values.is_null(1));
+        }
+    }
+    #[test]fn legacy_scan_copies_foreign_stream_and_preserves_caller_array(){
+        unsafe{
+            let(mut db,mut conn)=(ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);assert_eq!(duckdb_connect(db,&mut conn),0);
+            let schema=Arc::new(Schema::new(vec![Field::new("x",DataType::Int64,true)]));
+            let batch=RecordBatch::try_new(schema.clone(),vec![Arc::new(Int64Array::from(vec![Some(3),None,Some(7)]))]).unwrap();
+            let reader=RecordBatchIterator::new(vec![Ok(batch.clone())],schema.clone());
+            let mut foreign=FFI_ArrowArrayStream::new(Box::new(reader));
+            assert_eq!(duckdb_arrow_scan(conn,c"input_stream".as_ptr(),&mut foreign),0);
+            // The input stream descriptor was never transferred.
+            assert!((*(&mut foreign as *mut FFI_ArrowArrayStream).cast::<StreamParts>()).release.is_some());
+            drop(foreign);
+            let mut schema=FFI_ArrowSchema::try_from(schema.as_ref()).unwrap();
+            let mut array=FFI_ArrowArray::new(&StructArray::from(batch).to_data());
+            let mut stream=ptr::null_mut();
+            assert_eq!(duckdb_arrow_array_scan(conn,c"input_array".as_ptr(),&mut schema,&mut array,&mut stream),0);
+            assert!(!array.is_released());assert!(!stream.is_null());
+            duckdb_destroy_arrow_stream(&mut stream);assert!(stream.is_null());drop(array);drop(schema);
+            let mut r=DuckResult::default();
+            for sql in [c"SELECT SUM(x) AS s FROM input_stream",c"SELECT SUM(x) AS s FROM input_array"]{
+                assert_eq!(duckdb_query(conn,sql.as_ptr(),&mut r),0);
+                assert_eq!(duckdb_value_int64(&mut r,0,0),10);duckdb_destroy_result(&mut r);
+            }
+            duckdb_disconnect(&mut conn);duckdb_close(&mut db);
         }
     }
     #[test]fn legacy_parameter_schema_and_error_result_are_releasable(){
