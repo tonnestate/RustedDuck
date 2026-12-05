@@ -944,7 +944,12 @@ impl Parser<'_> {
             };
             if let Some(part)=part{
                 self.next();self.expect(Token::L)?;
-                let input=self.scalar(depth+1)?;self.expect(Token::R)?;
+                let input=self.scalar(depth+1)?;
+                if part=="timezone"&&self.take(Token::Comma){
+                    let timestamp=self.scalar(depth+1)?;self.expect(Token::R)?;
+                    return Ok(Scalar::TemporalCall(crate::temporal::CalendarCall::TimezoneConvert,vec![input,timestamp]));
+                }
+                self.expect(Token::R)?;
                 return Ok(Scalar::TemporalPart(part.into(),Box::new(input),false));
             }
         }
@@ -1109,13 +1114,18 @@ impl Parser<'_> {
                 let mut args=Vec::new();
                 if !self.take(Token::R){
                     loop{
-                        if args.len()>=6{return Err("temporal argument limit".into());}
+                        if args.len()>=7{return Err("temporal argument limit".into());}
                         args.push(self.scalar(depth+1)?);
                         if self.take(Token::R){break;}
                         self.expect(Token::Comma)?;
                     }
                 }
                 if !function.accepts_arity(args.len()){return Err("invalid temporal function arity".into());}
+                if function==crate::temporal::CalendarCall::MakeTimestampTz&&args.len()==7{
+                    let zone=args.pop().ok_or("missing time zone")?;
+                    let local=Scalar::TemporalCall(crate::temporal::CalendarCall::MakeTimestamp,args);
+                    return Ok(Scalar::TemporalCall(crate::temporal::CalendarCall::TimezoneConvert,vec![zone,local]));
+                }
                 return Ok(Scalar::TemporalCall(function,args));
             }
         }
@@ -1187,6 +1197,12 @@ impl Parser<'_> {
                 self.scalar_node()?;
                 let field=self.ident()?;
                 e=Scalar::ListCall(crate::list::Function::StructExtract,vec![e,Scalar::TextLiteral(field)]);
+            }else if matches!(self.peek(),Some(Token::Word(w)) if w=="at")&&
+                matches!(self.tokens.get(self.at+1),Some(Token::Word(w)) if w=="time")&&
+                matches!(self.tokens.get(self.at+2),Some(Token::Word(w)) if w=="zone"){
+                self.next();self.next();self.next();self.scalar_node()?;
+                let zone=self.primary(depth+1)?;
+                e=Scalar::TemporalCall(crate::temporal::CalendarCall::TimezoneConvert,vec![zone,e]);
             }else{break;}
         }
         Ok(e)
