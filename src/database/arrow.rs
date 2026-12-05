@@ -553,16 +553,21 @@ fn shared_physical(column:&crate::predicate::Column,ty:LogicalType)->Option<Arra
 // Build each column independently. In a mixed block, only columns
 // that actually require conversion are decoded to logical values.
 fn export_block(schema:SchemaRef,entry:&Entry,block:&crate::predicate::PredicateBlock)->Result<RecordBatch,ArrowError>{
-    if block.row_count().saturating_mul(entry.types.len())>MAX_CELLS{return Err(invalid("Arrow batch cell limit"));}
-    let mut arrays:Vec<ArrayRef>=Vec::with_capacity(entry.types.len());
+    let projection=(0..entry.types.len()).collect::<Vec<_>>();
+    export_projected_block(schema,entry,block,&projection)
+}
+fn export_projected_block(schema:SchemaRef,entry:&Entry,block:&crate::predicate::PredicateBlock,projection:&[usize])->Result<RecordBatch,ArrowError>{
+    if schema.fields().len()!=projection.len()||block.row_count().saturating_mul(projection.len())>MAX_CELLS{return Err(invalid("Arrow batch cell limit"));}
+    let mut arrays:Vec<ArrayRef>=Vec::with_capacity(projection.len());
     let mut bytes=0usize;let mut payload=0usize;
-    for (i,&ty) in entry.types.iter().enumerate(){
+    for (out,&i) in projection.iter().enumerate(){
+        let ty=*entry.types.get(i).ok_or_else(||invalid("Arrow projection out of range"))?;
         let lane=wide::start(&entry.types,i);
         let column=block.column(lane);
         let shared=column.and_then(|c|{
             if ty.is_wide(){c.shared_arrow_wide(block.column(lane+1)?,ty)}else{c.arrow_native(ty)}
         }).filter(|a|{
-            if a.data_type()!=schema.field(i).data_type(){return false;}
+            if a.data_type()!=schema.field(out).data_type(){return false;}
             // Native SQL canonicalizes signed zero and NaN payloads.
             // Reuse IEEE values only if their public representation agrees.
             if let Some(f)=a.as_any().downcast_ref::<Float32Array>(){
