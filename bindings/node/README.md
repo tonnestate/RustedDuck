@@ -106,3 +106,15 @@ rows and advances the same cursor as fetchMany. Each fetch is limited to
 copy of the IPC bytes; no JavaScript callbacks execute under a native
 connection mutex. The optional Arrow dependencies are confined to the
 adapter feature. This does not implement DuckDB's complete Node Neo API.
+
+## Prepared native streaming
+
+`await conn.queryArrowStream('SELECT x FROM t WHERE x >= ?', [{kind:'integer',integer:2n}])`
+and `await stmt.queryArrowStream([{kind:'integer',integer:2n}])`
+use the native prepared binder on the same connection snapshot.
+The latter requires a prepared SELECT. Ordinary native tables and
+registered Arrow snapshots now support the same independent batch reader.
+The worker regression checks bound values, IPC chunks and result lifetime.
+IPC serialization copies encoded output; it is not a zero-copy
+JavaScript Arrow vector ABI. Native compilation and addon execution
+remain unverified.
