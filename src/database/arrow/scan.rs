@@ -186,6 +186,13 @@ pub(in crate::database) fn all_columns(schema:&Schema)->ArrowScanRequest{
 pub(in crate::database) fn project_schema(schema:&Schema,indices:&[usize])->SchemaRef{
     Arc::new(Schema::new_with_metadata(indices.iter().map(|&i|schema.fields()[i].clone()).collect::<Vec<_>>(),schema.metadata().clone()))
 }
+// Preserve the pre-existing ordinary SQL executor's plan and resource
+// semantics for newly admitted stateful operators. Explicit streaming
+// is opt-in until differential runtime conformance has been verified.
+pub(in crate::database) fn auto_scan(q:&Select)->bool{
+    q.distinct.is_none()&&q.groups.is_empty()&&q.order.is_empty()&&
+    q.items.iter().all(|i|matches!(i,Item::Star|Item::Column(_)))
+}
 pub(in crate::database) fn relation_name(q:&Select)->Option<&str>{
     if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||
         q.distinct.as_ref().is_some_and(|on|!on.is_empty())||q.grouping_sets.is_some()||q.having.is_some()||
@@ -475,7 +482,6 @@ impl ArrowSqlScan{
     }
     fn next_rows_inner(&mut self,export:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         if self.aggregate.is_some(){return self.next_aggregate();}
-        if grouped(&self.query){unreachable!("group query must be lowered");}
         if self.reader.is_none()&&self.sorted.is_some(){return self.next_group_output();}
         if !self.sort.is_empty(){return self.next_sorted();}
         self.next_unsorted(export,true)
@@ -652,6 +658,7 @@ mod tests{
     use super::*;
     use crate::database::{MvccDatabase,Value};
     use std::sync::{Mutex,atomic::{AtomicUsize,Ordering}};
+    use std::collections::BTreeMap;
     struct Source{
         schema:SchemaRef,batches:Vec<RecordBatch>,
         requests:Arc<Mutex<Vec<ArrowScanRequest>>>,reads:Arc<AtomicUsize>,
