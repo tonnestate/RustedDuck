@@ -3,6 +3,7 @@
 //! Algebraic updates publish only after validation and work admission.
 //! The existing cold solver remains available for saturation-heavy cases.
 use super::*;
+use super::quotient::Quotient;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct UpdateStats{
@@ -53,6 +54,13 @@ pub struct IncrementalReach{
     cache:NormalCache,
     targets:BTreeMap<TritVector,Option<Vec<u64>>>,
     target_bytes:usize,
+    saturation:Option<SaturationSnapshot>,
+    saturation_dirty:bool,
+}
+struct SaturationSnapshot{
+    ids:Vec<u64>,
+    values:Vec<Option<TritVector>>,
+    plan:Quotient,
 }
 fn unit(slot:usize)->TritVector{TritVector{ones:1u128<<slot,twos:0}}
 fn set_coordinate(mut v:TritVector,slot:usize,value:u8)->TritVector{
@@ -151,7 +159,7 @@ impl IncrementalReach{
     pub fn new(width:usize,limits:ReachLimits)->Result<Self,Gf3Error>{
         if width>128{return Err(Gf3Error::InvalidShape);}
         Ok(Self{width,limits,index:Index::default(),cache:NormalCache::default(),
-            targets:BTreeMap::new(),target_bytes:0})
+            targets:BTreeMap::new(),target_bytes:0,saturation:None,saturation_dirty:true})
     }
     pub fn width(&self)->usize{self.width}
     pub fn len(&self)->usize{self.index.columns.len()}
@@ -162,8 +170,12 @@ impl IncrementalReach{
     pub fn get(&self,id:u64)->Option<TritVector>{self.index.columns.get(&id).map(|e|e.value)}
     /// Coordinates relative to pivot_ids(), not to the original rows.
     pub fn coordinates(&self,id:u64)->Option<TritVector>{self.index.columns.get(&id).map(|e|e.coordinates)}
-    fn invalidate_targets(&mut self){self.targets.clear();self.target_bytes=0;}
-    pub fn clear_cache(&mut self){self.cache=NormalCache::default();self.invalidate_targets();}
+    fn invalidate_targets(&mut self){
+        self.targets.clear();self.target_bytes=0;self.saturation_dirty=true;
+    }
+    pub fn clear_cache(&mut self){
+        self.cache=NormalCache::default();self.invalidate_targets();self.saturation=None;
+    }
     pub fn insert(&mut self,id:u64,value:TritVector)->Result<UpdateStats,Gf3Error>{
         if !value.valid(self.width){return Err(Gf3Error::InvalidShape);}
         let before=self.rank();let mut stats=ReachStats::default();
@@ -298,6 +310,56 @@ impl IncrementalReach{
             result.stats.indexed_target_cache_entries=1;
         }
         Ok(result)
+    }
+    /// Use a target-independent saturated quotient. This is an explicit
+    /// alternative to the maintained-basis solve, which avoids the
+    /// cost of preparing a quotient for simple span queries.
+    /// Successful edits mark the previous plan dirty; the next call
+    /// retains every still-valid prefix pair and refreshes the suffix.
+    pub fn solve_saturated(&mut self,target:TritVector)->Result<IndexedReachResult,Gf3Error>{
+        if !target.valid(self.width){return Err(Gf3Error::InvalidShape);}
+        let l=self.limits;let mut stats=ReachStats::default();
+        if self.saturation_dirty||self.saturation.is_none(){
+            tick(&mut stats,l,self.len())?;
+            let ids:Vec<_>=self.index.columns.keys().copied().collect();
+            let values:Vec<_>=self.index.columns.values().map(|e|Some(e.value)).collect();
+            let plan=if let Some(old)=&self.saturation{
+                // Compact sorted slots after edits. Stable ID equality
+                // establishes the correspondence; value equality
+                // separately validates every retained consumed pair.
+                tick(&mut stats,l,old.ids.len().saturating_add(ids.len()))?;
+                let mut mapping=Vec::with_capacity(old.ids.len());
+                let mut j=0;
+                for &id in &old.ids{
+                    while j<ids.len()&&ids[j]<id{j+=1;}
+                    mapping.push((j<ids.len()&&ids[j]==id).then_some(j));
+                }
+                old.plan.refresh_mapped(&old.values,&values,&mapping,&mut stats,l)?
+            }else{
+                let cols=values.iter().copied().enumerate()
+                    .filter_map(|(index,v)|v.map(|value|Column{index,value})).collect();
+                let mut plan=Quotient::build(cols,&mut stats,l)?;
+                plan.prepare_lifting(&values,0,&mut stats,l)?;
+                plan
+            };
+            // Publication happens only after a complete exact refresh.
+            self.saturation=Some(SaturationSnapshot{ids,values,plan});
+            self.saturation_dirty=false;
+            stats.quotient_plan_builds=1;
+        }else{stats.quotient_plan_hits=1;}
+        let snapshot=self.saturation.as_ref().ok_or(Gf3Error::Invariant)?;
+        let witness=match snapshot.plan.solve(&snapshot.values,target,&mut stats,l)?{
+            None=>None,
+            Some(bits)=>{
+                tick(&mut stats,l,snapshot.ids.len())?;
+                let ids:Vec<_>=snapshot.ids.iter().copied().zip(bits)
+                    .filter_map(|(id,take)|take.then_some(id)).collect();
+                tick(&mut stats,l,ids.len())?;
+                if !self.verify(target,&ids){return Err(Gf3Error::Invariant);}
+                Some(ids)
+            }
+        };
+        Ok(IndexedReachResult{witness,stats})
     }
     fn solve_uncached(&mut self,target:TritVector)->Result<IndexedReachResult,Gf3Error>{
         let l=self.limits;let mut stats=ReachStats::default();
@@ -470,6 +532,49 @@ mod tests{
         }}
     }
 
+    #[test]
+    fn saturated_index_reuses_plan_across_targets_and_stable_id_changes(){
+        let mut i=IncrementalReach::new(2,ReachLimits::default()).unwrap();
+        for (id,value) in [(10,v(1,0)),(20,v(2,0)),(30,v(0,1)),(40,v(1,1))]{
+            i.insert(id,value).unwrap();
+        }
+        let first=i.solve_saturated(v(2,2)).unwrap();
+        assert_eq!(first.stats.quotient_plan_builds,1);
+        assert_eq!(first.stats.saturated_dimensions,2);
+        assert!(i.verify(v(2,2),&first.witness.unwrap()));
+        let next=i.solve_saturated(v(1,2)).unwrap();
+        assert_eq!(next.stats.quotient_plan_hits,1);
+        assert!(i.verify(v(1,2),&next.witness.unwrap()));
+        i.insert(5,v(2,2)).unwrap();
+        let next=i.solve_saturated(v(2,1)).unwrap();
+        assert_eq!(next.stats.quotient_prefix_reused,2);
+        assert!(i.verify(v(2,1),&next.witness.unwrap()));
+        i.remove(30).unwrap();
+        let next=i.solve_saturated(v(1,2)).unwrap();
+        assert_eq!(next.stats.quotient_prefix_reused,1);
+        assert!(i.verify(v(1,2),&next.witness.unwrap()));
+        assert!(i.apply(&[ColumnEdit::Remove{id:10},ColumnEdit::Remove{id:999}]).is_err());
+        let next=i.solve_saturated(v(0,2)).unwrap();
+        assert_eq!(next.stats.quotient_plan_hits,1);
+        assert!(i.verify(v(0,2),&next.witness.unwrap()));
+    }
+    #[test]
+    fn saturation_refresh_reuses_unchanged_residuals_and_zero_columns(){
+        let mut i=IncrementalReach::new(3,ReachLimits::default()).unwrap();
+        let a=TritVector::from_trits(&[1,0,0]).unwrap();
+        let b=TritVector::from_trits(&[0,1,0]).unwrap();
+        let c=TritVector::from_trits(&[0,0,1]).unwrap();
+        for (id,value) in [(10,a),(20,a),(30,b),(40,c),(50,TritVector::ZERO)]{
+            i.insert(id,value).unwrap();
+        }
+        assert!(i.solve_saturated(b.add(c)).unwrap().witness.is_some());
+        i.insert(5,a.add(b)).unwrap();
+        let r=i.solve_saturated(b.neg().add(c)).unwrap();
+        assert_eq!(r.stats.quotient_prefix_reused,1);
+        assert_eq!(r.stats.quotient_columns_reused,3);
+        assert_eq!(r.stats.saturated_dimensions,2);
+        assert!(i.verify(b.neg().add(c),&r.witness.unwrap()));
+    }
     #[test]
     fn independent_append_never_recoordinates_existing_columns(){
         let mut i=IncrementalReach::new(128,ReachLimits::default()).unwrap();
