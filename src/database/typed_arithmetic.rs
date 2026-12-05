@@ -66,6 +66,7 @@ enum Kind{
     BlobLiteral(Option<Vec<u8>>),
     StringLiteral(Option<String>),
     BinaryCall(crate::blob::Function,Vec<Bound>),
+    ForeignScalar(std::sync::Arc<crate::bindings::foreign_scalar::ScalarSpec>,Vec<Bound>),
     ListCall(crate::list::Function,Vec<Bound>),
     ArrayCast(Box<Bound>,bool),
     TextSequenceCall(crate::list::Function,Vec<Bound>),
@@ -1438,8 +1439,83 @@ fn bind_list_fallback(f:&crate::list::Function,args:&Vec<Scalar>,types:&[Logical
             Bound{ty:f.result_type(),kind:Kind::ListCall(*f,bound)}
     })
 }
+// Foreign overloads use exact domains; only untyped literal arguments
+// may be converted during binding. No arbitrary implicit cast is invented.
+fn bind_foreign_scalar(name:&str,args:&[Scalar],types:&[LogicalType],
+    resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    let candidates=crate::bindings::foreign_scalar::candidates(name,args.len());
+    let mut best=None;let mut ambiguous=false;
+    for spec in candidates{
+        let mut bound=Vec::with_capacity(args.len());let mut cost=0usize;
+        for (i,arg) in args.iter().enumerate(){
+            let Some(target)=spec.parameter(i)else{break;};
+            let result=if matches!(arg,Scalar::Literal(None)){
+                cost+=2;Ok(conditional_null(target))
+            }else{
+                match bind(arg,types,resolve){
+                    Ok(b) if b.ty==target=>Ok(b),
+                    _ if literal_text(arg).is_some()=>{
+                        cost+=1;
+                        bind(&Scalar::Cast(Box::new(arg.clone()),target,false),types,resolve)
+                            .and_then(|b|if b.ty==target{Ok(b)}else{Err(error("foreign scalar argument type mismatch"))})
+                    }
+                    _=>Err(error("foreign scalar argument type mismatch")),
+                }
+            };
+            match result{Ok(b)=>bound.push(b),Err(_)=>break}
+        }
+        if bound.len()!=args.len(){continue;}
+        if spec.varargs.is_some(){cost+=1;}
+        match &best{
+            None=>{best=Some((cost,spec,bound));ambiguous=false;}
+            Some((old,_,_)) if cost<*old=>{best=Some((cost,spec,bound));ambiguous=false;}
+            Some((old,_,_)) if cost==*old=>ambiguous=true,
+            _=>{},
+        }
+    }
+    if ambiguous{return Err(error(format!("ambiguous foreign scalar overload: {name}")));}
+    let (_,spec,args)=best.ok_or_else(||error(format!("no matching foreign scalar overload: {name}")))?;
+    Ok(Bound{ty:spec.result,kind:Kind::ForeignScalar(spec,args)})
+}
+fn eval_foreign_scalar(spec:&crate::bindings::foreign_scalar::ScalarSpec,args:&[Bound],
+    block:&PredicateBlock,selected:Option<&[usize]>,n:usize,work:&mut usize,dictionary:&mut Dictionary)->Result<Vec<Column>,QueryError>{
+    let width=wide::width(&[spec.result]);let mut out=vec![Vec::with_capacity(n);width];
+    if n==0{return Ok(out.into_iter().map(crate::representation::choose).collect());}
+    charge(work,n,args.len().max(1))?;
+    let inputs=args.iter().map(|a|{
+        let lanes=a.eval(block,selected,n,work,dictionary)?;
+        Ok::<_,QueryError>(PredicateBlock::from_columns(n,lanes,cache_limit())?)
+    }).collect::<Result<Vec<_>,_>>()?;
+    let types=args.iter().map(|a|a.ty).collect::<Vec<_>>();
+    // Bound the foreign bridge's intermediate row buffer independently of
+    // the native block size. Never memoize a foreign callback.
+    for start in (0..n).step_by(2048){
+        let end=(start+2048).min(n);
+        let rows=(start..end).map(|row|inputs.iter().zip(&types)
+            .map(|(input,&ty)|super::wide_select::read_value_at(input,ty,dictionary,0,row)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let values=(spec.call)(&types,&rows).map_err(QueryError::ScalarData)?;
+        if values.len()!=rows.len(){return Err(QueryError::InvalidBindings);}
+        for value in values{
+            let input=match value{
+                Value::Nested(schema,bytes)=>{
+                    let schema=crate::nested::NestedType::decode_schema(schema).map_err(|_|QueryError::InvalidBindings)?;
+                    let value=schema.decode_value(&bytes).map_err(|_|QueryError::InvalidBindings)?;
+                    Some(crate::sql::Input::Structured(crate::sql::StructuredParameter::new(&schema,&value).map_err(QueryError::ScalarData)?))
+                }
+                other=>match super::insert_input_from_value(other).map_err(|e|QueryError::ScalarData(format!("{e:?}")))?{
+                    crate::sql::InsertCell::Value(v)=>v,_=>return Err(QueryError::InvalidBindings),
+                }
+            };
+            let lanes=dictionary.encode(spec.result,input).map_err(QueryError::ScalarData)?;
+            if lanes.len()!=width{return Err(QueryError::InvalidBindings);}
+            for (dst,cell) in out.iter_mut().zip(lanes){dst.push(cell);}
+        }
+    }
+    Ok(out.into_iter().map(crate::representation::choose).collect())
+}
 #[inline(never)]
 fn bind_binary(f:&crate::blob::Function,args:&Vec<Scalar>,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,DatabaseError>)->Result<Bound,DatabaseError>{
+    if let crate::blob::Function::External(name)=f{return bind_foreign_scalar(name,args,types,resolve);}
     Ok({
             if let crate::blob::Function::PreparedScalar(ty)=f{
                 let [value]=args.as_slice()else{return Err(error("invalid prepared scalar"));};
@@ -2535,6 +2611,7 @@ impl Bound{
             Kind::SequenceSelect(..)|Kind::VectorCross(..)|Kind::VectorFold(..)|Kind::SequenceSet(..)|Kind::SequencePush(..)|Kind::SequenceEdit(..)|Kind::TextSequenceCall(..)|Kind::ArrayCast(..)=>self.eval_group_8(block,selected,n,work,dictionary),
             Kind::ListCall(..)|Kind::BinaryCall(..)|Kind::BlobLiteral(..)|Kind::BitScalar(..)|Kind::BitStringCast(..)|Kind::BlobCast(..)|Kind::TextCast(..)|Kind::DecimalCast(..)=>self.eval_group_9(block,selected,n,work,dictionary),
             Kind::Binary(..)=>self.eval_group_10(block,selected,n,work,dictionary),
+            Kind::ForeignScalar(spec,args)=>eval_foreign_scalar(spec,args,block,selected,n,work,dictionary),
         }
     }
     #[inline(never)]
