@@ -10,6 +10,8 @@ use arrow_schema::{ArrowError,DataType,Field,IntervalUnit,Schema,SchemaRef,TimeU
 use std::collections::{BTreeSet,HashMap};
 use std::io::{Read,Seek,Write};
 use std::sync::Arc;
+#[path="arrow/nested_bridge.rs"]
+mod nested_bridge;
 
 pub use arrow_array::{RecordBatch,RecordBatchReader};
 pub use arrow_schema::{DataType as ArrowDataType,Schema as ArrowSchema};
@@ -69,6 +71,7 @@ fn field(name:&str,t:LogicalType,nullable:bool)->Result<Field,ArrowError>{
         TimestampTz=>DataType::Timestamp(TimeUnit::Microsecond,Some("UTC".into())),
         Interval=>DataType::Interval(IntervalUnit::MonthDayNano),
         Uuid=>{metadata.insert(EXTENSION.to_owned(),"arrow.uuid".to_owned());DataType::FixedSizeBinary(16)}
+        t if t.is_nested()||t.is_map()=>return nested_bridge::field(name,t,nullable),
         t if sequence_element(t).is_some()=>{
             let child=Arc::new(field("item",sequence_element(t).unwrap(),true)?);
             match t.array_length(){Some(n)=>DataType::FixedSizeList(child,i32::try_from(n).map_err(|_|invalid("fixed list width"))?),
@@ -82,6 +85,7 @@ fn logical_type(f:&Field)->Result<LogicalType,ArrowError>{logical_type_at(f,0)}
 fn logical_type_at(f:&Field,depth:usize)->Result<LogicalType,ArrowError>{
     use LogicalType::*;
     if depth>16{return Err(invalid("Arrow type depth limit"));}
+    if nested_bridge::is_structural(f){return nested_bridge::logical_type(f,depth);}
     if let DataType::Dictionary(_,values)=f.data_type(){
         let plain=Field::new(f.name(),values.as_ref().clone(),f.is_nullable()).with_metadata(f.metadata().clone());
         return logical_type_at(&plain,depth+1);
@@ -112,8 +116,17 @@ fn logical_type_at(f:&Field,depth:usize)->Result<LogicalType,ArrowError>{
         DataType::Timestamp(TimeUnit::Nanosecond,None)=>TimestampNs,
         DataType::Timestamp(TimeUnit::Microsecond,Some(tz)) if tz.as_ref()=="UTC"=>TimestampTz,
         DataType::Interval(IntervalUnit::MonthDayNano)=>Interval,
-        DataType::List(child)|DataType::LargeList(child)=>sequence_type(logical_type_at(child,depth+1)?,None)?,
-        DataType::FixedSizeList(child,n)=>sequence_type(logical_type_at(child,depth+1)?,Some(u32::try_from(*n).map_err(|_|invalid("invalid fixed list width"))?))?,
+        DataType::List(child)|DataType::LargeList(child)=>{
+            match sequence_type(logical_type_at(child,depth+1)?,None){
+                Ok(t)=>t,Err(_)=>return nested_bridge::logical_type(f,depth),
+            }
+        },
+        DataType::FixedSizeList(child,n)=>{
+            let n=u32::try_from(*n).map_err(|_|invalid("invalid fixed list width"))?;
+            match sequence_type(logical_type_at(child,depth+1)?,Some(n)){
+                Ok(t)=>t,Err(_)=>return nested_bridge::logical_type(f,depth),
+            }
+        },
         t=>return Err(invalid(format!("unsupported Arrow type {t:?}"))),
     })
 }
@@ -183,6 +196,7 @@ fn array(t:LogicalType,values:&[Value])->Result<ArrayRef,ArrowError>{
         Uuid=>{let mut b=FixedSizeBinaryBuilder::new(16);for v in values{match v{
             Value::Null=>b.append_null(),Value::Uuid(n)=>b.append_value(n.to_be_bytes())?,_=>return Err(mismatch())
         }}Arc::new(b.finish())}
+        t if t.is_nested()||t.is_map()=>return nested_bridge::array(t,values),
         t if sequence_element(t).is_some()=>{
             let child=sequence_element(t).unwrap();
             let child_field=Arc::new(field("item",child,true)?);
@@ -209,6 +223,7 @@ fn down<A:Array+'static>(a:&dyn Array)->Result<&A,ArrowError>{a.as_any().downcas
 fn value(a:&dyn Array,t:LogicalType,i:usize)->Result<Value,ArrowError>{
     use LogicalType::*;
     if a.is_null(i){return Ok(Value::Null);}
+    if t.is_nested()||t.is_map(){return nested_bridge::value(a,t,i);}
     // Decode dictionary coordinates without expanding an entire array or
     // introducing another Arrow compute dependency.
     if let DataType::Dictionary(keys,_)=a.data_type(){
@@ -290,6 +305,7 @@ fn value(a:&dyn Array,t:LogicalType,i:usize)->Result<Value,ArrowError>{
 fn payload_bytes(v:&Value)->usize{
     match v{
         Value::Text(s)=>s.len(),Value::Blob(b)=>b.len(),
+        Value::Nested(_,b)|Value::Map(_,_,b)=>b.len().saturating_mul(2),
         Value::TextList(v)=>v.iter().map(|x|x.as_ref().map_or(8,|s|s.len().saturating_add(8))).fold(0usize,usize::saturating_add),
         Value::BigIntList(v)=>v.len().saturating_mul(16),
         Value::UBigIntList(v)=>v.len().saturating_mul(16),
@@ -542,6 +558,24 @@ mod tests{
         let reader=ffi::import_stream(stream).unwrap();
         let batches=reader.collect::<Result<Vec<_>,_>>().unwrap();
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(),1);
+    }
+    #[test]
+    fn recursive_arrow_schema_roundtrip_through_ipc_and_native_catalog(){
+        use crate::nested::{NestedType as T,NestedValue as V,Field as NField};
+        let native=T::Struct(vec![NField{name:"label".into(),ty:T::Scalar(LogicalType::Varchar)},
+            NField{name:"items".into(),ty:T::List(Box::new(T::Scalar(LogicalType::Integer)))}]);
+        let ty=crate::nested::catalog_type(&native).unwrap();
+        let LogicalType::Nested(key)=ty else{panic!("nested type");};
+        let bytes:Arc<[u8]>=native.encode_value(&V::Struct(vec![V::Text("x".into()),V::Sequence(vec![V::Integer(3),V::Null])])).unwrap().into();
+        let schema=Arc::new(Schema::new(vec![field("v",ty,true).unwrap()]));
+        let expected=vec![Value::Nested(key,bytes),Value::Null];
+        let b=RecordBatch::try_new(schema.clone(),vec![array(ty,&expected).unwrap()]).unwrap();
+        let mut db=Database::default();
+        db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(b)],schema),ImportMode::Create).unwrap();
+        let mut stream=Vec::new();write_arrow_stream(&mut stream,db.arrow_table("main","t").unwrap()).unwrap();
+        db.import_arrow_stream("main","copy",stream.as_slice(),ImportMode::Create).unwrap();
+        assert_eq!(db.column_types("copy"),Some(&[ty][..]));
+        assert_eq!(rows(&mut db,"SELECT * FROM copy"),expected.into_iter().map(|v|vec![v]).collect::<Vec<_>>());
     }
     #[test]
     fn empty_table_stream_and_transaction_rollback(){

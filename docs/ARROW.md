@@ -8,7 +8,7 @@ not an alternate execution engine.
 
 - `arrow`: typed RecordBatch and RecordBatchReader import/export, Arrow IPC file and stream.
 - `arrow-ffi`: owned Arrow C Stream descriptors and upstream release callbacks.
-- `arrow-ipc-lz4`: optional LZ4 IPC compression with caller-supplied IpcWriteOptions.
+- `arrow-ipc-lz4` and `arrow-ipc-zstd`: optional IPC compression with caller-supplied IpcWriteOptions.
 - Default features remain empty.
 
 ## Rust access
@@ -50,11 +50,21 @@ by their keys; dictionaries are not automatically SQL ENUM declarations.
 Large UTF-8/binary/list and UTF-8/binary view imports normalize to native
 logical types. Unsupported types and nonrepresentable values fail explicitly.
 
+Recursive STRUCT, MAP, LIST, fixed-size ARRAY and nonempty TUPLE use
+native Arrow child arrays. Dense UNION exports reserve a separate outer
+NULL arm; sparse and dense external UNION imports retain selected members
+with supported schemas. Up to 127 native union members can be exported.
+ENUM exports include a string dictionary and bounded metadata for the full
+ordered native domain (including unused labels); unannotated dictionaries
+remain ordinary scalar imports. JSON uses the canonical arrow.json UTF-8
+extension. Nested scalar support follows the existing native nested codec.
+Arrow child nullability constraints normalize to native nullable children;
+map keys remain non-null and unique.
+
 ## Remaining obligations
 
-General recursive STRUCT/MAP/UNION and ENUM/JSON extension mapping,
 TIMETZ, BITSTRING, alternative time-zone metadata and time units, remaining
-Arrow encodings, ZSTD IPC, SQL Arrow registration/scan interfaces,
+Arrow encodings, SQL Arrow registration/scan interfaces,
 DuckDB-specific Arrow C API and language bindings, zero-copy-compatible
 physical lanes and cross-implementation conformance tests.
 IPC parsing uses arrow-rs; the adapter applies native resource bounds
@@ -63,4 +73,4 @@ The code is source-level implementation only until local build and tests
 are executed; no CI is triggered by these changes.
 
 Suggested local validation:
-`cargo test --features arrow,arrow-ffi,arrow-ipc-lz4 arrow`.
+`cargo test --features arrow,arrow-ffi,arrow-ipc-lz4,arrow-ipc-zstd arrow`.

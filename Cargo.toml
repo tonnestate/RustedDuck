@@ -14,6 +14,7 @@ explicit-simd = []
 arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-buffer", "dep:arrow-ipc"]
 arrow-ffi = ["arrow", "arrow-array/ffi"]
 arrow-ipc-lz4 = ["arrow", "arrow-ipc/lz4"]
+arrow-ipc-zstd = ["arrow", "arrow-ipc/zstd"]
 
 [dependencies]
 regex = "1"
