@@ -24,45 +24,53 @@ const MAX_RECURRING_RECODE_CELLS:usize=64*1024*1024;
 // CTE can shadow a recursive name; do not mistake its consumer for
 // a frontier reference. Bound traversal independently of row limits.
 pub(super) fn references(db:&Database,s:&Select,name:&str,depth:usize)->Result<usize,DatabaseError>{
-    if depth>16{return Err(error("recursive reference nesting limit"));}
-    fn query(db:&Database,source:&str,name:&str,depth:usize)->Result<usize,DatabaseError>{
-        references(db,&parse_subquery(db,source)?,name,depth+1)
+    references_with_types(&db.type_aliases,s,name,depth)
+}
+fn parse_reference_query(aliases:&BTreeMap<String,LogicalType>,source:&str)->Result<Select,DatabaseError>{
+    match sql::parse_with_types(source,aliases).map_err(DatabaseError::Sql)?{
+        sql::Statement::Select(q)=>Ok(q),_=>Err(error("subquery requires SELECT")),
     }
-    fn scalar(db:&Database,e:&sql::Scalar,name:&str,depth:usize)->Result<usize,DatabaseError>{
+}
+pub(super) fn references_with_types(aliases:&BTreeMap<String,LogicalType>,s:&Select,name:&str,depth:usize)->Result<usize,DatabaseError>{
+    if depth>16{return Err(error("recursive reference nesting limit"));}
+    fn query(aliases:&BTreeMap<String,LogicalType>,source:&str,name:&str,depth:usize)->Result<usize,DatabaseError>{
+        references_with_types(aliases,&parse_reference_query(aliases,source)?,name,depth+1)
+    }
+    fn scalar(aliases:&BTreeMap<String,LogicalType>,e:&sql::Scalar,name:&str,depth:usize)->Result<usize,DatabaseError>{
         use sql::Scalar::*;
         use crate::blob::Function as F;
         Ok(match e{
             BinaryCall(f,args) if matches!(f,F::SubqueryScalar|F::SubqueryExists|F::SubqueryQuantified(..))=>{
                 let Some(TextLiteral(source))=args.last()else{return Err(error("invalid recursive subquery source"));};
-                let mut count=query(db,source,name,depth)?;
+                let mut count=query(aliases,source,name,depth)?;
                 for arg in &args[..args.len()-1]{
-                    count=count.saturating_add(scalar(db,arg,name,depth)?);
+                    count=count.saturating_add(scalar(aliases,arg,name,depth)?);
                 }
                 count
             }
             BinaryCall(_,args)|ListCall(_,args)|TemporalCall(_,args)=>{
                 let mut count=0usize;
-                for arg in args{count=count.saturating_add(scalar(db,arg,name,depth)?);}
+                for arg in args{count=count.saturating_add(scalar(aliases,arg,name,depth)?);}
                 count
             }
-            Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>scalar(db,a,name,depth)?,
-            Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>scalar(db,a,name,depth)?
-                .saturating_add(scalar(db,b,name,depth)?),
+            Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>scalar(aliases,a,name,depth)?,
+            Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>scalar(aliases,a,name,depth)?
+                .saturating_add(scalar(aliases,b,name,depth)?),
             _=>0,
         })
     }
-    fn condition(db:&Database,c:&sql::Condition,name:&str,depth:usize)->Result<usize,DatabaseError>{
+    fn condition(aliases:&BTreeMap<String,LogicalType>,c:&sql::Condition,name:&str,depth:usize)->Result<usize,DatabaseError>{
         use sql::Condition::*;
         Ok(match c{
-            SubqueryExists(source)|SubqueryCompare(_,_,_,source)=>query(db,source,name,depth)?,
-            And(a,b)|Or(a,b)=>condition(db,a,name,depth)?.saturating_add(condition(db,b,name,depth)?),
-            Not(a)=>condition(db,a,name,depth)?,
+            SubqueryExists(source)|SubqueryCompare(_,_,_,source)=>query(aliases,source,name,depth)?,
+            And(a,b)|Or(a,b)=>condition(aliases,a,name,depth)?.saturating_add(condition(aliases,b,name,depth)?),
+            Not(a)=>condition(aliases,a,name,depth)?,
             _=>0,
         })
     }
-    fn item(db:&Database,i:&Item,name:&str,depth:usize)->Result<usize,DatabaseError>{
+    fn item(aliases:&BTreeMap<String,LogicalType>,i:&Item,name:&str,depth:usize)->Result<usize,DatabaseError>{
         match i{
-            Item::Expression(e)|Item::AggregateExpression(_,e)=>scalar(db,e,name,depth),
+            Item::Expression(e)|Item::AggregateExpression(_,e)=>scalar(aliases,e,name,depth),
             _=>Ok(0),
         }
     }
@@ -70,7 +78,7 @@ pub(super) fn references(db:&Database,s:&Select,name:&str,depth:usize)->Result<u
     let mut shadowed=false;
     for c in &s.ctes{
         if !shadowed&&!(c.recursive&&c.name==name){
-            count=count.saturating_add(references(db,&c.source,name,depth+1)?);
+            count=count.saturating_add(references_with_types(aliases,&c.source,name,depth+1)?);
         }
         if c.name==name{shadowed=true;}
     }
@@ -78,26 +86,26 @@ pub(super) fn references(db:&Database,s:&Select,name:&str,depth:usize)->Result<u
     for r in &s.relations{
         count=count.saturating_add(usize::from(r.table==name));
         count=count.saturating_add(r.ppr_source.as_ref().map_or(0,|p|[&p.nodes,&p.edges,&p.seeds].iter().filter(|n|n.as_str()==name).count()));
-        if let Some(unnest)=&r.unnest_source{count=count.saturating_add(scalar(db,&unnest.input,name,depth)?);}
+        if let Some(unnest)=&r.unnest_source{count=count.saturating_add(scalar(aliases,&unnest.input,name,depth)?);}
         if let Some(derived)=&r.derived{
-            let q=parse_subquery(db,&derived.query)?;
-            count=count.saturating_add(references(db,&q,name,depth+1)?);
+            let q=parse_reference_query(aliases,&derived.query)?;
+            count=count.saturating_add(references_with_types(aliases,&q,name,depth+1)?);
         }
     }
-    for i in &s.items{count=count.saturating_add(item(db,i,name,depth)?);}
-    for (_,e) in &s.join_predicates{count=count.saturating_add(scalar(db,e,name,depth)?);}
+    for i in &s.items{count=count.saturating_add(item(aliases,i,name,depth)?);}
+    for (_,e) in &s.join_predicates{count=count.saturating_add(scalar(aliases,e,name,depth)?);}
     for (_,a,_,b) in &s.join_expressions{
-        count=count.saturating_add(scalar(db,a,name,depth)?).saturating_add(scalar(db,b,name,depth)?);
+        count=count.saturating_add(scalar(aliases,a,name,depth)?).saturating_add(scalar(aliases,b,name,depth)?);
     }
     for c in [s.filter.as_ref(),s.qualify.as_ref()].into_iter().flatten(){
-        count=count.saturating_add(condition(db,c,name,depth)?);
+        count=count.saturating_add(condition(aliases,c,name,depth)?);
     }
     if let Some(h)=&s.having{
-        count=count.saturating_add(condition(db,&h.predicate,name,depth)?);
-        for (_,i,_) in &h.aggregates{count=count.saturating_add(item(db,i,name,depth)?);}
+        count=count.saturating_add(condition(aliases,&h.predicate,name,depth)?);
+        for (_,i,_) in &h.aggregates{count=count.saturating_add(item(aliases,i,name,depth)?);}
     }
     for (_,rhs) in &s.set_ops{
-        count=count.saturating_add(references(db,rhs,name,depth+1)?);
+        count=count.saturating_add(references_with_types(aliases,rhs,name,depth+1)?);
     }
     Ok(count)
 }
@@ -106,7 +114,7 @@ type Row=Vec<Value>;
 // The anchor fixes the public type. An admitted recursive input must
 // have a lossless embedding into that domain. Do not silently round
 // exact coordinates or narrow the declared candidate domain.
-fn check_recursive_domains(anchor:&[LogicalType],candidate:&[LogicalType])->Result<(),DatabaseError>{
+pub(super) fn check_recursive_domains(anchor:&[LogicalType],candidate:&[LogicalType])->Result<(),DatabaseError>{
     if anchor.len()!=candidate.len(){return Err(error("recursive term width mismatch"));}
     for (&a,&b) in anchor.iter().zip(candidate){
         if a==b{continue;}
