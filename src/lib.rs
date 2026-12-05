@@ -29,6 +29,8 @@ pub mod gf3;
 pub mod join;
 pub mod optimizer;
 pub mod database;
+#[allow(unsafe_code)]
+pub mod bindings;
 pub mod version;
 mod sql;
 mod forest;
