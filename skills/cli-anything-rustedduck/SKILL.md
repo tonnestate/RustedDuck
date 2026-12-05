@@ -128,6 +128,18 @@ The example commit and key are illustrative. Direction is `outgoing`, `incoming`
 
 The relationship itself is an ordinary versioned database object. Changed or refuted endpoint revisions make its old declaration inactive. Historical snapshots remain queryable. Declare a new relationship against current revisions rather than silently retargeting the old one. Association labels are caller-defined; even a label such as "supports" does not establish logical implication. Retrieval is deterministic graph traversal, not embedding similarity or autonomous inference.
 
+## Search-to-context compilation
+
+Use `search_knowledge` for metadata-first lexical retrieval. Optional graph expansion uses declared association paths from a supplied seed or the best lexical hit. Use `compile_search_context` to combine the same retrieval with exact cognitive planning in one read-only operation:
+
+```json
+{"op":"compile_search_context","at":"1","text":"project evidence","matching":"any","limit":"20","profile":"small-worker","candidates":[],"budget":{"expanded_payload_bytes":"8192"}}
+```
+
+The example commit and budget are illustrative. Supply explicit critical candidates with exact revision pins, criticality and relevance using the same structure as `plan_cognitive_context`. An explicit classification always overrides search defaults, even when the object is absent from the lexical results. C0/C1 are mandatory or compilation fails. Ordinary lexical hits default to C2, graph-only hits to C3; these are prioritization rules, not assertions of truth. Optional `known` contains cached content digests.
+
+The response contains the selected context manifest, payloads, candidate dispositions, and a nested retrieval receipt with original ranked results and graph path handles. Folded results remain recoverable through their exact revision and snapshot. Retrieval paths are source references, not a guarantee that every relation payload was selected into working context. Search path allocation and receipt sizes are bounded independently of payload transfer. The operation never modifies the database.
+
 ## Error handling
 
 For `stale_head`, reread the head and reconcile the change before issuing another write. For `stale_revision`, recover current evidence rather than rewriting the original claim. For `review_required`, resolve missing or stale premises. Do not automatically retry `publication_uncertain`, `poisoned` or `storage_error`: close the process, reopen the store and inspect the committed state first.
