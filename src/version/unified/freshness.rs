@@ -2,7 +2,7 @@
 //! requests review; it does not refute historical observations or prove that
 //! their query results changed. No stored SQL executes during an audit.
 use super::*;
-use crate::database::storage::{PairedBlockCache,PairedBlockPins};
+use crate::database::storage::{PairedBlockCache,PairedBlockPins,PairedLaneMemo};
 use crate::version::protocol::{decode_sql_observation,encode_sql_observation};
 
 const PREFIX:&str="sql-observation:";
@@ -43,6 +43,7 @@ pub struct SqlFreshnessReport{
     pub checked_column_scopes:usize,
     pub hashed_lane_blocks:usize,
     pub reused_lane_blocks:usize,
+    pub warm_lane_blocks:usize,
 }
 #[derive(Clone,Debug)]
 pub struct SqlObservationCheck{
@@ -85,6 +86,9 @@ impl<'a> TableDigestCache<'a>{
     fn new(db:&'a Database,max:u64)->Self{
         Self{values:BTreeMap::new(),max,used:0,block_cache:PairedBlockCache::new(db),
             block_values:BTreeMap::new(),retained_block_bytes:0}
+    }
+    fn with_warm(db:&'a Database,max:u64,warm:&'a PairedLaneMemo)->Self{
+        let mut cache=Self::new(db,max);cache.block_cache=PairedBlockCache::with_warm(db,warm);cache
     }
     fn get_blocks(&mut self,name:&str,columns:&BTreeSet<String>)->Result<Option<Arc<PairedBlockPins>>>{
         let key=(name.to_owned(),columns.clone());
@@ -137,14 +141,14 @@ pub(super) fn observation_tables(db:&Database,sql:&str,l:UnifiedLimits)
     Ok((Some(tables),None,None))
 }
 pub(super) fn audit(db:&Database,store:&VersionStore,revision:UnifiedRevision,at:CommitId,
-    max_entries:usize,l:UnifiedLimits)->Result<SqlFreshnessReport>{
+    max_entries:usize,l:UnifiedLimits,warm:&PairedLaneMemo)->Result<(SqlFreshnessReport,PairedLaneMemo)>{
     let limits=l.batch.json.context.knowledge;
     let snapshot=store.get_commit(at).map_err(MemoryJsonError::Version)?.snapshot();
     let review=store.audit_knowledge(at,limits).map_err(MemoryJsonError::Knowledge)?;
     let sql_snapshot=db.paired_snapshot_digest(l.max_sql_file_bytes)?;
     let mut observations=Vec::new();let mut seeds=BTreeSet::new();
     let mut scanned_observation_bytes=0usize;
-    let mut table_cache=TableDigestCache::new(db,l.max_sql_file_bytes);
+    let mut table_cache=TableDigestCache::with_warm(db,l.max_sql_file_bytes,warm);
     let max_entries=max_entries.min(limits.max_objects);
     let mut diagnostic_bytes=0usize;
     for (key,id) in snapshot.iter(){
@@ -223,12 +227,14 @@ pub(super) fn audit(db:&Database,store:&VersionStore,revision:UnifiedRevision,at
         let review_state=review.states.get(&key).copied().unwrap_or(ReviewState::Missing);
         SqlAffectedObject{key,review_state}
     }).collect();
-    Ok(SqlFreshnessReport{revision,knowledge_commit:at,sql_snapshot,observations,affected,scanned_observation_bytes,
+    let report=SqlFreshnessReport{revision,knowledge_commit:at,sql_snapshot,observations,affected,scanned_observation_bytes,
         checked_tables:table_cache.values.keys().map(|(name,_)|name)
             .chain(table_cache.block_values.keys().map(|(name,_)|name)).collect::<BTreeSet<_>>().len(),
         hashed_table_bytes:table_cache.used+table_cache.block_cache.bytes,
         checked_column_scopes:table_cache.values.keys().filter(|(_,columns)|columns.is_some()).count()+table_cache.block_values.len(),
-        hashed_lane_blocks:table_cache.block_cache.lane_blocks,reused_lane_blocks:table_cache.block_cache.reused_lane_blocks})
+        hashed_lane_blocks:table_cache.block_cache.lane_blocks,reused_lane_blocks:table_cache.block_cache.reused_lane_blocks,
+        warm_lane_blocks:table_cache.block_cache.warm_lane_blocks};
+    Ok((report,table_cache.block_cache.into_memo()))
 }
 
 
@@ -337,9 +343,18 @@ impl UnifiedDatabase{
     /// Diagnose freshness against the current relational snapshot and
     /// an explicit historical knowledge commit, without mutating either.
     pub fn audit_sql_freshness(&self,at:CommitId,max_entries:usize)->Result<SqlFreshnessReport>{
-        let revision=self.revision()?;
         let (db,store)=self.read_pair()?;
-        audit(&db,&store,revision,at,max_entries,self.limits)
+        self.audit_verified_pair(&db,&store,at,max_entries)
+    }
+    /// Called only on a freshly verified authoritative pair. Never accept
+    /// a caller-owned Database or a staged mutation as a warm-cache source.
+    pub(super) fn audit_verified_pair(&self,db:&Database,store:&VersionStore,at:CommitId,max_entries:usize)
+        ->Result<SqlFreshnessReport>{
+        let revision=self.revision()?;
+        let mut warm=self.lane_memo.lock().unwrap_or_else(|e|e.into_inner());
+        let (report,next)=audit(db,store,revision,at,max_entries,self.limits,&warm)?;
+        *warm=next;
+        Ok(report)
     }
     /// Recheck a particular observation only with caller-supplied SQL
     /// identical to its recorded query. Stored text is never dispatched
