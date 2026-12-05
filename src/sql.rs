@@ -1,12 +1,13 @@
 //! Restricted native SQL syntax. Every statement is fully parsed before
-//! execution. Identifiers are unquoted ASCII, folded to lowercase.
+//! execution. Identifiers use the bounded ASCII catalog alphabet and ASCII case folding.
+//! Double-quoted identifiers are distinguished from SQL keywords.
 use crate::predicate::Compare;
 use crate::expression::Arithmetic;
 use crate::types::LogicalType;
 use crate::wide::Integer;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
-enum Token { Word(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, JsonArrow(bool), BitOp(crate::list::Function), L, R, LB, RB, Comma, Dot, Star, Slash, IntSlash, Percent, Power, Semi, Colon, Op(Compare) }
+enum Token { Word(String), QuotedIdent(String), Text(String), Int(u128), Real(String), Plus, Minus, Concat, JsonArrow(bool), BitOp(crate::list::Function), L, R, LB, RB, Comma, Dot, Star, Slash, IntSlash, Percent, Power, Semi, Colon, Op(Compare) }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub(crate) struct Name {pub qualifier:Option<String>,pub column:String}
 #[derive(Clone)]
@@ -404,6 +405,25 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
                 if real{Token::Real(sql[start..i].to_owned())}
                 else{Token::Int(sql[start..i].parse().map_err(|_|"integer literal out of range")?)}
             }
+            b'"'=>{
+                let mut value=Vec::new();
+                loop{
+                    let Some(&c)=b.get(i)else{return Err("unterminated quoted identifier".into());};
+                    i+=1;
+                    if c==b'"'{
+                        if b.get(i)==Some(&b'"'){value.push(c);i+=1;}
+                        else{break;}
+                    }else{value.push(c);}
+                }
+                // The current durable catalog and SQL journal use the same
+                // bounded identifier alphabet. Do not admit names they
+                // cannot store or safely replay.
+                if value.is_empty()||value.len()>255||
+                    !value.iter().enumerate().all(|(j,c)|*c==b'_'||c.is_ascii_alphabetic()||(j>0&&c.is_ascii_digit())){
+                    return Err("quoted identifier outside supported catalog alphabet".into());
+                }
+                Token::QuotedIdent(String::from_utf8(value).map_err(|_|"invalid identifier UTF-8")?.to_ascii_lowercase())
+            }
             b'\''=>{
                 let mut value=Vec::new();
                 loop{
@@ -459,7 +479,7 @@ pub(crate) const MAX_CHECK_BYTES:usize=4096;
 // that could escape the expression grammar during recovery.
 fn render_tokens(tokens:&[Token])->String{
     tokens.iter().map(|t|match t{
-        Token::Word(w)=>w.clone(),Token::Text(s)=>format!("'{}'",s.replace('\'',"''")),
+        Token::Word(w)=>w.clone(),Token::QuotedIdent(w)=>format!("\"{w}\""),Token::Text(s)=>format!("'{}'",s.replace('\'',"''")),
         Token::Int(n)=>n.to_string(),Token::Real(n)=>n.clone(),
         Token::Plus=>"+".into(),Token::Minus=>"-".into(),Token::Concat=>"||".into(),Token::JsonArrow(text)=>if *text{"->>".into()}else{"->".into()},Token::BitOp(f)=>f.name().into(),Token::LB=>"[".into(),Token::RB=>"]".into(),Token::L=>"(".into(),Token::R=>")".into(),
         Token::Comma=>",".into(),Token::Dot=>".".into(),Token::Star=>"*".into(),Token::Slash=>"/".into(),Token::IntSlash=>"//".into(),Token::Percent=>"%".into(),Token::Power=>"^".into(),Token::Semi=>";".into(),Token::Colon=>":".into(),
@@ -505,7 +525,7 @@ impl Parser<'_> {
         if self.eat(w){Ok(())}else{Err(format!("expected {w} at token {}",self.at))}
     }
     fn ident(&mut self)->Result<String,String>{
-        match self.next(){Some(Token::Word(w))=>Ok(w),_=>Err("expected identifier".into())}
+        match self.next(){Some(Token::Word(w)|Token::QuotedIdent(w))=>Ok(w),_=>Err("expected identifier".into())}
     }
     fn name(&mut self)->Result<Name,String>{
         let first=self.ident()?;
@@ -1409,7 +1429,7 @@ impl Parser<'_> {
             let Scalar::TextLiteral(query)=self.subquery_source()?else{return Err("invalid derived query".into());};
             // Explicit aliases are supported with or without AS.
             let alias=if self.eat("as"){self.ident()?}
-                else if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"where"|"join"|"inner"|"left"|"right"|"full"|"semi"|"anti"|"cross"|"asof"|"positional"|"natural"|"using"|"group"|"window"|"qualify"|"order"|"limit"|"offset"|"union"|"intersect"|"except"|"on")){self.ident()?}
+                else if matches!(self.peek(),Some(Token::QuotedIdent(_))) || matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"where"|"join"|"inner"|"left"|"right"|"full"|"semi"|"anti"|"cross"|"asof"|"positional"|"natural"|"using"|"group"|"window"|"qualify"|"order"|"limit"|"offset"|"union"|"intersect"|"except"|"on")){self.ident()?}
                 else{".derived".into()};
             let columns=if self.take(Token::L){
                 let mut names=vec![self.ident()?];
@@ -1511,7 +1531,7 @@ impl Parser<'_> {
             let name=self.ident()?;(format!("recurring.{name}"),name)
         }else{(first.clone(),first)};
         let alias=if self.eat("as"){self.ident()?}
-            else if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),
+            else if matches!(self.peek(),Some(Token::QuotedIdent(_))) || matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),
                 "where"|"join"|"inner"|"left"|"right"|"full"|"outer"|"semi"|"anti"|"cross"|"asof"|
                 "positional"|"natural"|"using"|"on"|"group"|"having"|"window"|"qualify"|"order"|"limit"|"offset"|
                 "union"|"intersect"|"except"|"fetch"|"sample"|"tablesample"|"pivot"|"unpivot"|"with"|"returning"
@@ -1670,7 +1690,7 @@ impl Parser<'_> {
         Ok(Some(Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(spec),args))))
     }
     fn window_definition(&mut self)->Result<(Option<String>,WindowSpec,Vec<Scalar>),String>{
-        let parent=if matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"partition"|"order"|"rows"|"range"|"groups"|"exclude")){
+        let parent=if matches!(self.peek(),Some(Token::QuotedIdent(_))) || matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),"partition"|"order"|"rows"|"range"|"groups"|"exclude")){
             Some(self.ident()?)
         }else{None};
         let mut args=Vec::new();
@@ -1782,7 +1802,7 @@ impl Parser<'_> {
         // Simple named-column pattern projections use the same binder
         // as WHERE. Leave every other scalar expression untouched.
         let saved=self.at;
-        if matches!(self.peek(),Some(Token::Word(_))){
+        if matches!(self.peek(),Some(Token::Word(_)|Token::QuotedIdent(_))){
             if let Ok(name)=self.name(){
                 if let Ok(Some(spec))=self.pattern_after(name){
                     // Preserve the dictionary fast path for a standalone
@@ -1915,7 +1935,7 @@ impl Parser<'_> {
         // Ordinary literals, including NULL/TRUE/FALSE, keep their
         // original grammar. General column predicates still require
         // a dedicated binder and are not lowered as literals.
-        if matches!(self.peek(),Some(Token::Word(_)))&&self.tokens.get(self.at+1)==Some(&Token::Dot){
+        if matches!(self.peek(),Some(Token::Word(_)|Token::QuotedIdent(_)))&&self.tokens.get(self.at+1)==Some(&Token::Dot){
             return Ok(Condition::ColumnCompare(n,op,self.name()?));
         }
         self.comparison_literal(n,op)
@@ -4451,5 +4471,43 @@ mod sql_comment_compatibility_tests{
         assert!(db.execute("DELETE FROM comment_test /* unclosed").is_err());
         let ResultSet::Rows{rows,..}=db.execute("SELECT id FROM comment_test ORDER BY id").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(1)],vec![Value::Integer(2)]]);
+    }
+}
+
+
+#[cfg(test)]
+mod quoted_identifier_compatibility_tests{
+    use super::{lex,render_tokens,Token};
+    use crate::database::{Database,ResultSet,Value};
+
+    #[test]
+    fn quoted_identifiers_do_not_become_keywords_or_literals(){
+        let tokens=lex(r#"SELECT "NULL", "Select", 'select' FROM "T";"#).unwrap();
+        assert_eq!(tokens[1],Token::QuotedIdent("null".into()));
+        assert_eq!(tokens[3],Token::QuotedIdent("select".into()));
+        assert_eq!(tokens[5],Token::Text("select".into()));
+        assert_eq!(lex(&render_tokens(&tokens)).unwrap(),tokens);
+        for bad in [r#""""#,r#""a b""#,r#""a""b""#,"\"unclosed",r#""9a""#]{
+            assert!(lex(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn quoted_catalog_names_case_fold_and_reserved_columns_bind(){
+        let mut db=Database::default();
+        db.execute(r#"CREATE TABLE "QuotedTable" ("NULL" BIGINT, "Select" BIGINT)"#).unwrap();
+        db.execute(r#"INSERT INTO quotedtable ("null","select") VALUES (4,7)"#).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute(r#"SELECT "Q"."NULL", "Q"."Select" FROM "QUOTEDTABLE" "Q" WHERE "Q"."Select"=7"#).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(4),Value::Integer(7)]]);
+        assert!(db.execute(r#"CREATE TABLE "quotedtable" (x BIGINT)"#).is_err());
+    }
+
+    #[test]
+    fn quoted_subquery_identifiers_survive_canonical_capture(){
+        let mut db=Database::default();
+        db.execute(r#"CREATE TABLE "T" ("ID" BIGINT)"#).unwrap();
+        db.execute("INSERT INTO t VALUES (8)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute(r#"SELECT "Q"."ID" FROM (SELECT "ID" FROM "T") "Q""#).unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(8)]]);
     }
 }
