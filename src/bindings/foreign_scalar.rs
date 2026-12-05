@@ -6,12 +6,15 @@ use std::{cell::RefCell,collections::BTreeMap,sync::{Arc,Mutex,OnceLock}};
 
 pub(crate) type ScalarCallback=dyn Fn(&[LogicalType],&[Vec<Value>])->Result<Vec<Value>,String>+Send+Sync;
 #[derive(Clone)]
+pub(crate) struct ScalarArgument{pub(crate) ty:LogicalType,pub(crate) folded:Option<Result<Value,String>>}
+pub(crate) type ScalarPrepare=dyn Fn(u64,&[ScalarArgument])->Result<Arc<ScalarCallback>,String>+Send+Sync;
+#[derive(Clone)]
 pub(crate) struct ScalarSpec{
     pub(crate) name:String,
     pub(crate) parameters:Vec<LogicalType>,
     pub(crate) varargs:Option<LogicalType>,
     pub(crate) result:LogicalType,
-    pub(crate) call:Arc<ScalarCallback>,
+    pub(crate) prepare:Arc<ScalarPrepare>,
 }
 impl ScalarSpec{
     pub(crate) fn accepts(&self,n:usize)->bool{
@@ -59,13 +62,13 @@ impl ScalarRegistry{
         }
         *guard=next;Ok(())
     }
-    pub(crate) fn enter(&self)->Result<ScalarScope,String>{
+    pub(crate) fn enter(&self,connection_id:u64)->Result<ScalarScope,String>{
         let snapshot=self.functions.lock().map_err(|_|"foreign scalar registry poisoned")?.clone();
-        ACTIVE.with(|s|s.borrow_mut().push(Frame{snapshot,used:false}));
+        ACTIVE.with(|s|s.borrow_mut().push(Frame{snapshot,used:false,connection_id}));
         Ok(ScalarScope{_not_send:std::marker::PhantomData})
     }
 }
-struct Frame{snapshot:Overloads,used:bool}
+struct Frame{snapshot:Overloads,used:bool,connection_id:u64}
 thread_local!{static ACTIVE:RefCell<Vec<Frame>>=const{RefCell::new(Vec::new())};}
 pub(crate) struct ScalarScope{_not_send:std::marker::PhantomData<std::rc::Rc<()>>}
 impl ScalarScope{
@@ -82,6 +85,7 @@ pub(crate) fn parse_name(name:&str)->Option<&'static str>{
         f.used=true;Some(name)
     })
 }
+pub(crate) fn connection_id()->Option<u64>{ACTIVE.with(|s|s.borrow().last().map(|f|f.connection_id))}
 pub(crate) fn candidates(name:&str,n:usize)->Vec<Arc<ScalarSpec>>{
     ACTIVE.with(|s|s.borrow().last().and_then(|f|f.snapshot.get(name))
         .map_or_else(Vec::new,|v|v.iter().filter(|f|f.accepts(n)).cloned().collect()))
