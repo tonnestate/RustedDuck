@@ -42,9 +42,11 @@ fn boundary(f:impl FnOnce()->Outcome<i32>)->i32{
 mod prepared;
 mod metadata;
 mod catalog;
+mod extension;
 pub use prepared::*;
 pub use metadata::*;
 pub use catalog::*;
+pub use extension::*;
 enum Slot{
     Database(MvccDatabase),
     Connection(Arc<Mutex<SqlConnection>>),
