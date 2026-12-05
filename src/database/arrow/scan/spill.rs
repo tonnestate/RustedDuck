@@ -72,6 +72,67 @@ fn decode(batch:&RecordBatch,types:&[T],i:usize)->Result<Vec<Value>,DatabaseErro
         })
     }).collect()
 }
+/// A bounded replayable sequence of tiles. The last tile stays in
+/// memory; earlier tiles are private IPC files. Unlike a sorted run,
+/// a tile may be read repeatedly, in any order, by a join operator.
+pub(super) struct TileStore{
+    schema:SchemaRef,types:Vec<T>,rows:Vec<Vec<Value>>,bytes:usize,row_cap:usize,
+    dir:Option<Directory>,files:usize,disk_bytes:usize,total_rows:usize,
+}
+impl TileStore{
+    pub(super) fn new(schema:SchemaRef,types:Vec<T>,row_cap:usize)->Self{
+        Self{schema,types,rows:Vec::new(),bytes:0,row_cap:row_cap.max(1),dir:None,files:0,disk_bytes:0,total_rows:0}
+    }
+    pub(super) fn push(&mut self,row:Vec<Value>)->Result<(),DatabaseError>{
+        if row.len()!=self.types.len(){return Err(error("Arrow tile width mismatch"));}
+        let size=charge(&row);
+        if size>MAX_BATCH_BYTES/8{return Err(error("Arrow tile row byte limit"));}
+        if !self.rows.is_empty()&&(self.rows.len()>=self.row_cap||self.bytes.saturating_add(size)>RUN_BYTES){self.flush()?;}
+        self.bytes=self.bytes.saturating_add(size);self.rows.push(row);
+        self.total_rows=self.total_rows.checked_add(1).ok_or_else(||error("Arrow tile row count overflow"))?;
+        Ok(())
+    }
+    fn flush(&mut self)->Result<(),DatabaseError>{
+        if self.rows.is_empty(){return Ok(());}
+        if self.files>=65_536{return Err(error("Arrow replay tile file limit"));}
+        if self.dir.is_none(){self.dir=Some(Directory::new()?);}
+        let path=self.dir.as_ref().expect("tile directory").path(self.files);
+        let mut options=OpenOptions::new();options.write(true).create_new(true);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
+        let file=options.open(path).map_err(io_error)?;
+        let mut quota=QuotaWriter{inner:BufWriter::new(file),written:0,limit:MAX_SPILL_BYTES.saturating_sub(self.disk_bytes)};
+        let schema=spill_schema(self.schema.as_ref());
+        {
+            let mut writer=arrow_ipc::writer::StreamWriter::try_new(&mut quota,schema.as_ref()).map_err(arrow_error)?;
+            for rows in self.rows.chunks(crate::query::BLOCK_ROWS){
+                let batch=encode(rows,self.schema.clone(),&self.types,schema.clone())?;
+                writer.write(&batch).map_err(arrow_error)?;
+            }
+            writer.finish().map_err(arrow_error)?;
+        }
+        quota.flush().map_err(io_error)?;
+        self.disk_bytes=self.disk_bytes.saturating_add(quota.written);
+        self.files+=1;self.rows.clear();self.bytes=0;Ok(())
+    }
+    pub(super) fn tiles(&self)->usize{self.files+usize::from(!self.rows.is_empty())}
+    pub(super) fn rows(&self)->usize{self.total_rows}
+    pub(super) fn memory_bytes(&self)->usize{self.bytes}
+    pub(super) fn read(&self,i:usize)->Result<Vec<Vec<Value>>,DatabaseError>{
+        if i==self.files&&!self.rows.is_empty(){return Ok(self.rows.clone());}
+        if i>=self.files{return Err(error("Arrow replay tile index out of range"));}
+        let file=File::open(self.dir.as_ref().expect("tile directory").path(i)).map_err(io_error)?;
+        let schema=spill_schema(self.schema.as_ref());
+        let reader=arrow_ipc::reader::StreamReader::try_new(file,None).map_err(arrow_error)?;
+        if reader.schema().as_ref()!=schema.as_ref(){return Err(error("Arrow replay tile schema mismatch"));}
+        let mut run=Run{reader,batch:None,at:0};let mut rows=Vec::new();let mut bytes=0usize;
+        while let Some(row)=run.next_row(&self.types,schema.as_ref())?{
+            bytes=bytes.saturating_add(charge(&row));
+            if rows.len()>=self.row_cap||bytes>MAX_BATCH_BYTES/4{return Err(error("Arrow replay tile resource limit"));}
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+}
 pub(super) enum SortResult{Memory(Vec<Vec<Value>>),Disk(SpillMerge)}
 pub(super) struct SpillBuilder{
     schema:SchemaRef,types:Vec<T>,keys:Arc<Vec<SortKey>>,rows:Vec<Vec<Value>>,bytes:usize,
@@ -200,6 +261,19 @@ impl SpillMerge{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn replay_tiles_can_be_read_multiple_times_and_remove_files(){
+        let types=vec![T::BigInt];let schema=arrow_schema(&["x".into()],&types,&[true]).unwrap();
+        let mut tiles=TileStore::new(schema,types,2);
+        for n in 0..7{tiles.push(vec![Value::Integer(n)]).unwrap();}
+        assert_eq!(tiles.tiles(),4);assert_eq!(tiles.rows(),7);
+        let path=tiles.dir.as_ref().unwrap().0.clone();
+        let expected=vec![vec![Value::Integer(2)],vec![Value::Integer(3)]];
+        assert_eq!(tiles.read(1).unwrap(),expected);
+        assert_eq!(tiles.read(3).unwrap(),vec![vec![Value::Integer(6)]]);
+        assert_eq!(tiles.read(1).unwrap(),expected);
+        drop(tiles);assert!(!path.exists());
+    }
     #[test]
     fn spill_merge_preserves_nulls_count_variants_and_cleans_directory(){
         let types=vec![T::BigInt,T::BigInt];let schema=arrow_schema(&["x".into(),"n".into()],&types,&[true,true]).unwrap();
