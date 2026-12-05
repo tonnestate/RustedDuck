@@ -97,12 +97,14 @@ pub struct MvccDatabase{
 // Appenders reserve the table against DDL, not existing rows.
 #[derive(Default)]
 struct WriteReservation{
+    base:u64,
     tables:BTreeSet<String>,schemas:BTreeSet<String>,
     rows:BTreeMap<String,BTreeSet<u64>>,type_ddl:bool,
 }
 impl WriteReservation{
     fn from_transaction(tx:&Transaction)->Self{
         Self{
+            base:tx.base,
             tables:tx.schema_writes.iter().chain(tx.writes.keys()).cloned().collect(),
             schemas:tx.schema_writes.clone(),
             rows:tx.writes.iter().filter_map(|(name,change)|{
@@ -114,6 +116,7 @@ impl WriteReservation{
     }
     fn empty(&self)->bool{!self.type_ddl&&self.tables.is_empty()}
     fn check(&self,other:&Self)->Result<(),DatabaseError>{
+        if self.empty()||other.empty(){return Ok(());}
         if self.type_ddl||other.type_ddl{
             return Err(error("transaction conflict: concurrent type catalog write"));
         }
@@ -180,20 +183,46 @@ impl MvccDatabase{
         match &mut state.backend{Backend::Memory(_)=>Err(error("no database file configured")),
             Backend::Durable(db)=>db.compact()}
     }
+    // Only revisions strictly newer than the oldest live snapshot can
+    // cause a conflict. In particular, dropped-table tombstones must
+    // survive while any snapshot predates the DROP, including readers
+    // that may become writers. No unbounded historical name registry.
+    fn reclaim(state:&mut State,registry:&BTreeMap<u64,WriteReservation>){
+        let horizon=registry.values().map(|r|r.base).min().unwrap_or(state.revision);
+        state.tables.retain(|_,rev|*rev>horizon);
+        state.schemas.retain(|_,rev|*rev>horizon);
+    }
+    /// Reclaim obsolete conflict history, without changing any pinned
+    /// SQL snapshot or touching persistent pages.
+    pub fn reclaim_history(&self)->Result<usize,DatabaseError>{
+        let mut state=self.lock()?;
+        state.backend.committed()?;
+        let registry=self.reservations.lock().map_err(|_|error("SQL MVCC write registry poisoned"))?;
+        let before=state.tables.len()+state.schemas.len();
+        Self::reclaim(&mut state,&registry);
+        Ok(before-state.tables.len()-state.schemas.len())
+    }
     fn start(&self,random:RandomState)->Result<Transaction,DatabaseError>{
         let id=self.next_tx.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1))
             .map_err(|_|error("SQL transaction identity overflow"))?;
         let (base,mut view,indices,lease)={
-            let state=self.lock()?;
+            let mut state=self.lock()?;
             let view=snapshot(state.backend.committed()?)?;
+            let mut registry=self.reservations.lock().map_err(|_|error("SQL MVCC write registry poisoned"))?;
+            Self::reclaim(&mut state,&registry);
             self.leases.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1))
                 .map_err(|_|error("SQL snapshot count overflow"))?;
+            registry.insert(id,WriteReservation{base:state.revision,..WriteReservation::default()});
             (state.revision,view,state.indices.clone(),SnapshotLease{
                 count:self.leases.clone(),id,registry:self.reservations.clone(),
             })
         };
         view.random_state=random;
-        view.begin()?;
+        // The entire view is already private and rollback discards it.
+        // Avoid cloning the complete catalog a second time just to pin
+        // CURRENT_TIMESTAMP. Transaction control never reaches this view.
+        let timestamp=super::wall_clock_micros().map_err(DatabaseError::Sql)?;
+        view.transaction=Some((BTreeMap::new(),BTreeMap::new(),timestamp));
         Ok(Transaction{base,view,indices,ids:self.ids.clone(),writes:BTreeMap::new(),
             schema_writes:BTreeSet::new(),type_ddl:false,failed:false,_lease:lease})
     }
@@ -304,6 +333,9 @@ impl MvccDatabase{
             for name in tx.writes.keys(){state.tables.insert(name.clone(),next);}
         }
         state.indices=indices;state.revision=next;
+        // Failure to obtain a poisoned maintenance registry must not
+        // turn an already durable commit into a reported failure.
+        if let Ok(registry)=self.reservations.lock(){Self::reclaim(&mut state,&registry);}
         Ok(())
     }
 }
@@ -662,6 +694,7 @@ mod tests{
             a.execute("CREATE TABLE t (x BIGINT, y BIGINT)").unwrap();
             a.execute("INSERT INTO t VALUES (1,0)").unwrap();
             a.execute("INSERT INTO t VALUES (2,0)").unwrap();
+            db.checkpoint().unwrap();
             a.begin().unwrap();b.begin().unwrap();
             a.execute("UPDATE t SET y=10 WHERE x=1").unwrap();
             b.execute("UPDATE t SET y=20 WHERE x=2").unwrap();
@@ -828,5 +861,32 @@ mod statement_conflict_tests{
         assert_eq!(handles.into_iter().map(|h|h.join().unwrap()).filter(|v|*v).count(),1);
         assert_eq!(db.active_snapshots(),0);
         assert!(db.reservations.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn old_reader_pins_catalog_tombstone_until_release(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(x BIGINT)").unwrap();
+        a.begin().unwrap();b.execute("DROP TABLE t").unwrap();
+        b.execute("CREATE TABLE t(x BIGINT)").unwrap();
+        db.reclaim_history().unwrap();
+        assert_eq!(count(&mut a,"t"),0);
+        assert!(a.execute("INSERT INTO t VALUES (1)").is_err());
+        a.rollback().unwrap();
+        db.reclaim_history().unwrap();
+        let state=db.lock().unwrap();
+        assert!(state.tables.is_empty());assert!(state.schemas.is_empty());
+    }
+    #[test]
+    fn repeated_drop_create_does_not_accumulate_catalog_history(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        for n in 0..32{
+            c.execute(&format!("CREATE TABLE t{n}(x BIGINT)")).unwrap();
+            c.execute(&format!("DROP TABLE t{n}")).unwrap();
+        }
+        assert_eq!(db.active_snapshots(),0);
+        db.reclaim_history().unwrap();
+        let state=db.lock().unwrap();
+        assert!(state.tables.is_empty());assert!(state.schemas.is_empty());
     }
 }
