@@ -10,6 +10,38 @@ fn statement(id:u64)->Outcome<Arc<Mutex<PreparedHandle>>>{
     let r=registry().lock().map_err(|_|poisoned())?;
     match r.slots.get(&id){Some(Slot::Statement(s))=>Ok(s.clone()),_=>Err(invalid())}
 }
+/// Capture a pending query independently of subsequent rebinds or
+/// destruction of the prepared statement. Execution still requires a
+/// live originating connection.
+pub(super) fn pending_snapshot(id:u64)->Outcome<(u64,PreparedSql,Vec<ParameterValue>)>{
+    let s=statement(id)?;let s=s.lock().map_err(|_|poisoned())?;
+    connection(s.connection)?;
+    let values=s.values.iter().cloned().collect::<Option<Vec<_>>>()
+        .ok_or_else(||argument("not all parameters are bound"))?;
+    Ok((s.connection,s.template.clone(),values))
+}
+pub(super) fn parameter_index(id:u64,name:&str)->Outcome<usize>{
+    let s=statement(id)?;let s=s.lock().map_err(|_|poisoned())?;
+    (0..s.template.parameter_count()).find(|&i|s.template.parameter_name(i).is_some_and(|n|n.eq_ignore_ascii_case(name)))
+        .map(|i|i+1).ok_or_else(||argument("unknown parameter name"))
+}
+pub(super) fn bound_parameter_type(id:u64,index:usize)->Outcome<Option<crate::types::LogicalType>>{
+    use crate::types::LogicalType as T;
+    let s=statement(id)?;let s=s.lock().map_err(|_|poisoned())?;
+    let value=s.values.get(index.checked_sub(1).ok_or_else(||argument("parameter index is one-based"))?)
+        .ok_or_else(||argument("parameter index out of range"))?;
+    Ok(match value{
+        None|Some(ParameterValue::Null)=>None,
+        Some(ParameterValue::Boolean(_))=>Some(T::Boolean),
+        Some(ParameterValue::Signed(n))=>Some(if i32::try_from(*n).is_ok(){T::Integer}else if i64::try_from(*n).is_ok(){T::BigInt}else{T::HugeInt}),
+        Some(ParameterValue::Unsigned(n))=>Some(if u64::try_from(*n).is_ok(){T::UBigInt}else{T::UHugeInt}),
+        Some(ParameterValue::Double(_))=>Some(T::Double),
+        Some(ParameterValue::Decimal(d))=>Some(T::Decimal(d.ty())),
+        Some(ParameterValue::Text(_))=>Some(T::Varchar),
+        Some(ParameterValue::TypedText(t,_))=>Some(*t),
+        Some(ParameterValue::Structured(p))=>Some(p.logical_type()),
+    })
+}
 #[no_mangle]
 pub unsafe extern "C" fn rd_prepare(connection_id:u64,sql:*const u8,len:usize,out:*mut u64)->i32{
     boundary(||{
