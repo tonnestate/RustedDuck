@@ -693,7 +693,7 @@ mod difference_tests{
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum CalendarCall{MakeDate,MakeTime,MakeTimestamp,MakeTimestampMs,MakeTimestampNs,LastDay,Epoch,EpochMs,EpochUs,EpochNs,Julian,DayName,MonthName,DynamicPart,DynamicTrunc,DynamicDiff,DynamicSub,ToInterval(Part),ToTimestamp,NormalizedInterval}
+pub(crate) enum CalendarCall{MakeDate,MakeTime,MakeTimestamp,MakeTimestampMs,MakeTimestampNs,LastDay,Epoch,EpochMs,EpochUs,EpochNs,Julian,DayName,MonthName,DynamicPart,DynamicTrunc,DynamicDiff,DynamicSub,ToInterval(Part),ToTimestamp,NormalizedInterval,TimeBucket}
 impl CalendarCall{
     pub(crate) fn parse(s:&str)->Option<Self>{
         use CalendarCall::*;
@@ -708,7 +708,7 @@ impl CalendarCall{
             "to_hours"=>ToInterval(Part::Hour),"to_minutes"=>ToInterval(Part::Minute),
             "to_seconds"=>ToInterval(Part::Second),"to_milliseconds"=>ToInterval(Part::Millisecond),
             "to_microseconds"=>ToInterval(Part::Microsecond),
-            "to_timestamp"=>ToTimestamp,"normalized_interval"=>NormalizedInterval,
+            "to_timestamp"=>ToTimestamp,"normalized_interval"=>NormalizedInterval,"time_bucket"=>TimeBucket,
             "last_day"=>LastDay,"epoch"=>Epoch,"epoch_ms"=>EpochMs,"epoch_us"=>EpochUs,"epoch_ns"=>EpochNs,
             _=>return None,
         })
@@ -726,11 +726,11 @@ impl CalendarCall{
                 Part::Week=>"to_weeks",Part::Day=>"to_days",Part::Hour=>"to_hours",Part::Minute=>"to_minutes",
                 Part::Second=>"to_seconds",Part::Millisecond=>"to_milliseconds",Part::Microsecond=>"to_microseconds",
                 _=>"unsupported_interval_unit",
-            },ToTimestamp=>"to_timestamp",NormalizedInterval=>"normalized_interval"}
+            },ToTimestamp=>"to_timestamp",NormalizedInterval=>"normalized_interval",TimeBucket=>"time_bucket"}
     }
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         use CalendarCall::*;
-        match self{MakeDate|MakeTime|DynamicDiff|DynamicSub=>n==3,DynamicPart|DynamicTrunc=>n==2,MakeTimestamp=>n==1||n==6,_=>n==1}
+        match self{MakeDate|MakeTime|DynamicDiff|DynamicSub=>n==3,DynamicPart|DynamicTrunc=>n==2,TimeBucket=>n==2||n==3,MakeTimestamp=>n==1||n==6,_=>n==1}
     }
     pub(crate) fn is_dynamic(self)->bool{matches!(self,Self::DynamicPart|Self::DynamicTrunc|Self::DynamicDiff|Self::DynamicSub)}
     pub(crate) fn is_constructor(self)->bool{matches!(self,Self::MakeDate|Self::MakeTime|Self::MakeTimestamp|Self::MakeTimestampMs|Self::MakeTimestampNs)}
@@ -739,7 +739,7 @@ impl CalendarCall{
         use CalendarCall::*;
         match self{MakeDate|LastDay=>LogicalType::Date,MakeTime=>LogicalType::Time,MakeTimestamp|MakeTimestampMs=>LogicalType::Timestamp,
             MakeTimestampNs=>LogicalType::TimestampNs,DynamicTrunc=>LogicalType::Timestamp,Epoch|Julian=>LogicalType::Double,
-            ToTimestamp=>LogicalType::TimestampTz,ToInterval(_)|NormalizedInterval=>LogicalType::Interval,
+            ToTimestamp=>LogicalType::TimestampTz,TimeBucket=>LogicalType::Timestamp,ToInterval(_)|NormalizedInterval=>LogicalType::Interval,
             DayName|MonthName=>LogicalType::Varchar,_=>LogicalType::BigInt}
     }
     pub(crate) fn construct(self,ints:&[i64],seconds:Option<f64>)->Result<i64,String>{
@@ -1199,5 +1199,103 @@ mod interval_constructor_compatibility_tests{
         assert_eq!(v.normalized().unwrap(),Interval{months:2,days:2,micros:7});
         let v=Interval{months:i32::MAX,days:30,micros:0};
         assert_eq!(v.normalized().unwrap(),v);
+    }
+}
+
+
+/// TIME_BUCKET's third argument selects either a calendar offset or
+/// a grid origin. Month grids use calendar coordinates; day/time grids
+/// use exact microsecond coordinates.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum BucketAnchor{Default,Offset(Interval),Origin(i64)}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum BucketWidth{Months(i64),Micros(i64)}
+impl BucketWidth{
+    pub(crate) fn new(width:Interval)->Result<Self,String>{
+        if width.months==0{
+            let micros=i64::try_from(i128::from(width.days)*i128::from(MICROS_PER_DAY)+i128::from(width.micros))
+                .map_err(|_|"TIME_BUCKET width overflow")?;
+            if micros<=0{return Err("TIME_BUCKET period must be positive".into());}
+            Ok(Self::Micros(micros))
+        }else if width.days==0&&width.micros==0&&width.months>0{
+            Ok(Self::Months(i64::from(width.months)))
+        }else{Err("TIME_BUCKET requires a positive month-only or day/time interval".into())}
+    }
+    pub(crate) fn evaluate(self,ty:LogicalType,value:i64,anchor:BucketAnchor)->Result<Option<i64>,String>{
+        if !matches!(ty,LogicalType::Date|LogicalType::Timestamp){return Err("unsupported TIME_BUCKET type".into());}
+        let infinity=|v:i64|if ty==LogicalType::Date{
+            v==i64::from(i32::MIN)||v==i64::from(i32::MAX)
+        }else{v==i64::MIN||v==i64::MAX};
+        if matches!(anchor,BucketAnchor::Origin(v) if infinity(v)){return Ok(None);}
+        if infinity(value){return Ok(Some(value));}
+        let to_micros=|v:i64|if ty==LogicalType::Date{
+            date_to_timestamp(i32::try_from(v).map_err(|_|"invalid DATE")?)
+        }else{Ok(v)};
+        let from_micros=|v:i64|if ty==LogicalType::Date{
+            Ok(i64::from(timestamp_to_date(v)))
+        }else{Ok(v)};
+        let mut ts=to_micros(value)?;
+        if let BucketAnchor::Offset(offset)=anchor{
+            ts=apply_interval(LogicalType::Timestamp,ts,offset,true)?;
+            // For DATE month grids, DuckDB's intermediate calendar
+            // conversion discards the time-of-day before bucketing.
+        }
+        let result=match self{
+            Self::Micros(width)=>{
+                let origin=match anchor{
+                    BucketAnchor::Origin(v)=>to_micros(v)?,
+                    _=>10959*MICROS_PER_DAY,
+                };
+                let w=i128::from(width);
+                let origin=i128::from(origin)%w;
+                let x=i128::from(ts)-origin;
+                i64::try_from(x.div_euclid(w)*w+origin).map_err(|_|"TIME_BUCKET overflow")?
+            }
+            Self::Months(width)=>{
+                let epoch_months=|t:i64|{
+                    let(y,m,_)=civil_parts(timestamp_to_date(t));
+                    (y-1970)*12+m-1
+                };
+                let origin=match anchor{
+                    BucketAnchor::Origin(v)=>epoch_months(to_micros(v)?),
+                    _=>360,
+                };
+                let m=epoch_months(ts);
+                let bucket=(m-origin).div_euclid(width)*width+origin;
+                let day=make_date_coordinate(1970+bucket.div_euclid(12),bucket.rem_euclid(12)+1,1)?;
+                date_to_timestamp(day)?
+            }
+        };
+        if result==i64::MIN||result==i64::MAX{return Err("TIME_BUCKET overflow".into());}
+        let result=if let BucketAnchor::Offset(offset)=anchor{
+            apply_interval(LogicalType::Timestamp,result,offset,false)?
+        }else{result};
+        from_micros(result).map(Some)
+    }
+}
+#[cfg(test)]
+mod time_bucket_kernel_tests{
+    use super::*;
+    #[test]
+    fn exact_floor_and_origins(){
+        let w=BucketWidth::new(Interval{months:0,days:0,micros:10}).unwrap();
+        assert_eq!(w.evaluate(LogicalType::Timestamp,-1,BucketAnchor::Origin(0)),Ok(Some(-10)));
+        assert_eq!(w.evaluate(LogicalType::Timestamp,12,BucketAnchor::Origin(3)),Ok(Some(3)));
+        assert_eq!(w.evaluate(LogicalType::Timestamp,13,BucketAnchor::Origin(3)),Ok(Some(13)));
+        assert_eq!(w.evaluate(LogicalType::Timestamp,i64::MAX,BucketAnchor::Origin(0)),Ok(Some(i64::MAX)));
+        assert_eq!(w.evaluate(LogicalType::Timestamp,0,BucketAnchor::Origin(i64::MAX)),Ok(None));
+        let offset=Interval{months:0,days:0,micros:3};
+        assert_eq!(w.evaluate(LogicalType::Timestamp,12,BucketAnchor::Offset(offset)),Ok(Some(3)));
+    }
+    #[test]
+    fn calendar_grid_and_width_validation(){
+        let w=BucketWidth::new(Interval{months:2,days:0,micros:0}).unwrap();
+        let d=|s|i64::from(parse_date(s).unwrap());
+        assert_eq!(w.evaluate(LogicalType::Date,d("1999-12-31"),BucketAnchor::Default),Ok(Some(d("1999-11-01"))));
+        assert_eq!(w.evaluate(LogicalType::Date,d("2024-04-15"),BucketAnchor::Origin(d("2024-02-20"))),Ok(Some(d("2024-04-01"))));
+        assert_eq!(w.evaluate(LogicalType::Date,d("2024-04-15"),BucketAnchor::Offset(Interval{months:1,days:0,micros:0})),Ok(Some(d("2024-04-01"))));
+        assert!(BucketWidth::new(Interval{months:1,days:1,micros:0}).is_err());
+        assert!(BucketWidth::new(Interval{months:0,days:0,micros:0}).is_err());
+        assert!(BucketWidth::new(Interval{months:0,days:-1,micros:0}).is_err());
     }
 }
