@@ -31,6 +31,8 @@ mod knowledge_view;
 use crate::wide;
 use crate::text::Dictionary;
 pub use journal::DurableDatabase;
+mod mvcc;
+pub use mvcc::{MvccDatabase,SqlConnection};
 
 #[derive(Debug)]
 pub enum DatabaseError {Sql(String),Query(QueryError),Io(std::io::Error)}

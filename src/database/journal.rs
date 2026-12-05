@@ -298,6 +298,23 @@ pub struct DurableDatabase {
     pending:Option<Vec<u8>>,
 }
 impl DurableDatabase {
+    // The shared SQL coordinator is the sole durable owner. It builds a
+    // private candidate, then publishes using the existing atomic page
+    // manifest and WAL-watermark protocol. Do not replay volatile SQL.
+    pub(super) fn mvcc_committed(&self)->Result<&Database,DatabaseError>{
+        self.healthy()?;
+        if self.in_transaction(){return Err(error("durable transaction already active"));}
+        Ok(&self.db)
+    }
+    pub(super) fn mvcc_publish(&mut self,candidate:Database)->Result<(),DatabaseError>{
+        self.mvcc_committed()?;
+        if candidate.in_transaction(){return Err(error("active candidate transaction"));}
+        self.db=candidate;
+        // publish() poisons on any uncertain I/O outcome. Old snapshots
+        // retain immutable page references; no compaction here.
+        self.publish(false)
+    }
+
     /// Open/recover a native snapshot, or create a new empty database.
     /// Legacy standalone V1 snapshots are upgraded atomically first.
     /// Unix directory fsync is required for the durability protocol.
