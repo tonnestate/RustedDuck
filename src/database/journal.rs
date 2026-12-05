@@ -39,7 +39,7 @@ impl std::fmt::Write for JournalSql{
 fn materialized_insert(stmt:&Statement)->Result<String,DatabaseError>{
     use std::fmt::Write;
     let Statement::Insert(name,columns,rows,conflict)=stmt else{return Err(error("expected materialized INSERT"));};
-    let name=sql::delimited_identifier(name);
+    let name=sql::object_sql(name);
     let mut out=JournalSql(String::new());
     let result=(||->std::fmt::Result{
         if matches!(conflict,sql::ConflictAction::Replace){write!(&mut out,"INSERT OR REPLACE INTO {name}")?;}
@@ -121,7 +121,7 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
     if !checks.is_empty()||!keys.is_empty()||!foreign.is_empty(){return Err(error("CTAS must not copy constraints"));}
     let mut out=JournalSql(String::new());
     let result=(||->std::fmt::Result{
-        write!(&mut out,"CREATE TABLE {} (",sql::delimited_identifier(name))?;
+        write!(&mut out,"CREATE TABLE {} (",sql::object_sql(name))?;
         for (i,(name,ty,default,required)) in columns.iter().enumerate(){
             // CTAS deliberately copies only names and types.
             if default.is_some()||*required{return Err(std::fmt::Error);}
@@ -149,7 +149,7 @@ fn materialized_create(stmt:&Statement)->Result<String,DatabaseError>{
 fn mutation(s:&Statement)->bool {
     match s{
         Statement::Returning(inner,_)|Statement::ConditionalDdl(inner)=>mutation(inner),
-        _=>matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::CreateType(..)|Statement::DropType(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..)|Statement::Alter(..)),
+        _=>matches!(s,Statement::Create(..)|Statement::Drop(..)|Statement::CreateType(..)|Statement::DropType(..)|Statement::CreateSchema(..)|Statement::DropSchema(..)|Statement::Insert(..)|Statement::Update(..)|Statement::Delete(..)|Statement::Alter(..)),
     }
 }
 fn u64_at(bytes:&[u8])->u64 {
@@ -1121,6 +1121,30 @@ mod tests {
         let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT id,label,extra FROM renamed ORDER BY id").unwrap()else{panic!("expected rows")};
         assert_eq!(rows,expected);
+    }
+    #[test]
+    fn independent_schemas_survive_wal_checkpoint_compaction_and_empty_registry(){
+        let temp=Temp::new();let path=temp.path();
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE SCHEMA s").unwrap();
+        db.execute("CREATE SCHEMA empty").unwrap();
+        db.execute("CREATE TABLE s.t(id BIGINT)").unwrap();
+        db.execute("INSERT INTO s.t VALUES(5)").unwrap();
+        db.execute("CREATE TABLE s.copy AS SELECT id FROM s.t").unwrap();
+        db.execute("INSERT INTO s.copy SELECT id FROM s.t").unwrap();
+        drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("TABLE s.copy").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(5)];2]);
+        db.checkpoint().unwrap();db.compact().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        assert!(db.execute("CREATE SCHEMA empty").is_err());
+        db.execute("DROP SCHEMA s CASCADE").unwrap();
+        db.execute("DROP SCHEMA empty").unwrap();
+        db.checkpoint().unwrap();drop(db);
+        let mut db=DurableDatabase::open(&path,Limits::default()).unwrap();
+        db.execute("CREATE SCHEMA empty").unwrap();
+        assert!(db.execute("TABLE s.copy").is_err());
     }
     #[test]
     fn default_schema_mutations_replay_without_changing_catalog_identity(){

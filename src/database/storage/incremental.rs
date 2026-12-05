@@ -67,6 +67,8 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
     let size=file.metadata()?.len();
     let mut d=Decoder::new(BufReader::new(file),size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
+    let scoped=&magic==SCHEMA_MANIFEST;
+    if scoped{magic=*TYPE_MANIFEST;}
     if &magic!=PAGED_MAGIC && &magic!=GENERATION_MAGIC && &magic!=INDEXED_MAGIC && &magic!=CORRELATED_MAGIC && &magic!=ADAPTIVE_MAGIC && &magic!=RESIDUAL_MAGIC && &magic!=TYPED_MAGIC && &magic!=DEFAULT_MANIFEST && &magic!=CONSTRAINT_MANIFEST && &magic!=CHECK_MANIFEST && &magic!=KEY_MANIFEST && &magic!=FK_MANIFEST && &magic!=TYPE_MANIFEST{
         return Err(invalid("not a page manifest").into());
     }
@@ -82,12 +84,13 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
     }
     let store=Arc::new(Mutex::new(store));
     let type_aliases=if &magic==TYPE_MANIFEST{read_type_aliases(&mut d)?}else{BTreeMap::new()};
+    let schemas=if scoped{read_schemas(&mut d)?}else{BTreeSet::new()};
     let tables=d.count(limits.max_tables)?;
     let mut catalog=BTreeMap::new();
     let mut remaining=MAX_CELLS;
     let mut extents=Vec::<(u64,u64)>::new();
     for _ in 0..tables {
-        let name=d.name()?;
+        let name=d.object_name()?;
         if catalog.contains_key(&name){return Err(invalid("duplicate table").into());}
         let width=d.count(256)?;
         if width==0{return Err(invalid("empty schema").into());}
@@ -171,8 +174,9 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
     if extents.windows(2).any(|p|p[0].1>p[1].0) {
         return Err(invalid("overlapping live page extents").into());
     }
+    validate_object_schemas(&catalog,&type_aliases,&schemas)?;
     super::super::foreign::validate_catalog(&catalog)?;
-    Ok((Database{catalog,type_aliases,limits,transaction:None,random_state:crate::database::RandomState::default(),main_scope_active:false},meta,committed,slot))
+    Ok((Database{catalog,type_aliases,schemas,limits,transaction:None,random_state:crate::database::RandomState::default(),main_scope_active:false},meta,committed,slot))
 }
 
 fn read_summary<R:Read>(d:&mut Decoder<R>,width:usize,rows:usize,oriented:bool)
@@ -269,13 +273,13 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
     // Resolve any previously visible but uncertain manifest rename
     // before modifying a file which an older manifest could reference.
     sync_parent(path)?;
-    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST {
+    let (committed,slot)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST || &magic==SCHEMA_MANIFEST {
         let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("checkpoint identity or sequence mismatch").into());
         }
         (end,slot)
-    }else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED || &magic==DEFAULT_JOURNALED || &magic==CONSTRAINT_JOURNALED || &magic==CHECK_JOURNALED || &magic==KEY_JOURNALED || &magic==FK_JOURNALED || &magic==TYPE_JOURNALED {
+    }else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED || &magic==DEFAULT_JOURNALED || &magic==CONSTRAINT_JOURNALED || &magic==CHECK_JOURNALED || &magic==KEY_JOURNALED || &magic==FK_JOURNALED || &magic==TYPE_JOURNALED || &magic==SCHEMA_JOURNALED {
         let pages_path=page_path(path,0);
         // No V2 manifest references the page store. A matching existing
         // file may be an abandoned first migration; a foreign one is
@@ -326,25 +330,27 @@ pub(in crate::database) fn checkpoint(db:&Database,path:&Path,meta:SnapshotMeta)
     }
     // Data first, metadata second, WAL rotation last (by caller).
     store.sync_all()?;
-    publish_manifest(path,meta,end,slot,&tables,&db.type_aliases)
+    publish_manifest(path,meta,end,slot,&tables,&db.type_aliases,&db.schemas)
 }
 
-fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableMeta<'_>],aliases:&BTreeMap<String,LogicalType>)
+fn publish_manifest(path:&Path,meta:SnapshotMeta,end:u64,slot:u8,tables:&[TableMeta<'_>],aliases:&BTreeMap<String,LogicalType>,schemas:&BTreeSet<String>)
     ->Result<(),DatabaseError>
 {
     atomic_write(path,|file|{
         let mut e=Encoder::new(BufWriter::new(file));
-        let named=!aliases.is_empty();
+        let scoped=!schemas.is_empty();
+        let named=scoped||!aliases.is_empty();
         let foreign=named||tables.iter().any(|t|!t.entry.foreign.is_empty());
         let keys=foreign||tables.iter().any(|t|!t.entry.keys.is_empty());
         let checks=keys||tables.iter().any(|t|!t.entry.checks.is_empty());
         let constraints=checks||tables.iter().any(|t|t.entry.not_null.iter().any(|&v|v));
         let defaults=constraints||tables.iter().any(|t|t.entry.defaults.iter().any(Option::is_some));
-        e.put(if named{TYPE_MANIFEST}else if foreign{FK_MANIFEST}else if keys{KEY_MANIFEST}else if checks{CHECK_MANIFEST}else if constraints{CONSTRAINT_MANIFEST}else if defaults{DEFAULT_MANIFEST}else{TYPED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
+        e.put(if scoped{SCHEMA_MANIFEST}else if named{TYPE_MANIFEST}else if foreign{FK_MANIFEST}else if keys{KEY_MANIFEST}else if checks{CHECK_MANIFEST}else if constraints{CONSTRAINT_MANIFEST}else if defaults{DEFAULT_MANIFEST}else{TYPED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;e.u64(end)?;e.u8(slot)?;
         if named{write_type_aliases(&mut e,aliases)?;}
+        if scoped{write_schemas(&mut e,schemas)?;}
         e.count(tables.len())?;
         for t in tables {
-            e.name(t.name)?;e.count(t.entry.names.len())?;
+            e.object_name(t.name)?;e.count(t.entry.names.len())?;
             for c in &t.entry.names{e.name(c)?;}
             for &ty in &t.entry.types{write_type(&mut e,ty)?;}
             write_dictionary(&mut e,t.entry)?;
@@ -407,13 +413,13 @@ pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
     let mut current=File::open(path)?;
     let mut magic=[0;8];current.read_exact(&mut magic)?;
     current.seek(SeekFrom::Start(0))?;
-    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST {
+    let (active,committed)=if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST || &magic==SCHEMA_MANIFEST {
         let (_,previous,end,slot)=read(path,current,db.limits)?;
         if previous.id!=meta.id || previous.sequence>meta.sequence {
             return Err(invalid("compaction identity or sequence mismatch").into());
         }
         (Some(slot),end)
-    }else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED || &magic==DEFAULT_JOURNALED || &magic==CONSTRAINT_JOURNALED || &magic==CHECK_JOURNALED || &magic==KEY_JOURNALED || &magic==FK_JOURNALED || &magic==TYPE_JOURNALED{
+    }else if &magic==JOURNALED_MAGIC || &magic==TYPED_JOURNALED || &magic==DEFAULT_JOURNALED || &magic==CONSTRAINT_JOURNALED || &magic==CHECK_JOURNALED || &magic==KEY_JOURNALED || &magic==FK_JOURNALED || &magic==TYPE_JOURNALED || &magic==SCHEMA_JOURNALED{
         (None,HEADER)
     }else{return Err(invalid("unsupported durable compaction base").into());};
     let active_file=active.map(|slot|File::open(page_path(path,slot))).transpose()?;
@@ -464,7 +470,7 @@ pub(in crate::database) fn compact(db:&Database,path:&Path,meta:SnapshotMeta)
         }
         dest.flush()?;Ok(())
     })?;
-    publish_manifest(path,meta,end,target,&tables,&db.type_aliases)?;
+    publish_manifest(path,meta,end,target,&tables,&db.type_aliases,&db.schemas)?;
     // The new manifest and target have both been synced. The old file
     // can now be unlinked; old pinned handles remain valid on Unix
     // until the caller drops the previous in-memory catalog.

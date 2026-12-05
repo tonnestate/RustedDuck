@@ -65,7 +65,11 @@ impl Database{
                 r.ppr_source.is_some()||r.derived.is_some()||r.table.is_empty(){
                 return None;
             }
-            names.insert(sql::base_relation_name(&r.table).to_owned());
+            let name=sql::base_relation_name(&r.table);
+            // Legacy evidence codecs expose only default-schema names.
+            // Use complete snapshot evidence for other schemas.
+            if !sql::catalog_identifier(name){return None;}
+            names.insert(name.to_owned());
         }
         Some(names)
     }
@@ -144,8 +148,8 @@ impl Database{
         if self.catalog.values().any(|entry|!entry.foreign.is_empty()){return None;}
         let stmt=sql::parse_with_types(statement,&self.type_aliases).ok()?;
         match stmt{
-            Statement::Insert(name,..)|Statement::Update(name,..)|Statement::Delete(name,..)=>Some(name),
-            Statement::Create(name,_,_,_,foreign) if foreign.is_empty()=>Some(name),
+            Statement::Insert(name,..)|Statement::Update(name,..)|Statement::Delete(name,..) if sql::catalog_identifier(&name)=>Some(name),
+            Statement::Create(name,_,_,_,foreign) if foreign.is_empty()&&sql::catalog_identifier(&name)=>Some(name),
             _=>None,
         }
     }

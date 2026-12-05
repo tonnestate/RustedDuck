@@ -354,6 +354,7 @@ impl ConflictAction{
 pub(crate) enum ReturnItem{Star,Column(Name,Option<String>)}
 pub(crate) enum Statement {
     ConditionalDdl(Box<Statement>),
+    CreateSchema(String),DropSchema(String,bool),
     CreateType(String,LogicalType),DropType(String),
     Returning(Box<Statement>,Vec<ReturnItem>),
     Create(String,Vec<(String,LogicalType,Option<Input>,bool)>,Vec<String>,Vec<KeySpec>,Vec<ForeignSpec>),Insert(String,Option<Vec<String>>,Vec<Vec<InsertCell>>,ConflictAction),
@@ -367,6 +368,27 @@ pub(crate) enum Statement {
 pub(crate) fn recurring_name(name:&str)->String{format!("\0recurring.{name}")}
 pub(crate) fn main_relation_name(name:&str)->String{format!("\0main.{name}")}
 pub(crate) fn base_relation_name(name:&str)->&str{name.strip_prefix("\0main.").unwrap_or(name)}
+pub(crate) fn schema_name_valid(name:&str)->bool{
+    catalog_identifier(name)&&name.len()<=255&&!matches!(name,"main"|"recurring"|"temp"|"information_schema"|"pg_catalog")
+}
+// Persistent scoped objects cannot collide with quoted names or executor keys.
+pub(crate) fn object_key(schema:&str,name:&str)->String{
+    if schema=="main"{name.to_owned()}else{format!("\0object\0{schema}\0{name}")}
+}
+pub(crate) fn object_parts(key:&str)->Option<(&str,&str)>{
+    if let Some(rest)=key.strip_prefix("\0object\0"){
+        let (schema,name)=rest.split_once('\0')?;
+        if schema_name_valid(schema)&&catalog_identifier(name){Some((schema,name))}else{None}
+    }else if catalog_identifier(key){Some(("main",key))}else{None}
+}
+pub(crate) fn object_leaf(key:&str)->&str{object_parts(key).map_or(key,|(_,name)|name)}
+pub(crate) fn object_sql(key:&str)->String{
+    match object_parts(key){
+        Some(("main",name))=>delimited_identifier(name),
+        Some((schema,name))=>format!("{}.{}",delimited_identifier(schema),delimited_identifier(name)),
+        None=>delimited_identifier(key),
+    }
+}
 pub(crate) fn catalog_identifier(s:&str)->bool{
     !s.is_empty()&&s.len()<=1_048_576&&
         !s.chars().any(|c|c.is_control()||c.is_ascii_uppercase())
@@ -614,16 +636,13 @@ impl Parser<'_> {
     fn ident(&mut self)->Result<String,String>{
         match self.next(){Some(Token::Word(w)|Token::QuotedIdent(w))=>Ok(w),_=>Err("expected identifier".into())}
     }
-    // The persistent catalog currently has one schema, main. Mutation
-    // targets never bind to statement-local CTEs. Keep qualified
-    // relation reads separate until the lexical binder supports them.
     fn base_object_name(&mut self)->Result<String,String>{
         let first=self.ident()?;
         if !self.take(Token::Dot){return Ok(first);}
-        if first!="main"{return Err("unknown or unsupported schema".into());}
+        if first!="main"&&!schema_name_valid(&first){return Err("invalid or reserved schema".into());}
         let name=self.ident()?;
         if self.peek()==Some(&Token::Dot){return Err("catalog-qualified object names not yet supported".into());}
-        Ok(name)
+        Ok(object_key(&first,&name))
     }
     fn name(&mut self)->Result<Name,String>{
         let first=self.ident()?;
@@ -839,9 +858,9 @@ impl Parser<'_> {
         if depth>crate::nested::MAX_DEPTH{return Err("nested type depth limit".into());}
         let name=self.ident()?;
         if self.take(Token::Dot){
-            if name!="main"{return Err("unknown or unsupported type schema".into());}
-            let name=self.ident()?;
-            let ty=self.aliases.get(&name).copied().ok_or_else(||format!("unknown named type main.{name}"))?;
+            if name!="main"&&!schema_name_valid(&name){return Err("invalid type schema".into());}
+            let key=object_key(&name,&self.ident()?);
+            let ty=self.aliases.get(&key).copied().ok_or_else(||format!("unknown named type {}",object_sql(&key)))?;
             return self.sequence_type_suffix(ty);
         }
         if name=="json"{
@@ -1635,7 +1654,8 @@ impl Parser<'_> {
             let key=match first.as_str(){
                 "main"=>main_relation_name(&name),
                 "recurring"=>recurring_name(&name),
-                _=>return Err("unknown or unsupported relation schema".into()),
+                schema if schema_name_valid(schema)=>object_key(schema,&name),
+                _=>return Err("invalid or reserved relation schema".into()),
             };
             (key,name)
         }else{(first.clone(),first)};
@@ -2606,6 +2626,11 @@ impl Parser<'_> {
         }else if self.eat("rollback")||self.eat("abort"){
             if !self.eat("transaction"){self.eat("work");}Ok(Statement::Rollback)
         }else if self.eat("create"){
+            if self.eat("schema"){
+                let conditional=if self.eat("if"){self.word("not")?;self.word("exists")?;true}else{false};
+                let stmt=Statement::CreateSchema(self.ident()?);
+                return Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt});
+            }
             if self.eat("type"){
                 let name=self.base_object_name()?;
                 self.word("as")?;
@@ -2764,7 +2789,10 @@ impl Parser<'_> {
             }else if self.eat("drop"){
                 self.eat("column");AlterAction::Drop(self.ident()?)
             }else if self.eat("rename"){
-                if self.eat("to"){AlterAction::RenameTable(self.ident()?)}
+                if self.eat("to"){
+                    let schema=object_parts(&table).map_or("main",|(schema,_)|schema);
+                    AlterAction::RenameTable(object_key(schema,&self.ident()?))
+                }
                 else{
                     self.eat("column");let from=self.ident()?;
                     self.word("to")?;AlterAction::RenameColumn(from,self.ident()?)
@@ -2772,6 +2800,14 @@ impl Parser<'_> {
             }else{return Err("unsupported ALTER TABLE action".into());};
             Ok(Statement::Alter(table,action))
         }else if self.eat("drop"){
+            if self.eat("schema"){
+                let conditional=if self.eat("if"){self.word("exists")?;true}else{false};
+                let name=self.ident()?;
+                let cascade=self.eat("cascade");
+                if !cascade{self.eat("restrict");}
+                let stmt=Statement::DropSchema(name,cascade);
+                return Ok(if conditional{Statement::ConditionalDdl(Box::new(stmt))}else{stmt});
+            }
             if self.eat("type"){
                 let conditional=if self.eat("if"){self.word("exists")?;true}else{false};
                 let stmt=Statement::DropType(self.base_object_name()?);
@@ -4790,5 +4826,53 @@ mod qualified_base_read_tests{
         assert!(db.execute("WITH t AS (SELECT 1 AS id) SELECT absent FROM main.t").is_err());
         db.execute("DROP TABLE t").unwrap();
         assert!(db.execute("SELECT id FROM main.t").is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod independent_schema_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn schemas_isolate_tables_types_and_quoted_dotted_names(){
+        let mut db=Database::default();
+        for q in ["CREATE SCHEMA sales","CREATE SCHEMA IF NOT EXISTS sales","CREATE SCHEMA audit",
+            "CREATE TYPE sales.mood AS ENUM('a','b')","CREATE TABLE sales.t(id BIGINT PRIMARY KEY,m sales.mood)",
+            "CREATE TABLE audit.t(id BIGINT)","CREATE TABLE t(id BIGINT)",
+            r#"CREATE TABLE "sales.t"(id BIGINT)"#,"INSERT INTO sales.t VALUES(7,'a')",
+            "INSERT INTO audit.t VALUES(8)","INSERT INTO t VALUES(9)",r#"INSERT INTO "sales.t" VALUES(10)"#]{
+            db.execute(q).unwrap();
+        }
+        assert_eq!(rows(&mut db,"SELECT s.id,a.id,m.id,q.id FROM sales.t s CROSS JOIN audit.t a CROSS JOIN main.t m CROSS JOIN \"sales.t\" q"),
+            vec![vec![Value::Integer(7),Value::Integer(8),Value::Integer(9),Value::Integer(10)]]);
+        assert!(db.execute("CREATE TABLE absent.t(id BIGINT)").is_err());
+        assert!(db.execute("DROP SCHEMA sales").is_err());
+        db.execute("ALTER TABLE audit.t RENAME TO history").unwrap();
+        assert_eq!(rows(&mut db,"TABLE audit.history"),vec![vec![Value::Integer(8)]]);
+        db.execute("DROP SCHEMA sales CASCADE").unwrap();
+        assert!(!db.schema_exists("sales"));
+        assert_eq!(rows(&mut db,r#"TABLE "sales.t""#),vec![vec![Value::Integer(10)]]);
+    }
+    #[test]
+    fn schema_transactions_and_foreign_key_dependencies_are_atomic(){
+        let mut db=Database::default();
+        db.execute("BEGIN").unwrap();
+        db.execute("CREATE SCHEMA rolled").unwrap();
+        db.execute("CREATE TABLE rolled.t(id BIGINT)").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        assert!(!db.schema_exists("rolled"));
+        db.execute("CREATE SCHEMA s").unwrap();
+        db.execute("CREATE TABLE s.p(id BIGINT PRIMARY KEY)").unwrap();
+        db.execute("CREATE TABLE c(id BIGINT REFERENCES s.p(id))").unwrap();
+        db.execute("INSERT INTO s.p VALUES(1)").unwrap();
+        db.execute("INSERT INTO c VALUES(1)").unwrap();
+        assert!(db.execute("DROP SCHEMA s CASCADE").is_err());
+        assert_eq!(rows(&mut db,"TABLE s.p"),vec![vec![Value::Integer(1)]]);
+        db.execute("DROP TABLE c").unwrap();
+        db.execute("DROP SCHEMA s CASCADE").unwrap();
+        db.execute("DROP SCHEMA IF EXISTS s").unwrap();
     }
 }

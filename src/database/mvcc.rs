@@ -18,7 +18,7 @@ fn copy_entry(e:&Entry)->Result<Entry,DatabaseError>{
 pub(super) fn snapshot(db:&Database)->Result<Database,DatabaseError>{
     let mut catalog=BTreeMap::new();
     for (name,e) in &db.catalog{catalog.insert(name.clone(),copy_entry(e)?);}
-    Ok(Database{catalog,type_aliases:db.type_aliases.clone(),limits:db.limits,
+    Ok(Database{catalog,type_aliases:db.type_aliases.clone(),schemas:db.schemas.clone(),limits:db.limits,
         transaction:None,random_state:RandomState::default(),main_scope_active:false})
 }
 
@@ -289,7 +289,7 @@ impl MvccDatabase{
         // Avoid cloning the complete catalog a second time just to pin
         // CURRENT_TIMESTAMP. Transaction control never reaches this view.
         let timestamp=super::wall_clock_micros().map_err(DatabaseError::Sql)?;
-        view.transaction=Some((BTreeMap::new(),BTreeMap::new(),timestamp));
+        view.transaction=Some((BTreeMap::new(),BTreeMap::new(),timestamp,BTreeSet::new()));
         Ok(Transaction{base,view,indices,ids:self.ids.clone(),writes:BTreeMap::new(),
             schema_writes:BTreeSet::new(),type_ddl:false,failed:false,_lease:lease})
     }

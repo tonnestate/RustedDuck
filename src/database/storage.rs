@@ -40,6 +40,9 @@ const FK_JOURNALED:&[u8;8]=b"RDUCK026";
 const TYPE_MANIFEST:&[u8;8]=b"RDUCK027";
 const TYPE_SNAPSHOT:&[u8;8]=b"RDUCK028";
 const TYPE_JOURNALED:&[u8;8]=b"RDUCK029";
+const SCHEMA_MANIFEST:&[u8;8]=b"RDUCK030";
+const SCHEMA_SNAPSHOT:&[u8;8]=b"RDUCK031";
+const SCHEMA_JOURNALED:&[u8;8]=b"RDUCK032";
 mod residual;
 mod incremental;
 pub(super) mod mvcc_wal;
@@ -75,6 +78,10 @@ impl<W:Write> Encoder<W>{
         if !identifier(s){return Err(invalid("invalid catalog identifier"));}
         self.count(s.len())?;self.put(s.as_bytes())
     }
+    fn object_name(&mut self,s:&str)->io::Result<()>{
+        if s.len()>MAX_NAME||crate::sql::object_parts(s).is_none(){return Err(invalid("invalid persistent object key"));}
+        self.count(s.len())?;self.put(s.as_bytes())
+    }
     fn finish(mut self)->io::Result<()>{self.inner.write_all(&self.hash.to_le_bytes())?;self.inner.flush()}
 }
 struct Decoder<R>{inner:R,hash:u64,remaining:u64}
@@ -95,12 +102,19 @@ impl<R:Read> Decoder<R>{
         let n=usize::try_from(self.u64()?).map_err(|_|invalid("count overflow"))?;
         if n>max{return Err(invalid("snapshot count limit"));}Ok(n)
     }
-    fn name(&mut self)->io::Result<String>{
+    fn raw_name(&mut self)->io::Result<String>{
         let n=self.count(MAX_NAME)?;
         if n as u64>self.remaining{return Err(invalid("truncated name"));}
         let mut b=vec![0;n];self.get(&mut b)?;
-        let s=String::from_utf8(b).map_err(|_|invalid("invalid identifier UTF-8"))?;
+        String::from_utf8(b).map_err(|_|invalid("invalid identifier UTF-8"))
+    }
+    fn name(&mut self)->io::Result<String>{
+        let s=self.raw_name()?;
         if !identifier(&s){return Err(invalid("invalid catalog identifier"));}Ok(s)
+    }
+    fn object_name(&mut self)->io::Result<String>{
+        let s=self.raw_name()?;
+        if crate::sql::object_parts(&s).is_none(){return Err(invalid("invalid persistent object key"));}Ok(s)
     }
     fn finish(mut self)->io::Result<()>{
         if self.remaining!=0{return Err(invalid("unexpected snapshot payload"));}
@@ -113,6 +127,30 @@ impl<R:Read> Decoder<R>{
 }
 fn identifier(s:&str)->bool{
     s.len()<=MAX_NAME&&crate::sql::catalog_identifier(s)
+}
+fn write_schemas<W:Write>(e:&mut Encoder<W>,schemas:&BTreeSet<String>)->io::Result<()>{
+    if schemas.len()>1024{return Err(invalid("schema limit"));}
+    e.count(schemas.len())?;
+    for name in schemas{
+        if !crate::sql::schema_name_valid(name){return Err(invalid("invalid schema name"));}
+        e.name(name)?;
+    }
+    Ok(())
+}
+fn read_schemas<R:Read>(d:&mut Decoder<R>)->io::Result<BTreeSet<String>>{
+    let n=d.count(1024)?;let mut schemas=BTreeSet::new();
+    for _ in 0..n{
+        let name=d.name()?;
+        if !crate::sql::schema_name_valid(&name)||!schemas.insert(name){return Err(invalid("invalid or duplicate schema"));}
+    }
+    Ok(schemas)
+}
+fn validate_object_schemas(catalog:&BTreeMap<String,Entry>,aliases:&BTreeMap<String,LogicalType>,schemas:&BTreeSet<String>)->io::Result<()>{
+    for name in catalog.keys().chain(aliases.keys()){
+        let (schema,_)=crate::sql::object_parts(name).ok_or_else(||invalid("invalid object name"))?;
+        if schema!="main"&&!schemas.contains(schema){return Err(invalid("object references unknown schema"));}
+    }
+    Ok(())
 }
 fn valid(words:Option<&[u64]>,i:usize)->bool{
     words.map_or(true,|w|w[i/64]&(1u64<<(i%64))!=0)
@@ -547,7 +585,7 @@ fn write_foreign<W:Write>(e:&mut Encoder<W>,entry:&Entry)->Result<(),DatabaseErr
     if entry.foreign.len()>crate::sql::MAX_KEYS{return Err(invalid("foreign key count limit").into());}
     e.count(entry.foreign.len())?;
     for f in &entry.foreign{
-        e.name(&f.parent)?;e.count(f.columns.len())?;
+        e.object_name(&f.parent)?;e.count(f.columns.len())?;
         for c in &f.columns{e.name(c)?;}
         for c in &f.referenced{e.name(c)?;}
     }
@@ -558,7 +596,7 @@ fn read_foreign<R:Read>(d:&mut Decoder<R>,enabled:bool)->Result<Vec<crate::sql::
     let count=d.count(crate::sql::MAX_KEYS)?;
     let mut out=Vec::new();
     for _ in 0..count{
-        let parent=d.name()?;let width=d.count(crate::sql::MAX_KEY_COLUMNS)?;
+        let parent=d.object_name()?;let width=d.count(crate::sql::MAX_KEY_COLUMNS)?;
         let columns=(0..width).map(|_|d.name()).collect::<io::Result<Vec<_>>>()?;
         let referenced=(0..width).map(|_|d.name()).collect::<io::Result<Vec<_>>>()?;
         out.push(crate::sql::ForeignSpec{columns,parent,referenced});
@@ -574,7 +612,8 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
 fn encode_selected<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>,table:Option<&str>)->Result<(),DatabaseError>{
     let entries=||db.catalog.iter().filter(|(name,_)|table.map_or(true,|t|name.as_str()==t));
     let mut e=Encoder::new(output);
-    let named=!db.type_aliases.is_empty();
+    let scoped=!db.schemas.is_empty();
+    let named=scoped||!db.type_aliases.is_empty();
     let foreign=named||entries().any(|(_,e)|!e.foreign.is_empty());
     let keys=foreign||entries().any(|(_,e)|!e.keys.is_empty());
     let checks=keys||entries().any(|(_,e)|!e.checks.is_empty());
@@ -582,14 +621,15 @@ fn encode_selected<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>,tabl
     let defaults=constraints||entries().any(|(_,e)|e.defaults.iter().any(Option::is_some));
     let typed=defaults||entries().any(|(_,e)|e.types.iter().any(|t|*t!=LogicalType::BigInt));
     if let Some(meta)=meta {
-        e.put(if named{TYPE_JOURNALED}else if foreign{FK_JOURNALED}else if keys{KEY_JOURNALED}else if checks{CHECK_JOURNALED}else if constraints{CONSTRAINT_JOURNALED}else if defaults{DEFAULT_JOURNALED}else if typed{TYPED_JOURNALED}else{JOURNALED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;
-    }else{e.put(if named{TYPE_SNAPSHOT}else if foreign{FK_SNAPSHOT}else if keys{KEY_SNAPSHOT}else if checks{CHECK_SNAPSHOT}else if constraints{CONSTRAINT_SNAPSHOT}else if defaults{DEFAULT_SNAPSHOT}else if typed{TYPED_SNAPSHOT}else{MAGIC})?;}
+        e.put(if scoped{SCHEMA_JOURNALED}else if named{TYPE_JOURNALED}else if foreign{FK_JOURNALED}else if keys{KEY_JOURNALED}else if checks{CHECK_JOURNALED}else if constraints{CONSTRAINT_JOURNALED}else if defaults{DEFAULT_JOURNALED}else if typed{TYPED_JOURNALED}else{JOURNALED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;
+    }else{e.put(if scoped{SCHEMA_SNAPSHOT}else if named{TYPE_SNAPSHOT}else if foreign{FK_SNAPSHOT}else if keys{KEY_SNAPSHOT}else if checks{CHECK_SNAPSHOT}else if constraints{CONSTRAINT_SNAPSHOT}else if defaults{DEFAULT_SNAPSHOT}else if typed{TYPED_SNAPSHOT}else{MAGIC})?;}
     if named{write_type_aliases(&mut e,&db.type_aliases)?;}
+    if scoped{write_schemas(&mut e,&db.schemas)?;}
     e.count(entries().count())?;
     let mut remaining=MAX_CELLS;
     for (name,entry) in entries(){
         charge_cells(&mut remaining,entry.rows,entry.table.column_count())?;
-        e.name(name)?;e.count(entry.names.len())?;
+        e.object_name(name)?;e.count(entry.names.len())?;
         for c in &entry.names{e.name(c)?;}
         if typed{for &t in &entry.types{write_type(&mut e,t)?;}}
         write_dictionary(&mut e,entry)?;
@@ -651,7 +691,7 @@ impl Database{
             let mut e=Encoder::new(sink);
             e.put(b"RDCOLP01")?;
             write_type_aliases(&mut e,&self.type_aliases)?;
-            e.name(name)?;
+            e.object_name(name)?;
             e.count(entry.names.len())?;
             for (n,t) in entry.names.iter().zip(&entry.types){
                 e.name(n)?;write_type(&mut e,*t)?;
@@ -943,7 +983,7 @@ impl<'a> PairedBlockCache<'a>{
             let (digest,bytes)=paired_digest(limit.saturating_sub(self.bytes),|sink|{
                 let mut e=Encoder::new(sink);
                 e.put(b"RDBSCM01")?;write_type_aliases(&mut e,&db.type_aliases)?;
-                e.name(name)?;e.count(entry.names.len())?;
+                e.object_name(name)?;e.count(entry.names.len())?;
                 for (n,t) in entry.names.iter().zip(&entry.types){
                     e.name(n)?;write_type(&mut e,*t)?;
                 }
@@ -1022,6 +1062,8 @@ impl<'a> PairedBlockCache<'a>{
 fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result<(Database,Option<SnapshotMeta>),DatabaseError>{
     let mut d=Decoder::new(reader,size)?;
     let mut magic=[0;8];d.get(&mut magic)?;
+    let scoped=&magic==SCHEMA_SNAPSHOT||&magic==SCHEMA_JOURNALED;
+    if &magic==SCHEMA_SNAPSHOT{magic=*TYPE_SNAPSHOT;}else if &magic==SCHEMA_JOURNALED{magic=*TYPE_JOURNALED;}
     let named=&magic==TYPE_SNAPSHOT||&magic==TYPE_JOURNALED;
     let has_foreign=named||&magic==FK_SNAPSHOT||&magic==FK_JOURNALED;
     let has_keys=has_foreign||&magic==KEY_SNAPSHOT||&magic==KEY_JOURNALED;
@@ -1035,10 +1077,11 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
         Some(SnapshotMeta{id,sequence:d.u64()?})
     }else{return Err(invalid("unsupported snapshot format or version").into());};
     let type_aliases=if named{read_type_aliases(&mut d)?}else{BTreeMap::new()};
+    let schemas=if scoped{read_schemas(&mut d)?}else{BTreeSet::new()};
     let tables=d.count(limits.max_tables)?;
     let mut catalog=BTreeMap::new();let mut remaining=MAX_CELLS;
     for _ in 0..tables{
-        let name=d.name()?;
+        let name=d.object_name()?;
         if catalog.contains_key(&name){return Err(invalid("duplicate table").into());}
         let width=d.count(256)?;
         if width==0{return Err(invalid("empty schema").into());}
@@ -1100,8 +1143,9 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
         catalog.insert(name,Entry{names,types,table,rows,dictionary,defaults,not_null,checks,keys,foreign});
     }
     d.finish()?;
+    validate_object_schemas(&catalog,&type_aliases,&schemas)?;
     super::foreign::validate_catalog(&catalog)?;
-    Ok((Database{catalog,type_aliases,limits,transaction:None,random_state:super::RandomState::default(),main_scope_active:false},meta))
+    Ok((Database{catalog,type_aliases,schemas,limits,transaction:None,random_state:super::RandomState::default(),main_scope_active:false},meta))
 }
 
 struct Temporary{path:PathBuf,armed:bool}
@@ -1133,7 +1177,7 @@ pub(super) fn read_snapshot(path:&Path,limits:Limits)
     if !metadata.is_file(){return Err(invalid("snapshot must be a regular file").into());}
     let mut magic=[0;8];file.read_exact(&mut magic)?;
     file.seek(SeekFrom::Start(0))?;
-    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST {
+    if &magic==PAGED_MAGIC || &magic==GENERATION_MAGIC || &magic==INDEXED_MAGIC || &magic==CORRELATED_MAGIC || &magic==ADAPTIVE_MAGIC || &magic==RESIDUAL_MAGIC || &magic==TYPED_MAGIC || &magic==DEFAULT_MANIFEST || &magic==CONSTRAINT_MANIFEST || &magic==CHECK_MANIFEST || &magic==KEY_MANIFEST || &magic==FK_MANIFEST || &magic==TYPE_MANIFEST || &magic==SCHEMA_MANIFEST {
         let (db,meta,_,_)=incremental::read(path,file,limits)?;
         return Ok((db,Some(meta)));
     }
@@ -1185,7 +1229,7 @@ fn write_type_aliases<W:Write>(e:&mut Encoder<W>,aliases:&BTreeMap<String,Logica
     e.count(aliases.len())?;
     for (name,ty) in aliases{
         if !super::valid_type_alias_name(name){return Err(invalid("invalid type alias"));}
-        e.name(name)?;write_type(e,*ty)?;
+        e.object_name(name)?;write_type(e,*ty)?;
     }
     Ok(())
 }
@@ -1193,7 +1237,7 @@ fn read_type_aliases<R:Read>(d:&mut Decoder<R>)->io::Result<BTreeMap<String,Logi
     let count=d.count(1024)?;
     let mut out=BTreeMap::new();
     for _ in 0..count{
-        let name=d.name()?;
+        let name=d.object_name()?;
         if !super::valid_type_alias_name(&name){return Err(invalid("invalid type alias"));}
         let ty=read_types(d,1,true)?[0];
         let schema=crate::nested::catalog_schema(ty).map_err(|_|invalid("invalid named type schema"))?;

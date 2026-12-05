@@ -598,13 +598,50 @@ fn insert_input_from_value(value:Value)->Result<sql::InsertCell,DatabaseError>{
         Value::DecimalList(v)=>Some(Input::Text(crate::list::decimal_format(&v))),
     }))
 }
-pub struct Database{catalog:BTreeMap<String,Entry>,type_aliases:BTreeMap<String,LogicalType>,limits:Limits,transaction:Option<(BTreeMap<String,Entry>,BTreeMap<String,LogicalType>,i64)>,random_state:RandomState,main_scope_active:bool}
+pub struct Database{catalog:BTreeMap<String,Entry>,type_aliases:BTreeMap<String,LogicalType>,schemas:BTreeSet<String>,limits:Limits,transaction:Option<(BTreeMap<String,Entry>,BTreeMap<String,LogicalType>,i64,BTreeSet<String>)>,random_state:RandomState,main_scope_active:bool}
 fn cache_limit()->CacheLimit{CacheLimit{entries:8,bitmap_bytes:4096}}
 impl Default for Database{fn default()->Self{Self::new(Limits::default())}}
 impl Database{
-    pub fn new(limits:Limits)->Self{Self{catalog:BTreeMap::new(),type_aliases:BTreeMap::new(),limits,transaction:None,random_state:RandomState::default(),main_scope_active:false}}
+    pub fn new(limits:Limits)->Self{Self{catalog:BTreeMap::new(),type_aliases:BTreeMap::new(),schemas:BTreeSet::new(),limits,transaction:None,random_state:RandomState::default(),main_scope_active:false}}
     pub fn in_transaction(&self)->bool{self.transaction.is_some()}
     pub fn column_types(&self,name:&str)->Option<&[LogicalType]>{self.catalog.get(name).map(|e|e.types.as_slice())}
+    pub fn schema_exists(&self,name:&str)->bool{name=="main"||self.schemas.contains(name)}
+    pub fn schema_names(&self)->impl Iterator<Item=&str>{std::iter::once("main").chain(self.schemas.iter().map(String::as_str))}
+    pub fn schema_column_types(&self,schema:&str,name:&str)->Option<&[LogicalType]>{
+        self.column_types(&sql::object_key(schema,name))
+    }
+    fn require_object_schema(&self,key:&str)->Result<(),DatabaseError>{
+        let (schema,_)=sql::object_parts(key).ok_or_else(||error("invalid persistent object name"))?;
+        if !self.schema_exists(schema){return Err(error(format!("unknown schema {schema}")));}
+        Ok(())
+    }
+    fn create_schema(&mut self,name:String)->Result<ResultSet,DatabaseError>{
+        if self.schema_exists(&name){return Err(error("schema already exists"));}
+        if !sql::schema_name_valid(&name)||self.schemas.len()>=1024{return Err(error("invalid schema name or schema limit"));}
+        self.schemas.insert(name);Ok(ResultSet::Affected(0))
+    }
+    fn drop_schema(&mut self,name:&str,cascade:bool)->Result<ResultSet,DatabaseError>{
+        if name=="main"{return Err(error("cannot drop default schema"));}
+        if !self.schemas.contains(name){return Err(error("unknown schema"));}
+        let belongs=|key:&str|sql::object_parts(key).is_some_and(|(schema,_)|schema==name);
+        let occupied=self.catalog.keys().any(|key|belongs(key))||self.type_aliases.keys().any(|key|belongs(key));
+        if occupied&&!cascade{return Err(error("schema is not empty"));}
+        // Preflight external dependencies before changing the registry.
+        if self.catalog.iter().any(|(key,e)|!belongs(key)&&e.foreign.iter().any(|f|belongs(&f.parent))){
+            return Err(error("schema has external foreign key dependencies"));
+        }
+        let removed_types=self.type_aliases.iter().filter(|(key,_)|belongs(key))
+            .map(|(_,ty)|crate::nested::catalog_schema(*ty).map_err(|_|error("invalid named type")))
+            .collect::<Result<Vec<_>,_>>()?;
+        if self.catalog.iter().filter(|(key,_)|!belongs(key)).flat_map(|(_,e)|e.types.iter().copied())
+            .chain(self.type_aliases.iter().filter(|(key,_)|!belongs(key)).map(|(_,ty)|*ty))
+            .any(|ty|crate::nested::catalog_schema(ty).is_ok_and(|s|removed_types.iter().any(|r|crate::nested::schema_contains(&s,r)))){
+            return Err(error("schema has external structural type dependencies"));
+        }
+        self.catalog.retain(|key,_|!belongs(key));
+        self.type_aliases.retain(|key,_|!belongs(key));
+        self.schemas.remove(name);Ok(ResultSet::Affected(0))
+    }
 
     // A snapshot of catalog metadata, disk directories and shared
     // immutable column buffers. Predicate caches are not copied.
@@ -619,7 +656,7 @@ impl Database{
                 table:entry.table.query_view(cache_limit())?,
             });
         }
-        self.transaction=Some((backup,self.type_aliases.clone(),timestamp));
+        self.transaction=Some((backup,self.type_aliases.clone(),timestamp,self.schemas.clone()));
         Ok(())
     }
     fn commit(&mut self)->Result<(),DatabaseError>{
@@ -627,8 +664,8 @@ impl Database{
         Ok(())
     }
     fn rollback(&mut self)->Result<(),DatabaseError>{
-        let (catalog,aliases,_)=self.transaction.take().ok_or_else(||error("no active transaction"))?;
-        self.catalog=catalog;self.type_aliases=aliases;
+        let (catalog,aliases,_,schemas)=self.transaction.take().ok_or_else(||error("no active transaction"))?;
+        self.catalog=catalog;self.type_aliases=aliases;self.schemas=schemas;
         Ok(())
     }
     pub fn execute(&mut self,statement:&str)->Result<ResultSet,DatabaseError>{
@@ -764,6 +801,7 @@ impl Database{
         Ok(types)
     }
     fn prepare_ctas(&mut self,name:String,source:Select)->Result<(Statement,Statement),DatabaseError>{
+        self.require_object_schema(&name)?;
         if self.catalog.contains_key(&name){return Err(error("table already exists"));}
         if self.catalog.len()>=self.limits.max_tables{return Err(error("catalog limit"));}
         let (types,result)=self.select_typed(source)?;
@@ -794,6 +832,7 @@ impl Database{
             return Err(error("CTAS destination unavailable"));
         }
         let mut staged=Database::new(self.limits);
+        staged.schemas=self.schemas.clone();
         staged.execute_statement(create)?;
         let result=staged.execute_statement(insert)?;
         let entry=staged.catalog.remove(&name).ok_or_else(||error("invalid CTAS staging"))?;
@@ -919,6 +958,7 @@ impl Database{
         use sql::AlterAction;
         let action=match action{
             AlterAction::RenameTable(to)=>{
+                self.require_object_schema(&to)?;
                 if !self.catalog.contains_key(name){return Err(error("unknown table"));}
                 if self.catalog.contains_key(&to){return Err(error("table already exists"));}
                 let entry=self.catalog.remove(name).expect("validated table");
@@ -1037,6 +1077,8 @@ impl Database{
                     Statement::Create(name,..)|Statement::CreateAs(name,_)=>self.catalog.contains_key(name),
                     Statement::Drop(name)=>!self.catalog.contains_key(name),
                     Statement::DropType(name)=>!self.type_aliases.contains_key(name),
+                    Statement::CreateSchema(name)=>self.schema_exists(name),
+                    Statement::DropSchema(name,_)=>!self.schema_exists(name),
                     _=>return Err(error("invalid conditional DDL")),
                 };
                 Ok(if skip{None}else{Some(*inner)})
@@ -1087,7 +1129,10 @@ impl Database{
             Statement::Begin=>{self.begin()?;Ok(ResultSet::Affected(0))}
             Statement::Commit=>{self.commit()?;Ok(ResultSet::Affected(0))}
             Statement::Rollback=>{self.rollback()?;Ok(ResultSet::Affected(0))}
+            Statement::CreateSchema(name)=>self.create_schema(name),
+            Statement::DropSchema(name,cascade)=>self.drop_schema(&name,cascade),
             Statement::CreateType(name,ty)=>{
+                self.require_object_schema(&name)?;
                 if !valid_type_alias_name(&name){return Err(error("reserved or invalid type name"));}
                 if self.type_aliases.contains_key(&name){return Err(error("type already exists"));}
                 if self.type_aliases.len()>=1024{return Err(error("type catalog limit"));}
@@ -1111,6 +1156,7 @@ impl Database{
                 Ok(ResultSet::Affected(0))
             }
             Statement::Create(name,columns,checks,specs,foreign)=>{
+                self.require_object_schema(&name)?;
                 if self.catalog.contains_key(&name){return Err(error("table already exists"));}
                 if self.catalog.len()>=self.limits.max_tables || columns.len()>256{
                     return Err(error("catalog or schema limit"));}
@@ -1259,7 +1305,7 @@ impl Database{
         self.with_main_scope(s,Self::select_scoped)
     }
     fn select_scoped(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
-        let _clock_scope=ClockScope::enter(self.transaction.as_ref().map(|(_,_,t)|*t)).map_err(DatabaseError::Sql)?;
+        let _clock_scope=ClockScope::enter(self.transaction.as_ref().map(|(_,_,t,_)|*t)).map_err(DatabaseError::Sql)?;
         let _random_scope=RandomScope::enter(self.random_state.clone());
         if !window::has_window(&s)&&s.grouping_sets.is_none()&&s.having.is_none(){
             if let Some(result)=self.try_closed_series_aggregate(&s)?{return Ok(result);}
@@ -2088,7 +2134,8 @@ mod native_map_sql_tests{
 }
 
 
-fn valid_type_alias_name(name:&str)->bool{
+fn valid_type_alias_name(key:&str)->bool{
+    let Some((_,name))=sql::object_parts(key)else{return false;};
     name.len()<=255&&sql::catalog_identifier(name)&&
         LogicalType::parse(name).is_none()&&!matches!(name,"tuple"|"struct"|"union"|"enum"|"map"|"decimal"|"numeric"|"time"|"timestamp"|"double"|"json")
 }

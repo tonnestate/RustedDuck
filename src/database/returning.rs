@@ -24,7 +24,7 @@ impl Output{
                     for (i,name) in entry.names.iter().enumerate(){out.add(entry,i,name.clone())?;}
                 }
                 ReturnItem::Column(name,alias)=>{
-                    if name.qualifier.as_deref().is_some_and(|q|q!=table){
+                    if name.qualifier.as_deref().is_some_and(|q|q!=crate::sql::object_leaf(table)){
                         return Err(error("unknown RETURNING qualifier"));
                     }
                     let i=entry.names.iter().position(|c|c==&name.column)

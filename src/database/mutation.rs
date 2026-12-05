@@ -10,7 +10,7 @@ use crate::wide;
 use std::collections::BTreeMap;
 
 fn bind(name:&Name,table:&str,columns:&[String])->Result<usize,DatabaseError>{
-    if name.qualifier.as_ref().is_some_and(|q|q!=table){
+    if name.qualifier.as_ref().is_some_and(|q|q!=crate::sql::object_leaf(table)){
         return Err(error("unknown mutation qualifier"));
     }
     columns.iter().position(|c|c==&name.column)
