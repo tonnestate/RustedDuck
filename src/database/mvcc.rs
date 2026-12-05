@@ -886,22 +886,37 @@ impl SqlConnection{
     /// Return an independent bounded-memory SQL scan. No result rows
     /// are buffered on the connection. The scan owns its provider reader;
     /// later iteration failures are reported by the reader, not the
-    /// originating transaction. Only stable provider relations qualify.
+    /// originating transaction. Stable provider relations, registered native
+    /// snapshots and ordinary stored tables are supported.
     #[cfg(feature="arrow")]
     pub fn query_arrow_stream(&mut self,query:&str)->Result<super::arrow::ArrowSqlScan,DatabaseError>{
-        fn open(view:&Database,registered:&BTreeMap<String,RegisteredArrow>,query:&str)->Result<super::arrow::ArrowSqlScan,DatabaseError>{
+        fn open(view:&Database,registered:&mut BTreeMap<String,RegisteredArrow>,query:&str)->Result<super::arrow::ArrowSqlScan,DatabaseError>{
+            use super::arrow::{ArrowScanSource,ArrowSqlScan,scan::NativeScanSource};
             let stmt=sql::parse_with_types(query,&view.type_aliases).map_err(DatabaseError::Sql)?;
             let Statement::Select(source)=stmt else{return Err(error("Arrow stream requires SELECT"));};
-            try_arrow_scan(view,registered,&source)?.ok_or_else(||error("query requires general materialized SQL execution"))
+            if let Some(scan)=try_arrow_scan(view,registered,&source)?{return Ok(scan);}
+            let unsupported=||error("query requires general materialized SQL execution");
+            let name=super::arrow::scan::relation_name(&source).ok_or_else(unsupported)?;
+            // Never reopen a repeatable external provider through a
+            // materialized fallback when its SQL shape is unsupported.
+            let entry=if let Some(reg)=registered.get_mut(name){
+                if view.catalog.contains_key(name){return Err(error(format!("registered Arrow name conflicts with catalog: {name}")));}
+                if matches!(reg,RegisteredArrow::Source{..}){return Err(unsupported());}
+                reg.entry(name,view.limits)?
+            }else{
+                view.catalog.get(name).ok_or_else(||error("unknown Arrow scan table"))?
+            };
+            let native=NativeScanSource::new(entry)?;
+            ArrowSqlScan::open(&native,native.schema(),name,&source,view.limits)?.ok_or_else(unsupported)
         }
         if let Some(tx)=self.active.as_mut(){
             if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
-            let result=open(&tx.view,&self.registered_arrow,query);
+            let result=open(&tx.view,&mut self.registered_arrow,query);
             if result.is_err(){tx.failed=true;}
             result
         }else{
             let tx=self.shared.start(self.random.clone())?;
-            open(&tx.view,&self.registered_arrow,query)
+            open(&tx.view,&mut self.registered_arrow,query)
         }
     }
     #[cfg(feature="arrow")]
@@ -2039,6 +2054,27 @@ mod arrow_mvcc_tests{
         assert_eq!(a.query_arrow("SELECT x FROM input").unwrap().num_rows(),1);
     }
     fn reader_for_test(v:i64)->impl RecordBatchReader{reader(v)}
+    #[test]
+    fn native_arrow_stream_keeps_snapshot_and_supports_qualified_sources(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE SCHEMA analytics; CREATE TABLE analytics.t(x BIGINT, unused VARCHAR); INSERT INTO analytics.t VALUES (1,'a'),(2,'b'),(3,'c')").unwrap();
+        let mut reader=a.query_arrow_stream("SELECT x FROM analytics.t WHERE x>=2 LIMIT 2").unwrap();
+        b.execute("UPDATE analytics.t SET x=100 WHERE x=2").unwrap();
+        drop(a);drop(b);drop(db);
+        let batch=reader.next().unwrap().unwrap();
+        let x=batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(x.values().as_ref(),&[2,3]);assert!(reader.next().is_none());
+    }
+    #[test]
+    fn native_registered_arrow_stream_is_independent_of_unregistration(){
+        let db=MvccDatabase::default();let mut a=db.connect();
+        a.register_arrow("input",reader(7)).unwrap();
+        let mut stream=a.query_arrow_stream("SELECT x FROM input").unwrap();
+        a.unregister_arrow("input").unwrap();
+        let out=stream.next().unwrap().unwrap();
+        assert_eq!(out.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0),7);
+        assert!(stream.next().is_none());
+    }
     #[test]
     fn arrow_registration_is_session_local_read_only_and_survives_rollback(){
         let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
