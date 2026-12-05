@@ -528,6 +528,69 @@ mod tests{
         assert!(verify_boolean(2,&[a,b,a],target,&bits));
     }
 
+    fn overlapping_ambient_blocks()->Vec<Column>{
+        // The ambient graph is connected through coordinate four,
+        // but the independent column basis exposes two direct summands.
+        let a=unit(0).add(unit(4));let b=unit(1).add(unit(4));
+        let c=unit(2).add(unit(4));let d=unit(3).add(unit(4));
+        cols(&[a,b,a.add(b),c,d,c.add(d)])
+    }
+    #[test]
+    fn delta_updates_only_changed_affine_groups_in_connected_ambient_graph(){
+        let l=ReachLimits::default();let columns=overlapping_ambient_blocks();
+        let mut stats=ReachStats::default();
+        let mut plan=ResidualPlan::build(&columns,None,&mut stats,l).unwrap();
+        assert_eq!(plan.components.len(),1);
+        assert_eq!(plan.components[0].groups.len(),2);
+        assert_eq!(stats.quotient_delta_transfer_builds,1);
+        let fixed=columns[0].value.neg().add(columns[1].value.neg());
+        let target=fixed.add(columns[3].value);
+        let mut selected=vec![false;6];let mut stats=ReachStats::default();
+        assert!(plan.solve(target,&mut selected,&mut stats,l).unwrap());
+        assert_eq!(stats.quotient_delta_group_solves,2);
+        let target=target.add(columns[4].value);
+        let mut selected=vec![false;6];let mut stats=ReachStats::default();
+        assert!(plan.solve(target,&mut selected,&mut stats,l).unwrap());
+        assert_eq!(stats.quotient_delta_coordinates,2);
+        assert_eq!(stats.quotient_delta_group_hits,1);
+        assert_eq!(stats.quotient_delta_group_solves,1);
+        assert_eq!(stats.quotient_residual_target_hits,0);
+        let values:Vec<_>=columns.iter().map(|c|c.value).collect();
+        assert!(verify_boolean(5,&values,target,&selected));
+    }
+    #[test]
+    fn sparse_transfer_matches_cold_reduction_even_outside_linear_span(){
+        let l=ReachLimits::default();let columns=overlapping_ambient_blocks();
+        let mut plan=ResidualPlan::build(&columns,None,&mut ReachStats::default(),l).unwrap();
+        let component=&mut plan.components[0];
+        let mut stats=ReachStats::default();
+        for n in 0..243usize{
+            let trits:Vec<_>=(0..5).map(|p|((n/3usize.pow(p))%3) as u8).collect();
+            let target=TritVector::from_trits(&trits).unwrap();
+            let actual=component.reduce_delta(target,&mut stats,l).unwrap();
+            let expected=reduce_target(target,&component.basis,&mut ReachStats::default(),l).unwrap();
+            assert_eq!(actual,expected);
+        }
+        assert!(stats.quotient_delta_reductions>200);
+    }
+    #[test]
+    fn unchanged_group_state_survives_more_than_four_distinct_targets(){
+        let l=ReachLimits::default();let columns=overlapping_ambient_blocks();
+        let mut plan=ResidualPlan::build(&columns,None,&mut ReachStats::default(),l).unwrap();
+        let a=columns[0].value;let b=columns[1].value;
+        let c=columns[3].value;let d=columns[4].value;
+        let fixed=a.neg().add(b.neg());
+        let values:Vec<_>=columns.iter().map(|c|c.value).collect();
+        for (i,t) in [TritVector::ZERO,c,d,c.add(d),c.neg().add(d),c.add(d.neg()),c.neg().add(d.neg())].into_iter().enumerate(){
+            let target=fixed.add(t);
+            let mut selected=vec![false;6];let mut stats=ReachStats::default();
+            assert!(plan.solve(target,&mut selected,&mut stats,l).unwrap());
+            assert!(verify_boolean(5,&values,target,&selected));
+            assert_eq!(stats.quotient_delta_group_hits,usize::from(i>0));
+        }
+        assert_eq!(plan.components[0].targets.len(),4);
+    }
+
     #[test]
     fn every_small_prepared_target_matches_the_cold_solver(){
         let l=ReachLimits::default();
