@@ -94,6 +94,26 @@ The same graph with the same pinned input revisions produces the same artifact i
 
 Use `lookup_materialized_graph` with the graph and selected commit for a fast read without arithmetic execution. Optional `include_payload: true` returns the stored bytes. The lookup checks exact recipe equality, dependency pins, provenance and freshness. Its assurance is explicitly `freshness_only`: a raw writer or untrusted import can forge a consistent-looking artifact. Use `materialize_graph` for arithmetic comparison or the existing `verify_graph` operation for independent cold replay before relying on untrusted results. Rebind the input revisions after changes; never silently use stale artifacts. Historical artifacts remain retrievable at their original snapshots.
 
+## Demand-driven graph refresh
+
+Use `plan_demanded_graphs` before updating a named stored computation. Supply the immutable baseline commit, current commit, requested output keys and the explicit write allowlist. Example structure:
+
+```json
+{"op":"plan_demanded_graphs","at":"3","baseline":"2","requested":[{"kind":"state","name":"report"}],"allowed":[{"kind":"state","name":"report"},{"kind":"state","name":"subtotal"}]}
+```
+
+All example IDs and names are illustrative. The baseline must be an ancestor of the selected commit. The returned `dependency_graphs` includes only the requested outputs and reachable allowed graph ancestors, including explicitly consumed graph recipe objects. Preview is read-only and does not execute arithmetic. It is not a proof of freshness or authorization.
+
+After checking the closure, use `refresh_demanded_graphs` with the branch and exact current head:
+
+```json
+{"op":"refresh_demanded_graphs","branch":"main","expected":"3","baseline":"2","requested":[{"kind":"state","name":"report"}],"allowed":[{"kind":"state","name":"report"},{"kind":"state","name":"subtotal"}]}
+```
+
+Only impacted members of the demand closure are recomputed. The existing refresh engine independently replays the baseline for selected changes, validates provenance, orders dependencies and updates atomically. Non-requested graphs stay unchanged, even if stale. Unsupported intermediaries and blocked prerequisites are not silently re-pinned. Changed recipes, refutations and stale head errors require explicit reconciliation. Recheck the returned commit before consuming the current results; freshness is not truth.
+
+Content-addressed `mvc:materialized:v1:` artifacts are excluded from in-place graph refresh. Rebind the input revisions and materialize a new key instead. This preserves historical identity. No model invocation, background scheduler, tool execution or automatic mutation on reads is introduced.
+
 ## Error handling
 
 For `stale_head`, reread the head and reconcile the change before issuing another write. For `stale_revision`, recover current evidence rather than rewriting the original claim. For `review_required`, resolve missing or stale premises. Do not automatically retry `publication_uncertain`, `poisoned` or `storage_error`: close the process, reopen the store and inspect the committed state first.
