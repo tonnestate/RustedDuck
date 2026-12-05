@@ -694,7 +694,7 @@ mod difference_tests{
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum CalendarCall{MakeDate,MakeTime,MakeTimestamp,MakeTimestampMs,MakeTimestampNs,LastDay,Epoch,EpochMs,EpochUs,EpochNs,Julian,DayName,MonthName,DynamicPart,DynamicTrunc,DynamicDiff,DynamicSub,ToInterval(Part),ToTimestamp,NormalizedInterval,TimeBucket,MakeTimestampTz,TimezoneConvert,Age}
+pub(crate) enum CalendarCall{MakeDate,MakeTime,MakeTimestamp,MakeTimestampMs,MakeTimestampNs,LastDay,Epoch,EpochMs,EpochUs,EpochNs,Julian,DayName,MonthName,DynamicPart,DynamicTrunc,DynamicDiff,DynamicSub,ToInterval(Part),ToTimestamp,NormalizedInterval,TimeBucket,MakeTimestampTz,TimezoneConvert,Age,CurrentDate,CurrentTimestamp,CurrentTime,LocalTimestamp,LocalTime}
 impl CalendarCall{
     pub(crate) fn parse(s:&str)->Option<Self>{
         use CalendarCall::*;
@@ -710,7 +710,9 @@ impl CalendarCall{
             "to_seconds"=>ToInterval(Part::Second),"to_milliseconds"=>ToInterval(Part::Millisecond),
             "to_microseconds"=>ToInterval(Part::Microsecond),
             "to_timestamp"=>ToTimestamp,"normalized_interval"=>NormalizedInterval,"time_bucket"=>TimeBucket,"make_timestamptz"=>MakeTimestampTz,
-            "age"=>Age,"last_day"=>LastDay,"epoch"=>Epoch,"epoch_ms"=>EpochMs,"epoch_us"=>EpochUs,"epoch_ns"=>EpochNs,
+            "age"=>Age,"today"=>CurrentDate,"current_date"=>CurrentDate,"now"|"get_current_timestamp"|"transaction_timestamp"|"current_timestamp"=>CurrentTimestamp,
+            "current_time"=>CurrentTime,"localtimestamp"=>LocalTimestamp,"localtime"=>LocalTime,
+            "last_day"=>LastDay,"epoch"=>Epoch,"epoch_ms"=>EpochMs,"epoch_us"=>EpochUs,"epoch_ns"=>EpochNs,
             _=>return None,
         })
     }
@@ -727,11 +729,22 @@ impl CalendarCall{
                 Part::Week=>"to_weeks",Part::Day=>"to_days",Part::Hour=>"to_hours",Part::Minute=>"to_minutes",
                 Part::Second=>"to_seconds",Part::Millisecond=>"to_milliseconds",Part::Microsecond=>"to_microseconds",
                 _=>"unsupported_interval_unit",
-            },ToTimestamp=>"to_timestamp",NormalizedInterval=>"normalized_interval",TimeBucket=>"time_bucket",MakeTimestampTz=>"make_timestamptz",TimezoneConvert=>"timezone",Age=>"age"}
+            },ToTimestamp=>"to_timestamp",NormalizedInterval=>"normalized_interval",TimeBucket=>"time_bucket",MakeTimestampTz=>"make_timestamptz",TimezoneConvert=>"timezone",Age=>"age",CurrentDate=>"current_date",CurrentTimestamp=>"current_timestamp",CurrentTime=>"current_time",LocalTimestamp=>"localtimestamp",LocalTime=>"localtime"}
     }
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         use CalendarCall::*;
-        match self{MakeDate|MakeTime|DynamicDiff|DynamicSub=>n==3,DynamicPart|DynamicTrunc|Age=>n==2,TimeBucket=>n==2||n==3,TimezoneConvert=>n==2,MakeTimestampTz=>n==1||n==6||n==7,MakeTimestamp=>n==1||n==6,_=>n==1}
+        match self{MakeDate|MakeTime|DynamicDiff|DynamicSub=>n==3,DynamicPart|DynamicTrunc=>n==2,Age=>n==1||n==2,CurrentDate|CurrentTimestamp|CurrentTime|LocalTimestamp|LocalTime=>n==0,TimeBucket=>n==2||n==3,TimezoneConvert=>n==2,MakeTimestampTz=>n==1||n==6||n==7,MakeTimestamp=>n==1||n==6,_=>n==1}
+    }
+    pub(crate) fn is_clock(self)->bool{matches!(self,Self::CurrentDate|Self::CurrentTimestamp|Self::CurrentTime|Self::LocalTimestamp|Self::LocalTime)}
+    pub(crate) fn clock_value(self,t:i64)->Result<i64,String>{
+        use CalendarCall::*;
+        match self{
+            CurrentDate=>Ok(i64::from(timestamp_to_date(t))),
+            CurrentTimestamp|LocalTimestamp=>Ok(t),
+            LocalTime=>Ok(t.rem_euclid(MICROS_PER_DAY)),
+            CurrentTime=>encode_time_tz(t.rem_euclid(MICROS_PER_DAY),0),
+            _=>Err("not a clock function".into()),
+        }
     }
     pub(crate) fn is_dynamic(self)->bool{matches!(self,Self::DynamicPart|Self::DynamicTrunc|Self::DynamicDiff|Self::DynamicSub)}
     pub(crate) fn is_constructor(self)->bool{matches!(self,Self::MakeDate|Self::MakeTime|Self::MakeTimestamp|Self::MakeTimestampMs|Self::MakeTimestampNs|Self::MakeTimestampTz)}
@@ -741,6 +754,8 @@ impl CalendarCall{
         match self{MakeDate|LastDay=>LogicalType::Date,MakeTime=>LogicalType::Time,MakeTimestamp|MakeTimestampMs=>LogicalType::Timestamp,
             MakeTimestampNs=>LogicalType::TimestampNs,DynamicTrunc=>LogicalType::Timestamp,Epoch|Julian=>LogicalType::Double,
             ToTimestamp|MakeTimestampTz=>LogicalType::TimestampTz,TimeBucket|TimezoneConvert=>LogicalType::Timestamp,ToInterval(_)|NormalizedInterval|Age=>LogicalType::Interval,
+            CurrentDate=>LogicalType::Date,CurrentTimestamp=>LogicalType::TimestampTz,CurrentTime=>LogicalType::TimeTz,
+            LocalTimestamp=>LogicalType::Timestamp,LocalTime=>LogicalType::Time,
             DayName|MonthName=>LogicalType::Varchar,_=>LogicalType::BigInt}
     }
     pub(crate) fn construct(self,ints:&[i64],seconds:Option<f64>)->Result<i64,String>{
@@ -1398,5 +1413,19 @@ mod age_and_interval_epoch_tests{
         assert_eq!(CalendarCall::EpochUs.interval_epoch(v),Ok(31_104_000_000_000));
         assert_eq!(CalendarCall::EpochMs.interval_epoch(Interval{months:0,days:1,micros:-1}),Ok(86_400_000));
         assert!(CalendarCall::EpochNs.interval_epoch(Interval{months:i32::MAX,days:0,micros:0}).is_err());
+    }
+}
+
+#[cfg(test)]
+mod clock_coordinate_tests{
+    use super::*;
+    #[test]
+    fn pre_epoch_clock_uses_euclidean_days(){
+        use CalendarCall::*;
+        assert_eq!(CurrentDate.clock_value(-1),Ok(-1));
+        assert_eq!(CurrentTimestamp.clock_value(-1),Ok(-1));
+        assert_eq!(LocalTimestamp.clock_value(-1),Ok(-1));
+        assert_eq!(LocalTime.clock_value(-1),Ok(MICROS_PER_DAY-1));
+        assert_eq!(CurrentTime.clock_value(-1).ok().and_then(decode_time_tz),Some((MICROS_PER_DAY-1,0)));
     }
 }
