@@ -4,6 +4,7 @@
 //! similar values. Updates are atomic; old snapshots remain readable.
 //! Native factor API with explicit versioned checkpoints, not SQL views.
 mod checkpoint;
+pub use checkpoint::{encode_factor_payload,decode_factor_payload};
 mod delta;
 pub use delta::DependencyDeltaStats;
 mod wal;
@@ -68,7 +69,23 @@ enum Operator{
     Project(NodeId,Vec<Var>),
     Bucket(Vec<NodeId>,Var),
 }
+/// Read-only canonical operator view for portable recipe verification.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum FactorOperation{
+    Source,
+    Join(usize,usize),
+    Project(usize,Vec<Var>),
+    Contract(Vec<usize>,Var),
+}
 impl Operator{
+    fn public(&self)->FactorOperation{
+        match self{
+            Self::Source=>FactorOperation::Source,
+            Self::Join(a,b)=>FactorOperation::Join(a.0,b.0),
+            Self::Project(a,scope)=>FactorOperation::Project(a.0,scope.clone()),
+            Self::Bucket(ids,var)=>FactorOperation::Contract(ids.iter().map(|id|id.0).collect(),*var),
+        }
+    }
     fn dependencies(&self)->Vec<NodeId>{
         match self{
             Self::Source=>Vec::new(),
@@ -235,6 +252,9 @@ impl DependencyGraph{
     /// Version is a depth within this lineage, not a globally unique ID.
     pub fn version(&self)->u64{self.version}
     pub fn node_count(&self)->usize{self.values.len()}
+    pub fn operation(&self,id:NodeId)->Result<FactorOperation>{
+        self.plan.operators.get(id.0).map(Operator::public).ok_or(DependencyError::UnknownNode(id))
+    }
     /// Resolve a stored ordinal in this plan family after restoration.
     pub fn node_id(&self,index:usize)->Option<NodeId>{(index<self.node_count()).then_some(NodeId(index))}
     pub fn value(&self,id:NodeId)->Result<&Value>{get(&self.values,id)}
