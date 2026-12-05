@@ -166,6 +166,8 @@ impl UnifiedDatabase{
                 number(&mut w,"scanned_observation_bytes",report.scanned_observation_bytes)?;
                 number(&mut w,"checked_tables",report.checked_tables)?;
                 number(&mut w,"checked_column_scopes",report.checked_column_scopes)?;
+                number(&mut w,"hashed_lane_blocks",report.hashed_lane_blocks)?;
+                number(&mut w,"reused_lane_blocks",report.reused_lane_blocks)?;
                 number(&mut w,"hashed_table_bytes",report.hashed_table_bytes)?;
                 w.raw(",\"observations\":[")?;
                 for (i,o) in report.observations.iter().enumerate(){
@@ -178,6 +180,15 @@ impl UnifiedDatabase{
                     number(&mut w,"table_count",o.table_count)?;
                     w.raw(",\"column_scoped\":")?;w.raw(if o.column_scoped{"true"}else{"false"})?;
                     number(&mut w,"column_count",o.column_count)?;
+                    w.raw(",\"block_scoped\":")?;w.raw(if o.block_scoped{"true"}else{"false"})?;
+                    w.raw(",\"schema_matches\":")?;
+                    w.raw(match o.schema_matches{Some(true)=>"true",Some(false)=>"false",None=>"null"})?;
+                    w.raw(",\"changed_blocks\":")?;
+                    if let Some(blocks)=&o.changed_blocks{
+                        w.raw("[")?;
+                        for (i,b) in blocks.iter().enumerate(){if i>0{w.raw(",")?;}w.string(&b.to_string())?;}
+                        w.raw("]")?;
+                    }else{w.raw("null")?;}
                     w.raw(",\"review_state\":")?;w.string(review_name(o.review_state))?;w.raw("}")?;
                 }
                 w.raw("],\"affected\":[")?;
