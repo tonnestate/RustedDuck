@@ -287,9 +287,9 @@ fn recover(db:&mut Database,file:&mut File,meta:SnapshotMeta)->Result<(u64,u64),
     Ok((last,offset))
 }
 
-/// The caller must ensure exclusive ownership of both path and path.wal
-/// for the full lifetime, including recovery and checkpoint. No locking
-/// or concurrent sessions are promised by this API.
+/// The native durable owner holds an OS-exclusive sidecar lock for
+/// recovery, all writes and checkpoint publication. Concurrent SQL
+/// sessions share this owner through MvccDatabase.
 pub struct DurableDatabase {
     db:Database,
     path:PathBuf,
@@ -298,6 +298,7 @@ pub struct DurableDatabase {
     bytes:u64,
     poisoned:bool,
     pending:Option<Vec<u8>>,
+    _owner_lock:File,
 }
 impl DurableDatabase {
     // The shared SQL coordinator is the sole durable owner. It builds a
@@ -323,7 +324,29 @@ impl DurableDatabase {
     pub fn open(path:impl AsRef<Path>,limits:Limits)->Result<Self,DatabaseError> {
         if !cfg!(unix){return Err(io::Error::new(io::ErrorKind::Unsupported,
             "durable journal currently requires Unix").into());}
-        let path=path.as_ref().to_path_buf();
+        // Resolve existing aliases and relative paths before locking.
+        // Never unlink the lock inode: dropping File releases the lock,
+        // including on process exit or crash.
+        let requested=path.as_ref();
+        let path=match std::fs::canonicalize(requested){
+            Ok(p)=>p,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{
+                if std::fs::symlink_metadata(requested).is_ok(){return Err(e.into());}
+                let parent=requested.parent().filter(|p|!p.as_os_str().is_empty())
+                    .unwrap_or_else(||Path::new("."));
+                let name=requested.file_name().ok_or_else(||invalid("invalid database filename"))?;
+                std::fs::canonicalize(parent)?.join(name)
+            }
+            Err(e)=>return Err(e.into()),
+        };
+        let mut lock_path=path.as_os_str().to_os_string();lock_path.push(".lock");
+        let owner_lock=OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(PathBuf::from(lock_path))?;
+        if !owner_lock.metadata()?.is_file(){return Err(invalid("database lock must be a regular file").into());}
+        owner_lock.try_lock().map_err(|e|match e{
+            std::fs::TryLockError::WouldBlock=>io::Error::new(io::ErrorKind::WouldBlock,"database already has a durable owner"),
+            std::fs::TryLockError::Error(e)=>e,
+        })?;
         let wal=journal_path(&path);
         let wal_exists=wal.try_exists()?;
         let (mut db,meta)=match storage::read_snapshot(&path,limits) {
@@ -360,7 +383,7 @@ impl DurableDatabase {
         }
         let mut log=open_log(&wal)?;
         let (sequence,bytes)=recover(&mut db,&mut log,meta)?;
-        Ok(Self{db,path,log,meta:SnapshotMeta{sequence,..meta},bytes,poisoned:false,pending:None})
+        Ok(Self{db,path,log,meta:SnapshotMeta{sequence,..meta},bytes,poisoned:false,pending:None,_owner_lock:owner_lock})
     }
 
     fn healthy(&self)->Result<(),DatabaseError> {
