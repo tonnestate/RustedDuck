@@ -8,8 +8,7 @@ use std::collections::hash_map::RandomState as HashRandomState;
 pub(super) const LEFT:&str="rd_arrow_join_left";
 pub(super) const RIGHT:&str="rd_arrow_join_right";
 pub(super) fn candidate(q:&Select)->bool{
-    q.relations.len()==2&&join_sources(q).is_some()&&!q.equalities.is_empty()&&
-    q.range_comparisons.is_empty()&&q.join_expressions.is_empty()&&q.join_predicates.is_empty()
+    q.relations.len()==2&&join_sources_for(q,true).is_some()
 }
 pub(super) struct BoundKeys{left:Vec<usize>,right:Vec<usize>,types:Vec<T>}
 fn exact_domain(t:T)->bool{
@@ -38,10 +37,13 @@ pub(super) fn bind(q:&Select,schemas:[&Schema;2])->Result<Option<BoundKeys>,Data
         let (l,r)=if a.0==0{(a.1,b.1)}else{(b.1,a.1)};
         let lt=logical_type(schemas[0].field(l)).map_err(arrow_error)?;
         let rt=logical_type(schemas[1].field(r)).map_err(arrow_error)?;
-        // Cross-type equality can involve recoding or rounding. Do
-        // not partition it using a merely similar physical encoding.
-        if lt!=rt||!exact_domain(lt){return Ok(None);}
-        keys.left.push(l);keys.right.push(r);keys.types.push(lt);
+        // A necessary equality alone is sufficient for partitioning.
+        // Narrow signed and unsigned integers embed losslessly in i128.
+        // Unsupported equalities remain in native ON, never in the
+        // hash key. With no safe key every row uses one replay bucket.
+        let common=if lt==rt&&exact_domain(lt){Some(lt)}
+            else if integer_type(lt)&&integer_type(rt){Some(T::HugeInt)}else{None};
+        if let Some(t)=common{keys.left.push(l);keys.right.push(r);keys.types.push(t);}
     }
     Ok(Some(keys))
 }
@@ -59,8 +61,9 @@ fn scalar_names(e:&sql::Scalar,add:&mut impl FnMut(&Name)->Result<(),DatabaseErr
     use sql::Scalar::*;
     match e{
         Column(n)=>add(n),
-        Cast(a,..)|Not(a)=>scalar_names(a,add),
-        Binary(_,a,b)|Logic(_,a,b)=>{scalar_names(a,add)?;scalar_names(b,add)},
+        Cast(a,..)|Not(a)|TemporalPart(_,a,_)=>scalar_names(a,add),
+        Binary(_,a,b)|Logic(_,a,b)|TemporalDiff(_,a,b,_)=>{scalar_names(a,add)?;scalar_names(b,add)},
+        BinaryCall(_,args)|ListCall(_,args)|TemporalCall(_,args)=>{for a in args{scalar_names(a,add)?;}Ok(())},
         Literal(_)|WideLiteral(_)|RealLiteral(_)|TextLiteral(_)|Boolean(_)=>Ok(()),
         _=>Err(error("unsupported partition JOIN scalar dependency")),
     }
@@ -81,8 +84,11 @@ pub(super) fn projection(q:&Select,schemas:[&Schema;2])->Result<[Vec<usize>;2],D
     if q.items.iter().any(|i|matches!(i,Item::Star)){
         for i in 0..if q.joins[0].existence(){1}else{2}{needed[i].extend(0..schemas[i].fields().len());}
     }
-    let mut add=|name:&Name|{
-        let (i,c)=resolve(q,schemas,name)?;needed[i].insert(c);Ok(())
+    let mut add=|name:&Name|->Result<(),DatabaseError>{
+        let (i,c)=if q.joins[0].existence(){
+            (0,bind_name(name,schemas[0],&q.relations[0].alias)?)
+        }else{resolve(q,schemas,name)?};
+        needed[i].insert(c);Ok(())
     };
     for item in &q.items{
         match item{
@@ -91,9 +97,20 @@ pub(super) fn projection(q:&Select,schemas:[&Schema;2])->Result<[Vec<usize>;2],D
             _=>return Err(error("unsupported partition JOIN projection dependency")),
         }
     }
-    for (a,b) in &q.equalities{add(a)?;add(b)?;}
     if let Some(c)=q.filter.as_ref(){condition_names(c,&mut add)?;}
-    if needed.iter().any(|p|p.is_empty()){return Err(error("partition JOIN source has no key columns"));}
+    let mut add=|name:&Name|->Result<(),DatabaseError>{
+        let (i,c)=resolve(q,schemas,name)?;needed[i].insert(c);Ok(())
+    };
+    for (a,b) in &q.equalities{add(a)?;add(b)?;}
+    for (a,_,b) in &q.range_comparisons{add(a)?;add(b)?;}
+    for (_,a,_,b) in &q.join_expressions{scalar_names(a,&mut add)?;scalar_names(b,&mut add)?;}
+    for (_,p) in &q.join_predicates{scalar_names(p,&mut add)?;}
+    for (i,p) in needed.iter_mut().enumerate(){
+        if p.is_empty(){
+            if schemas[i].fields().is_empty(){return Err(error("empty partition JOIN source schema"));}
+            p.insert(0);
+        }
+    }
     Ok(needed.map(|p|p.into_iter().collect()))
 }
 pub(super) fn side_filter(q:&Select,schemas:[&Schema;2],side:usize)->Result<Option<Condition>,DatabaseError>{
@@ -308,6 +325,7 @@ impl HeavyBucket{
                             // that ON is decided, apply WHERE and the
                             // projection to the retained occurrences.
                             q.relations.truncate(1);q.joins.clear();q.equalities.clear();
+                            q.range_comparisons.clear();q.join_expressions.clear();q.join_predicates.clear();
                         }
                         let rows=k.run(q,&selected,&[])?;
                         if !rows.is_empty(){return Ok(Some(rows));}
