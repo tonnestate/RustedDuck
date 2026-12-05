@@ -72,6 +72,41 @@ fn git_provider(path:PathBuf,native:bool)->std::result::Result<Box<dyn rustedduc
 }
 
 #[cfg(unix)]
+fn git_sync_provider(path:PathBuf,native:bool,remote:Option<&str>)
+    ->std::result::Result<Box<dyn rustedduck::version::GitVersionProvider>,rustedduck::version::ExternalVerifyError>{
+    #[cfg(feature="gitoxide-network")]
+    if let Some(url)=remote.filter(|url|native&&url.starts_with("https://")){
+        use rustedduck::version::{GitoxideProvider,GitNetworkLimits,ExternalVerifyError};
+        fn env(name:&str)->std::result::Result<Option<String>,ExternalVerifyError>{
+            match std::env::var(name){
+                Ok(s)=>Ok(Some(s)),Err(std::env::VarError::NotPresent)=>Ok(None),
+                Err(_)=>Err(ExternalVerifyError::RemoteRejected),
+            }
+        }
+        fn number(name:&str,default:u64)->std::result::Result<u64,ExternalVerifyError>{
+            env(name)?.map(|s|s.parse().map_err(|_|ExternalVerifyError::Limit))
+                .transpose().map(|v|v.unwrap_or(default))
+        }
+        let defaults=GitNetworkLimits::default();
+        let limits=GitNetworkLimits{
+            max_transfer_bytes:number("RD_GIT_TRANSFER_BYTES",defaults.max_transfer_bytes)?,
+            max_decode_bytes:number("RD_GIT_DECODE_BYTES",defaults.max_decode_bytes)?,
+            max_requests:number("RD_GIT_MAX_REQUESTS",defaults.max_requests)?,
+            timeout_seconds:number("RD_GIT_TIMEOUT_SECONDS",defaults.timeout_seconds)?,
+        };
+        let mut provider=GitoxideProvider::new(path)?.with_network_limits(limits)?;
+        match (env("RD_GIT_HTTPS_USERNAME")?,env("RD_GIT_HTTPS_TOKEN")?){
+            (None,None)=>{},
+            (Some(user),Some(token))=>{provider=provider.with_https_credentials(url,user,token)?;}
+            _=>return Err(ExternalVerifyError::AuthenticationRejected),
+        }
+        return Ok(Box::new(provider));
+    }
+    let _=remote;
+    git_provider(path,native)
+}
+
+#[cfg(unix)]
 fn sync_git_cli(mut args:impl Iterator<Item=std::ffi::OsString>,retain:bool,remote:bool,native:bool)->io::Result<()>{
     use rustedduck::version::{DurableVersionStore,DurableVersionLimits,UnifiedDatabase,UnifiedLimits,UnifiedCommand,UnifiedReply,LocalGitProvider};
     const USAGE:&str="usage: rustedduck --sync-git[-retained|-remote] memory|unified DIRECTORY BRANCH EXPECTED NAME PROVIDER GIT_DIR MAX_BYTES [REMOTE for -remote]";
@@ -91,7 +126,7 @@ fn sync_git_cli(mut args:impl Iterator<Item=std::ffi::OsString>,retain:bool,remo
     let fail=|e:rustedduck::version::ExternalVerifyError|{
         println!("{{\"ok\":false,\"error\":\"{}\"}}",e.code());io::Error::other("Git synchronization failed")
     };
-    let provider=git_provider(path,native).map_err(fail)?;
+    let provider=git_sync_provider(path,native,url.as_deref()).map_err(fail)?;
     match mode.as_str(){
         "memory"=>{
             let mut db=DurableVersionStore::open(dir,DurableVersionLimits::default()).map_err(|_|io::Error::other("memory store open failed"))?;
