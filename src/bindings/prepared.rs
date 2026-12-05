@@ -28,23 +28,33 @@ pub(super) fn parameter_index(id:u64,name:&str)->Outcome<usize>{
 }
 pub(super) fn bound_parameter_type(id:u64,index:usize)->Outcome<Option<crate::types::LogicalType>>{
     use crate::types::LogicalType as T;
-    let s=statement(id)?;let s=s.lock().map_err(|_|poisoned())?;
-    connection(s.connection)?;
+    let s=statement(id)?;
     let index=index.checked_sub(1).ok_or_else(||argument("parameter index is one-based"))?;
-    let value=s.values.get(index).ok_or_else(||argument("parameter index out of range"))?;
-    // Exact C input types must not be reconstructed from their magnitude.
-    if let Some(t)=s.bound_types[index]{return Ok(Some(t));}
-    Ok(match value{
-        None|Some(ParameterValue::Null)=>None,
-        Some(ParameterValue::Boolean(_))=>Some(T::Boolean),
-        Some(ParameterValue::Signed(n))=>Some(if i32::try_from(*n).is_ok(){T::Integer}else if i64::try_from(*n).is_ok(){T::BigInt}else{T::HugeInt}),
-        Some(ParameterValue::Unsigned(n))=>Some(if u64::try_from(*n).is_ok(){T::UBigInt}else{T::UHugeInt}),
-        Some(ParameterValue::Double(_))=>Some(T::Double),
-        Some(ParameterValue::Decimal(d))=>Some(T::Decimal(d.ty())),
-        Some(ParameterValue::Text(_))=>Some(T::Varchar),
-        Some(ParameterValue::TypedText(t,_))=>Some(*t),
-        Some(ParameterValue::Structured(p))=>Some(p.logical_type()),
-    })
+    let (connection_id,template,bound)={
+        let s=s.lock().map_err(|_|poisoned())?;
+        let value=s.values.get(index).ok_or_else(||argument("parameter index out of range"))?;
+        let bound=s.bound_types[index].or_else(||match value{
+            None|Some(ParameterValue::Null)=>None,
+            Some(ParameterValue::Boolean(_))=>Some(T::Boolean),
+            Some(ParameterValue::Signed(n))=>Some(if i32::try_from(*n).is_ok(){T::Integer}else if i64::try_from(*n).is_ok(){T::BigInt}else{T::HugeInt}),
+            Some(ParameterValue::Unsigned(n))=>Some(if u64::try_from(*n).is_ok(){T::UBigInt}else{T::UHugeInt}),
+            Some(ParameterValue::Double(_))=>Some(T::Double),
+            Some(ParameterValue::Decimal(d))=>Some(T::Decimal(d.ty())),
+            Some(ParameterValue::Text(_))=>Some(T::Varchar),
+            Some(ParameterValue::TypedText(t,_))=>Some(*t),
+            Some(ParameterValue::Structured(p))=>Some(p.logical_type()),
+        });
+        (s.connection,s.template.clone(),bound)
+    };
+    // Never hold the statement mutex while acquiring the connection.
+    // Avoid reentrant blocking if queried by a foreign callback.
+    let c=connection(connection_id)?;
+    let result=match c.try_lock(){
+        Ok(c)=>Ok(c.infer_prepared_parameters(&template).ok()
+            .and_then(|types|types.get(index).copied().flatten()).or(bound)),
+        Err(std::sync::TryLockError::WouldBlock)=>Ok(bound),
+        Err(std::sync::TryLockError::Poisoned(_))=>Err(poisoned()),
+    };result
 }
 /// Register an already extracted native template. The same registry
 /// owns both directly prepared and extracted statements.
