@@ -1325,6 +1325,90 @@ mod tests{
         assert_eq!(got,expected);
     }
     #[test]
+    fn multiway_streamed_join_chains_match_native_results(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE a(k BIGINT,x BIGINT); CREATE TABLE b(k BIGINT,y BIGINT); CREATE TABLE d(k BIGINT,z BIGINT); INSERT INTO a VALUES (1,10),(2,20),(NULL,30); INSERT INTO a VALUES (1,40); INSERT INTO b VALUES (1,5),(1,6),(3,7); INSERT INTO d VALUES (5,50),(6,60),(NULL,70)").unwrap();
+        for q in [
+            "SELECT a.x,b.y,d.z FROM a JOIN b ON a.k=b.k JOIN d ON b.y=d.k ORDER BY 1,2,3",
+            "SELECT a.x,b.y,d.z FROM a LEFT JOIN b ON a.k=b.k LEFT JOIN d ON b.y=d.k ORDER BY 1,2,3",
+            "SELECT a.x,b.y,d.z FROM a JOIN b ON a.k=b.k JOIN d ON b.y<d.k ORDER BY 1,2,3",
+            "SELECT a.x,b.y,d.z FROM a LEFT JOIN b ON a.k=b.k JOIN d ON b.y=d.k ORDER BY 1,2,3",
+        ]{
+            let expected=c.execute_typed(q).unwrap();
+            let got=c.query_arrow_stream(q).unwrap().collect_sql().unwrap();
+            assert_eq!(got,expected,"{q}");
+        }
+    }
+    #[test]
+    fn partitioned_arrow_equijoins_preserve_outer_rows_and_push_only_required_columns(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        let make=|payload:&str,unused:&str,keys:Vec<Vec<Option<i64>>>,values:Vec<Vec<i64>>,requests:Arc<Mutex<Vec<ArrowScanRequest>>>|{
+            let schema=Arc::new(Schema::new(vec![Field::new("k",DataType::Int64,true),Field::new(payload,DataType::Int64,true),Field::new(unused,DataType::Int32,true)]));
+            let batches=keys.into_iter().zip(values).map(|(k,v)|{
+                let n=k.len();RecordBatch::try_new(schema.clone(),vec![Arc::new(Int64Array::from(k)),Arc::new(Int64Array::from(v)),Arc::new(Int32Array::from(vec![99;n]))]).unwrap()
+            }).collect();
+            Arc::new(Source{schema,batches,requests,reads:Arc::new(AtomicUsize::new(0))})
+        };
+        let lr=Arc::new(Mutex::new(Vec::new()));let rr=Arc::new(Mutex::new(Vec::new()));
+        c.register_arrow_source("a",make("x","unused_l",vec![vec![Some(1),None],vec![Some(1),Some(3)]],vec![vec![10,20],vec![30,40]],lr.clone())).unwrap();
+        c.register_arrow_source("b",make("y","unused_r",vec![vec![Some(1),None],vec![Some(1),Some(2)]],vec![vec![5,8],vec![6,7]],rr.clone())).unwrap();
+        for q in [
+            "SELECT a.x,b.y FROM a JOIN b ON a.k=b.k WHERE a.x>10 AND b.y>=5 ORDER BY 1,2",
+            "SELECT a.x,b.y FROM a LEFT JOIN b ON a.k=b.k ORDER BY 1,2",
+            "SELECT a.x,b.y FROM a RIGHT JOIN b ON a.k=b.k ORDER BY 1,2",
+            "SELECT a.x,b.y FROM a FULL JOIN b ON a.k=b.k WHERE a.x IS NULL OR b.y IS NULL ORDER BY 1,2",
+            "SELECT a.x FROM a SEMI JOIN b ON a.k=b.k ORDER BY 1",
+            "SELECT a.x FROM a ANTI JOIN b ON a.k=b.k ORDER BY 1",
+        ]{
+            let expected=c.execute_typed(q).unwrap();
+            lr.lock().unwrap().clear();rr.lock().unwrap().clear();
+            let stream=c.query_arrow_stream(q).unwrap();assert!(stream.partition_join.is_some(),"{q}");
+            let got=stream.collect_sql().unwrap();assert_eq!(got,expected,"{q}");
+            assert_eq!(lr.lock().unwrap()[0].projection,vec![0,1]);
+            assert_eq!(rr.lock().unwrap()[0].projection,if q.contains("SEMI JOIN")||q.contains("ANTI JOIN"){vec![0]}else{vec![0,1]});
+            if q.contains("WHERE a.x>10"){
+                assert_eq!(lr.lock().unwrap()[0].predicate,Some(ArrowScanPredicate::Integer{column:1,op:Compare::Gt,value:Some(10)}));
+                assert_eq!(rr.lock().unwrap()[0].predicate,Some(ArrowScanPredicate::Integer{column:1,op:Compare::Ge,value:Some(5)}));
+            }
+        }
+    }
+    #[test]
+    fn ordered_framed_and_qualify_windows_match_native_across_spilled_partitions(){
+        let schema=Arc::new(Schema::new(vec![Field::new("g",DataType::Int64,true),Field::new("x",DataType::Int64,true),Field::new("unused",DataType::Int32,true)]));
+        let batch=|g:Vec<Option<i64>>,x:Vec<i64>|RecordBatch::try_new(schema.clone(),vec![Arc::new(Int64Array::from(g)),Arc::new(Int64Array::from(x)),Arc::new(Int32Array::from(vec![9,8,7]))]).unwrap();
+        let batches=vec![batch(vec![Some(1),None,Some(1)],vec![30,20,10]),batch(vec![None,Some(1),Some(2)],vec![40,50,60])];
+        let requests=Arc::new(Mutex::new(Vec::new()));
+        let db=MvccDatabase::new(Limits{max_factor_rows:2,..Limits::default()});let mut c=db.connect();
+        c.register_arrow_source("input",Arc::new(Source{schema,batches,requests:requests.clone(),reads:Arc::new(AtomicUsize::new(0))})).unwrap();
+        for q in [
+            "SELECT x,ROW_NUMBER() OVER (PARTITION BY g ORDER BY x DESC) AS n FROM input ORDER BY x",
+            "SELECT x,LEAD(x) OVER (PARTITION BY g ORDER BY x) AS p,SUM(x) OVER (PARTITION BY g ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM input ORDER BY x",
+            "SELECT x,RANK() OVER (PARTITION BY g ORDER BY x DESC) AS n FROM input QUALIFY n<=2 ORDER BY x",
+        ]{
+            let expected=c.execute_typed(q).unwrap();
+            requests.lock().unwrap().clear();
+            let stream=c.query_arrow_stream(q).unwrap();assert!(stream.partitioned.is_some(),"{q}");
+            let got=stream.collect_sql().unwrap();assert_eq!(got,expected,"{q}");
+            assert_eq!(requests.lock().unwrap()[0].projection,vec![0,1]);
+        }
+    }
+    #[test]
+    fn spilled_distinct_group_and_set_state_preserves_global_rows(){
+        let db=MvccDatabase::new(Limits{max_factor_rows:2,..Limits::default()});let mut c=db.connect();
+        c.execute("CREATE TABLE a(g BIGINT,x BIGINT); INSERT INTO a VALUES (1,10),(1,10),(2,20),(3,30),(NULL,40),(NULL,40); CREATE TABLE b(g BIGINT); INSERT INTO b VALUES (1),(NULL),(4)").unwrap();
+        for q in [
+            "SELECT DISTINCT g FROM a ORDER BY g NULLS LAST",
+            "SELECT g,COUNT(*),COUNT(DISTINCT x),SUM(x) FROM a GROUP BY g ORDER BY g NULLS LAST",
+            "SELECT g FROM a INTERSECT ALL SELECT g FROM b ORDER BY g NULLS LAST",
+            "SELECT g FROM a EXCEPT ALL SELECT g FROM b ORDER BY g NULLS LAST",
+            "SELECT g FROM a UNION SELECT g FROM b ORDER BY g NULLS LAST",
+        ]{
+            let expected=c.execute_typed(q).unwrap();
+            let got=c.query_arrow_stream(q).unwrap().collect_sql().unwrap();
+            assert_eq!(got,expected,"{q}");
+        }
+    }
+    #[test]
     fn native_and_streamed_stateful_queries_agree_on_typed_rows(){
         let db=MvccDatabase::default();let mut c=db.connect();
         c.execute("CREATE TABLE t(g BIGINT,x DECIMAL(20,2)); INSERT INTO t VALUES (1,1.25),(1,2.50),(NULL,NULL); INSERT INTO t VALUES (1,1.25),(2,-3.00),(NULL,4.00)").unwrap();
