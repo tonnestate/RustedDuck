@@ -61,10 +61,19 @@ extension. Nested scalar support follows the existing native nested codec.
 Arrow child nullability constraints normalize to native nullable children;
 map keys remain non-null and unique.
 
+Import accepts exact Date64, all Arrow time units, timezone-bearing timestamps
+(normalized to UTC microseconds), duration and interval units, Float16,
+Decimal32/64/128/256 up to native precision 38, fixed-size binary and list
+views. Overflow, non-midnight Date64 and sub-microsecond precision loss
+are rejected. TIMETZ uses rustedduck.timetz UTF-8 extension storage;
+BITSTRING uses rustedduck.bitstring.v1 binary storage with validated native
+bit length/padding. These two extensions are RustedDuck-specific, not
+standardized Arrow logical types. Original timestamp timezone labels are
+not retained by the native UTC domain.
+
 ## Remaining obligations
 
-TIMETZ, BITSTRING, alternative time-zone metadata and time units, remaining
-Arrow encodings, SQL Arrow registration/scan interfaces,
+Remaining Arrow encodings, SQL Arrow registration/scan interfaces,
 DuckDB-specific Arrow C API and language bindings, zero-copy-compatible
 physical lanes and cross-implementation conformance tests.
 IPC parsing uses arrow-rs; the adapter applies native resource bounds

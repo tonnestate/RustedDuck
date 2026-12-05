@@ -21,6 +21,8 @@ const MAX_BATCH_BYTES:usize=256*1024*1024;
 const MAX_BATCHES:usize=1_048_576;
 const LOGICAL:&str="rustedduck.logical_type";
 const EXTENSION:&str="ARROW:extension:name";
+const TIMETZ_EXT:&str="rustedduck.timetz";
+const BITSTRING_EXT:&str="rustedduck.bitstring.v1";
 
 fn invalid(s:impl Into<String>)->ArrowError{ArrowError::InvalidArgumentError(s.into())}
 fn db_error(e:DatabaseError)->ArrowError{invalid(format!("RustedDuck: {e:?}"))}
@@ -63,6 +65,8 @@ fn field(name:&str,t:LogicalType,nullable:bool)->Result<Field,ArrowError>{
         Boolean=>DataType::Boolean,Float=>DataType::Float32,Double=>DataType::Float64,
         Decimal(d)=>DataType::Decimal128(d.width(),d.scale() as i8),
         Varchar=>DataType::Utf8,Blob=>DataType::Binary,
+        TimeTz=>{metadata.insert(EXTENSION.into(),TIMETZ_EXT.into());DataType::Utf8},
+        BitString=>{metadata.insert(EXTENSION.into(),BITSTRING_EXT.into());DataType::Binary},
         Date=>DataType::Date32,Time=>DataType::Time64(TimeUnit::Microsecond),
         TimestampS=>DataType::Timestamp(TimeUnit::Second,None),
         TimestampMs=>DataType::Timestamp(TimeUnit::Millisecond,None),
@@ -92,6 +96,8 @@ fn logical_type_at(f:&Field,depth:usize)->Result<LogicalType,ArrowError>{
     }
     if let Some(ext)=f.metadata().get(EXTENSION){
         if ext=="arrow.uuid"&&f.data_type()==&DataType::FixedSizeBinary(16){return Ok(Uuid);}
+        if ext==TIMETZ_EXT&&matches!(f.data_type(),DataType::Utf8|DataType::LargeUtf8|DataType::Utf8View){return Ok(TimeTz);}
+        if ext==BITSTRING_EXT&&matches!(f.data_type(),DataType::Binary|DataType::LargeBinary|DataType::BinaryView){return Ok(BitString);}
         return Err(invalid(format!("unsupported Arrow extension {ext}")));
     }
     if let Some(tag)=f.metadata().get(LOGICAL){
@@ -104,19 +110,20 @@ fn logical_type_at(f:&Field,depth:usize)->Result<LogicalType,ArrowError>{
     Ok(match f.data_type(){
         DataType::Int8=>TinyInt,DataType::Int16=>SmallInt,DataType::Int32=>Integer,DataType::Int64=>BigInt,
         DataType::UInt8=>UTinyInt,DataType::UInt16=>USmallInt,DataType::UInt32=>UInteger,DataType::UInt64=>UBigInt,
-        DataType::Boolean=>Boolean,DataType::Float32=>Float,DataType::Float64=>Double,
-        DataType::Decimal128(p,s)=>Decimal(crate::numeric::DecimalType::new(*p,u8::try_from(*s).map_err(|_|invalid("negative decimal scale"))?)
+        DataType::Boolean=>Boolean,DataType::Float16|DataType::Float32=>Float,DataType::Float64=>Double,
+        DataType::Decimal32(p,s)|DataType::Decimal64(p,s)|DataType::Decimal128(p,s)|DataType::Decimal256(p,s)=>Decimal(crate::numeric::DecimalType::new(*p,u8::try_from(*s).map_err(|_|invalid("negative decimal scale"))?)
             .map_err(|_|invalid("unsupported decimal precision/scale"))?),
         DataType::Utf8|DataType::LargeUtf8|DataType::Utf8View=>Varchar,
-        DataType::Binary|DataType::LargeBinary|DataType::BinaryView=>Blob,
-        DataType::Date32=>Date,DataType::Time64(TimeUnit::Microsecond)=>Time,
+        DataType::Binary|DataType::LargeBinary|DataType::BinaryView|DataType::FixedSizeBinary(_)=>Blob,
+        DataType::Date32|DataType::Date64=>Date,
+        DataType::Time32(TimeUnit::Second|TimeUnit::Millisecond)|DataType::Time64(TimeUnit::Microsecond|TimeUnit::Nanosecond)=>Time,
         DataType::Timestamp(TimeUnit::Second,None)=>TimestampS,
         DataType::Timestamp(TimeUnit::Millisecond,None)=>TimestampMs,
         DataType::Timestamp(TimeUnit::Microsecond,None)=>Timestamp,
         DataType::Timestamp(TimeUnit::Nanosecond,None)=>TimestampNs,
-        DataType::Timestamp(TimeUnit::Microsecond,Some(tz)) if tz.as_ref()=="UTC"=>TimestampTz,
-        DataType::Interval(IntervalUnit::MonthDayNano)=>Interval,
-        DataType::List(child)|DataType::LargeList(child)=>{
+        DataType::Timestamp(_,Some(tz)) if !tz.is_empty()=>TimestampTz,
+        DataType::Interval(_)|DataType::Duration(_)=>Interval,
+        DataType::List(child)|DataType::LargeList(child)|DataType::ListView(child)|DataType::LargeListView(child)=>{
             match sequence_type(logical_type_at(child,depth+1)?,None){
                 Ok(t)=>t,Err(_)=>return nested_bridge::logical_type(f,depth),
             }
@@ -220,6 +227,21 @@ fn array(t:LogicalType,values:&[Value])->Result<ArrayRef,ArrowError>{
     Ok(result)
 }
 fn down<A:Array+'static>(a:&dyn Array)->Result<&A,ArrowError>{a.as_any().downcast_ref::<A>().ok_or_else(mismatch)}
+fn exact_micros(n:i64,unit:&TimeUnit)->Result<i64,ArrowError>{
+    match unit{
+        TimeUnit::Second=>n.checked_mul(1_000_000).ok_or_else(||invalid("temporal conversion overflow")),
+        TimeUnit::Millisecond=>n.checked_mul(1_000).ok_or_else(||invalid("temporal conversion overflow")),
+        TimeUnit::Microsecond=>Ok(n),
+        TimeUnit::Nanosecond if n%1000==0=>Ok(n/1000),
+        TimeUnit::Nanosecond=>Err(invalid("temporal conversion would lose sub-microsecond precision")),
+    }
+}
+fn decimal256_signed(n:i256)->Result<i128,ArrowError>{
+    let bytes=n.to_le_bytes();let lo=i128::from_le_bytes(bytes[..16].try_into().unwrap());
+    let sign=if lo<0{255}else{0};
+    if bytes[16..].iter().any(|b|*b!=sign){return Err(invalid("decimal coefficient exceeds native range"));}
+    Ok(lo)
+}
 fn value(a:&dyn Array,t:LogicalType,i:usize)->Result<Value,ArrowError>{
     use LogicalType::*;
     if a.is_null(i){return Ok(Value::Null);}
@@ -260,26 +282,114 @@ fn value(a:&dyn Array,t:LogicalType,i:usize)->Result<Value,ArrowError>{
             }
         }
         Boolean=>val!(BooleanArray,Value::Boolean),
-        Float=>Value::float(down::<Float32Array>(a)?.value(i) as f64),
+        Float=>Value::float(match a.data_type(){DataType::Float16=>down::<Float16Array>(a)?.value(i).to_f32() as f64,_=>down::<Float32Array>(a)?.value(i) as f64}),
         Double=>Value::float(down::<Float64Array>(a)?.value(i)),
-        Decimal(d)=>Value::Decimal(crate::numeric::Decimal::from_scaled(d,down::<Decimal128Array>(a)?.value(i)).map_err(|_|invalid("decimal coefficient overflow"))?),
+        Decimal(d)=>{
+            let coefficient=match a.data_type(){
+                DataType::Decimal32(..)=>i128::from(down::<Decimal32Array>(a)?.value(i)),
+                DataType::Decimal64(..)=>i128::from(down::<Decimal64Array>(a)?.value(i)),
+                DataType::Decimal128(..)=>down::<Decimal128Array>(a)?.value(i),
+                DataType::Decimal256(..)=>decimal256_signed(down::<Decimal256Array>(a)?.value(i))?,
+                _=>return Err(mismatch()),
+            };
+            Value::Decimal(crate::numeric::Decimal::from_scaled(d,coefficient).map_err(|_|invalid("decimal coefficient overflow"))?)
+        }
         Varchar=>Value::Text(match a.data_type(){DataType::LargeUtf8=>Arc::from(down::<LargeStringArray>(a)?.value(i)),DataType::Utf8View=>Arc::from(down::<StringViewArray>(a)?.value(i)),_=>Arc::from(down::<StringArray>(a)?.value(i))}),
-        Blob=>Value::Blob(match a.data_type(){DataType::LargeBinary=>Arc::from(down::<LargeBinaryArray>(a)?.value(i)),DataType::BinaryView=>Arc::from(down::<BinaryViewArray>(a)?.value(i)),_=>Arc::from(down::<BinaryArray>(a)?.value(i))}),
-        Date=>val!(Date32Array,Value::Date),
-        Time=>{let n=down::<Time64MicrosecondArray>(a)?.value(i);if !(0..crate::temporal::MICROS_PER_DAY).contains(&n){return Err(invalid("invalid Arrow time"));}Value::Time(n)}
+        Blob=>Value::Blob(match a.data_type(){DataType::LargeBinary=>Arc::from(down::<LargeBinaryArray>(a)?.value(i)),DataType::BinaryView=>Arc::from(down::<BinaryViewArray>(a)?.value(i)),DataType::FixedSizeBinary(_)=>Arc::from(down::<FixedSizeBinaryArray>(a)?.value(i)),_=>Arc::from(down::<BinaryArray>(a)?.value(i))}),
+        TimeTz=>{
+            let mut b=arrow_array::builder::StringBuilder::new();
+            for v in values{match v{
+                Value::Null=>b.append_null(),
+                Value::TimeTz(n) if crate::temporal::decode_time_tz(*n).is_some()=>b.append_value(crate::temporal::format_time_tz(*n)),
+                _=>return Err(mismatch()),
+            }}
+            Arc::new(b.finish())
+        }
+        BitString=>{
+            let mut b=arrow_array::builder::BinaryBuilder::new();
+            for v in values{match v{
+                Value::Null=>b.append_null(),Value::BitString(n) if crate::bitstring::valid(n)=>b.append_value(n.as_ref()),_=>return Err(mismatch()),
+            }}
+            Arc::new(b.finish())
+        }
+        TimeTz=>{
+            let Value::Text(s)=value(a,Varchar,i)?else{return Err(mismatch());};
+            Value::TimeTz(crate::temporal::parse_time_tz(&s).map_err(invalid)?)
+        }
+        BitString=>{
+            let Value::Blob(b)=value(a,Blob,i)?else{return Err(mismatch());};
+            if !crate::bitstring::valid(&b){return Err(invalid("invalid Arrow bitstring payload"));}
+            Value::BitString(b)
+        }
+        Date=>{
+            let days=match a.data_type(){
+                DataType::Date32=>down::<Date32Array>(a)?.value(i),
+                DataType::Date64=>{
+                    let ms=down::<Date64Array>(a)?.value(i);
+                    if ms%86_400_000!=0{return Err(invalid("Arrow Date64 is not midnight"));}
+                    i32::try_from(ms/86_400_000).map_err(|_|invalid("Arrow date range"))?
+                }
+                _=>return Err(mismatch()),
+            };Value::Date(days)
+        }
+        Time=>{
+            let n=match a.data_type(){
+                DataType::Time32(TimeUnit::Second)=>exact_micros(i64::from(down::<Time32SecondArray>(a)?.value(i)),&TimeUnit::Second)?,
+                DataType::Time32(TimeUnit::Millisecond)=>exact_micros(i64::from(down::<Time32MillisecondArray>(a)?.value(i)),&TimeUnit::Millisecond)?,
+                DataType::Time64(TimeUnit::Microsecond)=>down::<Time64MicrosecondArray>(a)?.value(i),
+                DataType::Time64(TimeUnit::Nanosecond)=>exact_micros(down::<Time64NanosecondArray>(a)?.value(i),&TimeUnit::Nanosecond)?,
+                _=>return Err(mismatch()),
+            };
+            if !(0..crate::temporal::MICROS_PER_DAY).contains(&n){return Err(invalid("invalid Arrow time"));}
+            Value::Time(n)
+        }
         TimestampS=>val!(TimestampSecondArray,Value::TimestampS),
         TimestampMs=>val!(TimestampMillisecondArray,Value::TimestampMs),
         Timestamp=>val!(TimestampMicrosecondArray,Value::Timestamp),
         TimestampNs=>val!(TimestampNanosecondArray,Value::TimestampNs),
-        TimestampTz=>val!(TimestampMicrosecondArray,Value::TimestampTz),
-        Interval=>{let n=down::<IntervalMonthDayNanoArray>(a)?.value(i);if n.nanoseconds%1000!=0{return Err(invalid("interval loses sub-microsecond precision"));}
-            Value::Interval(crate::temporal::Interval{months:n.months,days:n.days,micros:n.nanoseconds/1000})}
+        TimestampTz=>{
+            let DataType::Timestamp(unit,Some(_))=a.data_type()else{return Err(mismatch());};
+            let n=match unit{
+                TimeUnit::Second=>down::<TimestampSecondArray>(a)?.value(i),
+                TimeUnit::Millisecond=>down::<TimestampMillisecondArray>(a)?.value(i),
+                TimeUnit::Microsecond=>down::<TimestampMicrosecondArray>(a)?.value(i),
+                TimeUnit::Nanosecond=>down::<TimestampNanosecondArray>(a)?.value(i),
+            };
+            Value::TimestampTz(exact_micros(n,unit)?)
+        }
+        Interval=>{
+            use crate::temporal::Interval as I;
+            let n=match a.data_type(){
+                DataType::Interval(IntervalUnit::YearMonth)=>I{months:down::<IntervalYearMonthArray>(a)?.value(i),days:0,micros:0},
+                DataType::Interval(IntervalUnit::DayTime)=>{
+                    let n=down::<IntervalDayTimeArray>(a)?.value(i);
+                    I{months:0,days:n.days,micros:i64::from(n.milliseconds)*1000}
+                }
+                DataType::Interval(IntervalUnit::MonthDayNano)=>{
+                    let n=down::<IntervalMonthDayNanoArray>(a)?.value(i);
+                    I{months:n.months,days:n.days,micros:exact_micros(n.nanoseconds,&TimeUnit::Nanosecond)?}
+                }
+                DataType::Duration(unit)=>{
+                    let n=match unit{
+                        TimeUnit::Second=>down::<DurationSecondArray>(a)?.value(i),
+                        TimeUnit::Millisecond=>down::<DurationMillisecondArray>(a)?.value(i),
+                        TimeUnit::Microsecond=>down::<DurationMicrosecondArray>(a)?.value(i),
+                        TimeUnit::Nanosecond=>down::<DurationNanosecondArray>(a)?.value(i),
+                    };
+                    I{months:0,days:0,micros:exact_micros(n,unit)?}
+                }
+                _=>return Err(mismatch()),
+            };
+            Value::Interval(n)
+        }
         Uuid=>Value::Uuid(u128::from_be_bytes(down::<FixedSizeBinaryArray>(a)?.value(i).try_into().map_err(|_|mismatch())?)),
         t if sequence_element(t).is_some()=>{
             let element=sequence_element(t).unwrap();
             let items=match a.data_type(){
                 DataType::List(_)=>down::<ListArray>(a)?.value(i),
                 DataType::LargeList(_)=>down::<LargeListArray>(a)?.value(i),
+                DataType::ListView(_)=>down::<ListViewArray>(a)?.value(i),
+                DataType::LargeListView(_)=>down::<LargeListViewArray>(a)?.value(i),
                 DataType::FixedSizeList(..)=>down::<FixedSizeListArray>(a)?.value(i),
                 _=>return Err(mismatch()),
             };
@@ -304,7 +414,7 @@ fn value(a:&dyn Array,t:LogicalType,i:usize)->Result<Value,ArrowError>{
 
 fn payload_bytes(v:&Value)->usize{
     match v{
-        Value::Text(s)=>s.len(),Value::Blob(b)=>b.len(),
+        Value::Text(s)=>s.len(),Value::Blob(b)|Value::BitString(b)=>b.len(),
         Value::Nested(_,b)|Value::Map(_,_,b)=>b.len().saturating_mul(2),
         Value::TextList(v)=>v.iter().map(|x|x.as_ref().map_or(8,|s|s.len().saturating_add(8))).fold(0usize,usize::saturating_add),
         Value::BigIntList(v)=>v.len().saturating_mul(16),
@@ -558,6 +668,44 @@ mod tests{
         let reader=ffi::import_stream(stream).unwrap();
         let batches=reader.collect::<Result<Vec<_>,_>>().unwrap();
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(),1);
+    }
+    #[test]
+    fn exact_temporal_normalization_and_extended_decimal_widths(){
+        let a=Date64Array::from(vec![Some(-86_400_000),Some(1)]);
+        assert_eq!(value(&a,LogicalType::Date,0).unwrap(),Value::Date(-1));
+        assert!(value(&a,LogicalType::Date,1).is_err());
+        let a=Time64NanosecondArray::from(vec![1000,1001]);
+        assert_eq!(value(&a,LogicalType::Time,0).unwrap(),Value::Time(1));
+        assert!(value(&a,LogicalType::Time,1).is_err());
+        let a=TimestampMillisecondArray::from(vec![-2,i64::MAX]).with_timezone("Europe/Berlin");
+        assert_eq!(value(&a,LogicalType::TimestampTz,0).unwrap(),Value::TimestampTz(-2000));
+        assert!(value(&a,LogicalType::TimestampTz,1).is_err());
+        let d=crate::numeric::DecimalType::new(8,3).unwrap();
+        let a=Decimal32Array::from(vec![12345]).with_precision_and_scale(8,3).unwrap();
+        assert_eq!(value(&a,LogicalType::Decimal(d),0).unwrap(),Value::Decimal(crate::numeric::Decimal::from_scaled(d,12345).unwrap()));
+    }
+    #[test]
+    fn native_special_types_roundtrip_without_discarding_offset_or_bit_length(){
+        let bit=crate::bitstring::BitString::parse("00101").unwrap();
+        for (t,v) in [(LogicalType::TimeTz,Value::TimeTz(crate::temporal::parse_time_tz("13:00:00.123456+05:30").unwrap())),
+            (LogicalType::BitString,Value::BitString(bit.into_bytes().into()))]{
+            let f=field("v",t,true).unwrap();let a=array(t,&[v.clone(),Value::Null]).unwrap();
+            assert_eq!(logical_type(&f).unwrap(),t);
+            assert_eq!(value(a.as_ref(),t,0).unwrap(),v);
+            assert_eq!(value(a.as_ref(),t,1).unwrap(),Value::Null);
+        }
+    }
+    #[cfg(feature="arrow-ipc-zstd")]
+    #[test]
+    fn zstd_stream_options_roundtrip(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(x BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1),(2),(NULL)").unwrap();
+        let options=arrow_ipc::writer::IpcWriteOptions::default().try_with_compression(Some(arrow_ipc::CompressionType::ZSTD)).unwrap();
+        let mut stream=Vec::new();
+        write_arrow_stream_with_options(&mut stream,db.arrow_table("main","t").unwrap(),options).unwrap();
+        db.import_arrow_stream("main","copy",stream.as_slice(),ImportMode::Create).unwrap();
+        assert_eq!(rows(&mut db,"SELECT * FROM copy"),rows(&mut db,"SELECT * FROM t"));
     }
     #[test]
     fn recursive_arrow_schema_roundtrip_through_ipc_and_native_catalog(){

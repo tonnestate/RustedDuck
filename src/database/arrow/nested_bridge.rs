@@ -104,7 +104,7 @@ fn from_field(f:&Field,depth:usize)->Result<T,ArrowError>{
             if fields.len()!=2||entries.is_nullable()||fields[0].is_nullable(){return Err(invalid("invalid Arrow map field schema"));}
             T::Map(Box::new(from_field(&fields[0],depth+1)?),Box::new(from_field(&fields[1],depth+1)?))
         }
-        DataType::List(child)|DataType::LargeList(child)=>T::List(Box::new(from_field(child,depth+1)?)),
+        DataType::List(child)|DataType::LargeList(child)|DataType::ListView(child)|DataType::LargeListView(child)=>T::List(Box::new(from_field(child,depth+1)?)),
         DataType::FixedSizeList(child,n)=>T::Array(Box::new(from_field(child,depth+1)?),u32::try_from(*n).map_err(|_|invalid("fixed list width"))?),
         _=>T::Scalar(super::logical_type_at(f,depth+1)?),
     };
@@ -291,6 +291,7 @@ fn decode(t:&T,a:&dyn Array,i:usize,left:&mut usize)->Result<V,ArrowError>{
         T::List(child)|T::Array(child,_)=>{
             let items=match a.data_type(){
                 DataType::List(_)=>down::<ListArray>(a)?.value(i),DataType::LargeList(_)=>down::<LargeListArray>(a)?.value(i),
+                DataType::ListView(_)=>down::<ListViewArray>(a)?.value(i),DataType::LargeListView(_)=>down::<LargeListViewArray>(a)?.value(i),
                 DataType::FixedSizeList(..)=>down::<FixedSizeListArray>(a)?.value(i),_=>return Err(mismatch())
             };
             if items.len()>nested::MAX_ELEMENTS||items.len()>*left{return Err(invalid("Arrow nested list limit"));}
