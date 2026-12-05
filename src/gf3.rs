@@ -3,6 +3,8 @@
 //! Quotient that line, repeat, and reconstruct binary choices backwards.
 //! This is an existence solver, not a count-preserving bag contraction.
 use std::collections::{BTreeMap,BTreeSet,VecDeque};
+mod normal;
+use normal::NormalCache;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Gf3Error{InvalidShape,WorkBudget,StateBudget,Invariant}
@@ -115,6 +117,10 @@ pub struct ReachStats{
     pub separator_duplicate_targets:usize,
     /// Tentative branches abandoned because a child exceeded its table cap.
     pub separator_deferred_branches:usize,
+    pub normal_cache_hits:usize,
+    pub normal_cache_misses:usize,
+    pub normal_cache_entries:usize,
+    pub normal_skipped:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
@@ -360,6 +366,7 @@ impl Propagation{
         Ok(())
     }
 }
+#[cfg(test)]
 fn solve_affine_component(system:&AffineSystem,selected:&mut [bool],
     stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
     solve_affine_component_inner(system,selected,stats,l,0)
@@ -623,6 +630,7 @@ fn solve_separator(system:&AffineSystem,cut:Separator,selected:&mut [bool],
     // coordinate mask and original variable indices are immutable for
     // this invocation. Only the exact ternary target varies.
     let mut memo=BTreeMap::<(usize,TritVector),Option<Vec<bool>>>::new();
+    let mut normal_cache=NormalCache::default();
     let mut witness_bits=0usize;
     let entry_cap=l.max_states.min(256);
     const MAX_MEMO_BITS:usize=65_536;
@@ -670,7 +678,7 @@ fn solve_separator(system:&AffineSystem,cut:Separator,selected:&mut [bool],
             // Conditioning can create new forced variables or parity
             // contractions. Re-run exact reductions for the child.
             // Budget errors are propagated, never memoized as false.
-            let ok=match solve_affine_component_inner(g,selected,stats,l,depth+1){
+            let ok=match normal_cache.solve(g,selected,stats,l,depth+1){
                 Ok(ok)=>ok,
                 Err(Gf3Error::StateBudget)=>{
                     // A different separator assignment may admit a
@@ -804,8 +812,13 @@ fn affine_partition(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
     Ok(groups.into_values().collect())
 }
 
+#[cfg(test)]
 fn residual_search(columns:&[Column],target:TritVector,selected:&mut [bool],
     stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
+    residual_search_cached(columns,target,selected,stats,l,&mut NormalCache::default())
+}
+fn residual_search_cached(columns:&[Column],target:TritVector,selected:&mut [bool],
+    stats:&mut ReachStats,l:ReachLimits,cache:&mut NormalCache)->Result<bool,Gf3Error>{
     let Some(system)=linear(columns,target,stats,l)?else{return Ok(false);};
     if system.target.twos==0{
         install_pivots(&system,system.target,selected);
@@ -815,7 +828,7 @@ fn residual_search(columns:&[Column],target:TritVector,selected:&mut [bool],
     let groups=affine_partition(&system,stats,l)?;
     stats.affine_components+=groups.len();
     for group in &groups{
-        if !solve_affine_component(group,selected,stats,l)?{return Ok(false);}
+        if !cache.solve(group,selected,stats,l,0)?{return Ok(false);}
     }
     Ok(true)
 }
@@ -854,9 +867,10 @@ fn solve_components(columns:&[Column],target:TritVector,selected:&mut [bool],
         entry.0|=bits;entry.1.push(c);
     }
     stats.residual_components=groups.len();stats.independent_residual=true;
+    let mut cache=NormalCache::default();
     for (_, (mask,columns)) in groups{
         let target=TritVector{ones:target.ones&mask,twos:target.twos&mask};
-        if !residual_search(&columns,target,selected,stats,l)?{return Ok(false);}
+        if !residual_search_cached(&columns,target,selected,stats,l,&mut cache)?{return Ok(false);}
     }
     Ok(true)
 }
@@ -1593,6 +1607,24 @@ mod tests{
         let mut selected=vec![false;original.len()];let mut stats=ReachStats::default();
         assert_eq!(solve_separator(&impossible_to_finish,cut,&mut selected,&mut stats,l,0),
             Err(Gf3Error::StateBudget));
+    }
+
+    #[test]
+    fn repeated_disjoint_affine_blocks_reuse_normalized_witnesses(){
+        let mut columns=Vec::new();let mut target=TritVector::ZERO;
+        for i in 0..16{
+            let a=TritVector{ones:1u128<<(2*i),twos:0};
+            let b=TritVector{ones:1u128<<(2*i+1),twos:0};
+            columns.extend([a,b,a.add(b)]);
+            target=target.add(a.neg()).add(b.neg());
+        }
+        let r=reach_boolean(32,&columns,target,ReachLimits::default()).unwrap();
+        assert_eq!(r.stats.residual_components,16);
+        assert_eq!(r.stats.normal_cache_hits,15);
+        assert_eq!(r.stats.normal_cache_misses,1);
+        assert_eq!(r.stats.normal_cache_entries,1);
+        assert_eq!(r.stats.forced_free_variables,1);
+        assert!(verify_boolean(32,&columns,target,&r.witness.unwrap()));
     }
 
     #[test]
