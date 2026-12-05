@@ -73,3 +73,21 @@ The C Stream capsule transfers ownership and preserves empty schemas.
 Run the opt-in Rust/PyArrow integration regression from this crate with
 `cargo test pyarrow_registration_ctas_and_cursor_remaining_rows -- --ignored`.
 No native build, Python runtime test, or full DuckDB compatibility is claimed.
+
+
+## Native snapshot table streaming
+
+Connection.arrow_table(table, schema="main") returns an owned PyArrow
+RecordBatchReader over the native table's MVCC snapshot. It retains
+immutable native blocks and converts one block at a time, including
+zero-copy-compatible lanes; no complete SQL row result is created.
+The reader can outlive the connection and does not see later committed
+mutations. Registered sources may first require native materialization
+when accessed through this table API; use query_arrow_stream for the
+admitted projected IPC scans instead.
+
+Two optional integration fixtures check the table snapshot after a
+write and connection close, and the IPC stream lifetime after
+unregister. Run them with a compatible PyArrow runtime and cargo test
+using --ignored. Compilation and execution have not been verified.
+General SQL joins, sorting and aggregation are not claimed to stream.

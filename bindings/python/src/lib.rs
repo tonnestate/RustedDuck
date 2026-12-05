@@ -187,6 +187,13 @@ impl Connection{
         let reader=with_connection(py,self.shared.clone(),move|c|c.query_arrow_stream(&sql).map_err(engine_error))?;
         Ok(python_stream_reader(py,reader)?.unbind())
     }
+    /// Retain the selected MVCC snapshot's immutable table blocks and
+    /// export one native block at a time through the Arrow C Stream.
+    #[pyo3(signature=(table,schema="main".to_owned()))]
+    fn arrow_table(&self,py:Python<'_>,table:String,schema:String)->PyResult<Py<PyAny>>{
+        let reader=with_connection(py,self.shared.clone(),move|c|c.arrow_table(&schema,&table).map_err(engine_error))?;
+        Ok(python_stream_reader(py,reader)?.unbind())
+    }
     fn unregister<'py>(slf:PyRef<'py,Self>,py:Python<'py>,view_name:String)->PyResult<PyRef<'py,Self>>{
         with_connection(py,slf.shared.clone(),move|c|c.unregister_arrow(&view_name).map_err(engine_error))?;
         Ok(slf)
@@ -343,6 +350,46 @@ impl Cursor{
 #[cfg(test)]
 mod arrow_tests{
     use super::*;
+    #[test]
+    #[ignore="requires an installed compatible PyArrow runtime"]
+    fn owned_table_reader_preserves_snapshot_after_write_and_close(){
+        Python::attach(|py|{
+            let c=Py::new(py,connect(py,":memory:".into()).unwrap()).unwrap();
+            let c=c.bind(py);
+            c.call_method1("execute",("CREATE TABLE t(x BIGINT); INSERT INTO t VALUES (1),(2)",)).unwrap();
+            let reader=c.call_method1("arrow_table",("t",)).unwrap();
+            c.call_method1("execute",("UPDATE t SET x=9",)).unwrap();
+            c.call_method0("close").unwrap();
+            let table=reader.call_method0("read_all").unwrap();
+            let values=table.call_method1("column",(0,)).unwrap().call_method0("to_pylist").unwrap();
+            assert_eq!(values.extract::<Vec<i64>>().unwrap(),vec![1,2]);
+        });
+    }
+    #[test]
+    #[ignore="requires an installed compatible PyArrow runtime"]
+    fn ipc_provider_query_stream_owns_reader_after_unregister(){
+        Python::attach(|py|{
+            let pa=PyModule::import(py,"pyarrow").unwrap();
+            let ipc=PyModule::import(py,"pyarrow.ipc").unwrap();
+            let data=PyDict::new(py);
+            data.set_item("x",vec![Some(1i64),None,Some(3),Some(4)]).unwrap();
+            let table=pa.call_method1("table",(data,)).unwrap();
+            let sink=pa.getattr("BufferOutputStream").unwrap().call0().unwrap();
+            let writer=ipc.call_method1("new_stream",(&sink,table.getattr("schema").unwrap())).unwrap();
+            writer.call_method1("write_table",(&table,)).unwrap();
+            writer.call_method0("close").unwrap();
+            let bytes=sink.call_method0("getvalue").unwrap().call_method0("to_pybytes").unwrap();
+            let c=Py::new(py,connect(py,":memory:".into()).unwrap()).unwrap();
+            let c=c.bind(py);
+            c.call_method1("register_arrow_ipc",("input",bytes)).unwrap();
+            let reader=c.call_method1("query_arrow_stream",("SELECT x FROM input WHERE x>1 LIMIT 1",)).unwrap();
+            c.call_method1("unregister",("input",)).unwrap();
+            c.call_method0("close").unwrap();
+            let table=reader.call_method0("read_all").unwrap();
+            let values=table.call_method1("column",(0,)).unwrap().call_method0("to_pylist").unwrap();
+            assert_eq!(values.extract::<Vec<i64>>().unwrap(),vec![3]);
+        });
+    }
     #[test]
     #[ignore="requires an installed compatible PyArrow runtime"]
     fn pyarrow_registration_ctas_and_cursor_remaining_rows(){
