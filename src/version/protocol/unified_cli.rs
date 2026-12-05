@@ -164,12 +164,17 @@ impl UnifiedDatabase{
                 number(&mut w,"knowledge_commit",report.knowledge_commit.0)?;
                 w.raw(",\"sql_snapshot_digest\":")?;w.hex(&report.sql_snapshot)?;
                 number(&mut w,"scanned_observation_bytes",report.scanned_observation_bytes)?;
+                number(&mut w,"checked_tables",report.checked_tables)?;
+                number(&mut w,"hashed_table_bytes",report.hashed_table_bytes)?;
                 w.raw(",\"observations\":[")?;
                 for (i,o) in report.observations.iter().enumerate(){
                     if i>0{w.raw(",")?;}
                     w.raw("{\"source\":")?;w.revision(&o.source)?;
                     w.raw(",\"captured_snapshot\":")?;w.hex(&o.captured_snapshot)?;
                     w.raw(",\"snapshot_matches\":")?;w.raw(if o.snapshot_matches{"true"}else{"false"})?;
+                    w.raw(",\"dependencies_match\":")?;w.raw(if o.dependencies_match{"true"}else{"false"})?;
+                    w.raw(",\"table_scoped\":")?;w.raw(if o.table_scoped{"true"}else{"false"})?;
+                    number(&mut w,"table_count",o.table_count)?;
                     w.raw(",\"review_state\":")?;w.string(review_name(o.review_state))?;w.raw("}")?;
                 }
                 w.raw("],\"affected\":[")?;
