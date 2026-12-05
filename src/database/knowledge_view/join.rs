@@ -1,7 +1,8 @@
 //! Exact additive decomposition of a bounded two-input INNER JOIN.
 //! Each matching row pair belongs to exactly one physical block pair.
-//! Outer/existence joins require global support and are not decomposed.
+//! Outer/existence joins instead use complete equality-key partitions.
 use super::*;
+mod partition;
 use sha2::{Digest,Sha256};
 
 const MAX_JOIN_PAIRS:usize=256;
@@ -17,15 +18,17 @@ impl Database{
     pub(super) fn try_incremental_join(&self,sql_text:&str,memo:&mut PairedResultMemo)
         ->Result<Option<(ResultSet,PairedResultStats)>,DatabaseError>{
         if sql_text.len()>65536{return Ok(None);}
-        let Some(tables)=self.paired_select_tables(sql_text)else{return Ok(None);};
+        let Some(tables)=self.paired_select_tables_impl(sql_text,true)else{return Ok(None);};
         let Statement::Select(s)=sql::parse_with_types(sql_text,&self.type_aliases).map_err(DatabaseError::Sql)? else{return Ok(None);};
-        if tables.len()!=2||s.relations.len()!=2||s.joins.as_slice()!=[sql::JoinType::Inner]||
+        if tables.len()!=2||s.relations.len()!=2||s.joins.len()!=1||
             !s.main_tables.is_empty()||s.equalities.is_empty()||!s.range_comparisons.is_empty()||
             s.distinct.is_some()||s.distinct_args.iter().any(|d|*d)||
             s.items.is_empty()||s.items.len()>256||s.items.len()!=s.aliases.len()||
             s.relations[0].alias==s.relations[1].alias{
             return Ok(None);
         }
+        let kind=s.joins[0];
+        let inner=kind==sql::JoinType::Inner;
         let names=[s.relations[0].table.as_str(),s.relations[1].table.as_str()];
         if names[0]==names[1]||names.iter().any(|n|!sql::catalog_identifier(n)){return Ok(None);}
         let Some(a)=self.catalog.get(names[0])else{return Ok(None);};
@@ -41,15 +44,20 @@ impl Database{
         // rows. For other plans conservatively bound every possible match,
         // even if the actual join would be smaller.
         let count_only=s.groups.is_empty()&&s.items.len()==1&&matches!(s.items[0],Item::Aggregate(Agg::Count,None));
-        if !count_only&&a.rows.checked_mul(b.rows).map_or(true,|n|n>self.limits.max_factor_rows){
+        // Bound native global work, not merely each local execution.
+        // Existence joins emit at most the left cardinality; outer joins
+        // can also emit unmatched rows in addition to matched products.
+        let upper=if kind.existence(){Some(a.rows)}else if inner{a.rows.checked_mul(b.rows)}
+            else{a.rows.checked_mul(b.rows).and_then(|n|n.checked_add(a.rows)?.checked_add(b.rows))};
+        if (!count_only||!inner)&&upper.map_or(true,|n|n>self.limits.max_factor_rows){
             return Ok(None);
         }
         let sizes=[a.table.block_count(),b.table.block_count()];
         let Some(pairs)=sizes[0].checked_mul(sizes[1])else{return Ok(None);};
-        if pairs>MAX_JOIN_PAIRS{return Ok(None);}
+        if inner&&pairs>MAX_JOIN_PAIRS{return Ok(None);}
         // Avoid pathological cold-path expansion and repeated scans.
         let scan=a.rows.saturating_mul(sizes[1]).saturating_add(b.rows.saturating_mul(sizes[0]));
-        if scan>MAX_JOIN_SCAN_ROWS{return Ok(None);}
+        if inner&&scan>MAX_JOIN_SCAN_ROWS{return Ok(None);}
         // The native binder validates the entire original query before
         // any result can be reused. This also establishes exact headings.
         let ResultSet::Rows{columns:headings,..}=self.paired_join_partial(names,[None,None],&s)?
@@ -71,9 +79,11 @@ impl Database{
             let Some(c)=resolve(n)else{return false;};
             columns[c.relation].insert(entries[c.relation].names[c.column].clone());true
         };
+        let mut key_lanes=[Vec::new(),Vec::new()];
         for (x,y) in &s.equalities{
             let (Some(xc),Some(yc))=(resolve(x),resolve(y))else{return Ok(None);};
             if xc.relation==yc.relation||!add(x)||!add(y){return Ok(None);}
+            key_lanes[xc.relation].push(xc.column);key_lanes[yc.relation].push(yc.column);
         }
         for item in &s.items{
             match item{
@@ -97,6 +107,12 @@ impl Database{
         }
         if s.filter.as_ref().is_some_and(|c|!predicate(c,0,&mut add)){return Ok(None);}
         drop(add);
+        // Native outer WHERE execution can select a different AVG
+        // finalizer. Until its equivalence is certified, keep that
+        // combination on the native path.
+        if kind.outer()&&s.filter.is_some()&&s.items.iter().any(|i|matches!(i,Item::Aggregate(Agg::Avg,_))){
+            return Ok(None);
+        }
         let output_column=|n:&Name|->Result<usize,DatabaseError>{
             let field=resolve(n).ok_or_else(||error("unknown incremental JOIN sort column"))?;
             s.items.iter().position(|item|matches!(item,Item::Column(c) if resolve(c)==Some(field)))
@@ -152,12 +168,16 @@ impl Database{
         // Pin only referenced columns, including both join-key sets.
         // Exact ordered schema names and selected lane identities bind
         // the cached plan. Changes in row count do not discard all pairs.
-        let mut schema=vec!["inner-join/v1".to_owned()];
+        let mut schema=vec![if inner{"inner-join/v1".to_owned()}else{format!("partition-join/v1/{kind:?}")}];
         for side in 0..2{
             schema.push(names[side].to_owned());schema.push(entries[side].names.len().to_string());
             schema.extend(entries[side].names.iter().cloned());
             schema.push(columns[side].len().to_string());
             schema.extend(columns[side].iter().cloned());
+        }
+        if !inner{
+            return self.try_partitioned_join(sql_text,names,entries,&columns,&key_lanes,
+                &s,&partial,plan,headings,schema,memo);
         }
         let mut fingerprints=storage::PairedBlockCache::new(self);
         let Some(left)=fingerprints.fingerprint(names[0],&columns[0],MAX_JOIN_PIN_BYTES)?else{return Ok(None);};
