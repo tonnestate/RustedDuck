@@ -228,7 +228,7 @@ fn grouped(q:&Select)->bool{
     !q.groups.is_empty()||q.items.iter().any(|i|matches!(i,Item::Aggregate(..)|Item::AggregateExpression(..)))
 }
 fn stream_projection(q:&Select)->bool{
-    if crate::database::window::has_window(q){return !grouped(q)&&q.distinct.is_none()&&(prefix_windows(q)||partition_window::keys(q).is_some());}
+    if crate::database::window::has_window(q){return !grouped(q)&&q.distinct.is_none()&&(prefix_windows(q)||partition_window::domains(q).is_some());}
     if !grouped(q){return q.items.iter().all(stream_item);}
     q.distinct.is_none()&&q.items.iter().all(|i|match i{
         Item::Column(_)|Item::Aggregate(..)=>true,
@@ -833,7 +833,7 @@ impl ArrowSqlScan{
         Ok(self)
     }
     fn open_partitioned(source:&dyn ArrowScanSource,schema:SchemaRef,table:&str,q:&Select,limits:Limits)->Result<Option<Self>,DatabaseError>{
-        let Some(keys)=partition_window::keys(q)else{return Ok(None);};
+        let Some(domains)=partition_window::domains(q)else{return Ok(None);};
         let mut query=q.clone();query.order.clear();query.limit=None;query.offset=0;
         let mut db=Database::new(limits);
         import_scan_table(&mut db,table,RecordBatchIterator::new(std::iter::empty::<Result<RecordBatch,ArrowError>>(),schema.clone()))?;
@@ -849,7 +849,7 @@ impl ArrowSqlScan{
         base.aliases=vec![None;base.items.len()];base.distinct_args=vec![false;base.items.len()];base.limit=if q.limit==Some(0){Some(0)}else{None};
         let Some(base)=Self::open(source,schema,table,&base,limits)?else{return Ok(None);};
         query.filter=None;
-        let plan=partition_window::PartitionWindowPlan::new(base,query.clone(),table,keys,columns.clone(),types.clone(),sort,limits)?;
+        let plan=partition_window::PartitionWindowPlan::new(base,query.clone(),table,domains,columns.clone(),types.clone(),sort,limits)?;
         let untyped=vec![false;types.len()];
         Ok(Some(Self{compound:None,join:None,partitioned:Some(Box::new(plan)),partition_join:None,untyped,reader:None,input:output.clone(),output,types:types.clone(),columns:columns.clone(),
             query,table:table.into(),limits,output_indices:Vec::new(),distinct:false,aggregate:None,window:None,
