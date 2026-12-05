@@ -6,6 +6,12 @@ use crate::{nested::{self,NestedType as N},types::LogicalType as T};
 use std::ffi::{c_char,c_void,CStr,CString};
 use std::ptr;
 
+#[cfg(feature="arrow-ffi")]
+#[path="duckdb_arrow.rs"]
+mod duckdb_arrow;
+#[cfg(feature="arrow-ffi")]
+pub use duckdb_arrow::*;
+
 #[repr(C)]
 pub struct DuckHandle{pub internal_ptr:*mut c_void}
 enum Handle{
