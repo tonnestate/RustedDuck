@@ -108,6 +108,9 @@ pub struct ReachStats{
     /// Child subproblems considered under separator assignments.
     pub separator_children:usize,
     pub separator_max_depth:usize,
+    pub separator_cache_hits:usize,
+    pub separator_cache_misses:usize,
+    pub separator_cache_entries:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
@@ -612,6 +615,13 @@ fn solve_separator(system:&AffineSystem,cut:Separator,selected:&mut [bool],
         let mask=g.pivot_columns.iter().fold(0u128,|m,&(p,_)|m|(1u128<<p));
         masks.push(mask);
     }
+    // Structural identity is implicit in the child index: its columns,
+    // coordinate mask and original variable indices are immutable for
+    // this invocation. Only the exact ternary target varies.
+    let mut memo=BTreeMap::<(usize,TritVector),Option<Vec<bool>>>::new();
+    let mut witness_bits=0usize;
+    let entry_cap=l.max_states.min(256);
+    const MAX_MEMO_BITS:usize=65_536;
     for assignment in 0..(1usize<<cut.columns.len()){
         tick(stats,l,1)?;
         stats.separator_assignments+=1;
@@ -624,16 +634,43 @@ fn solve_separator(system:&AffineSystem,cut:Separator,selected:&mut [bool],
             if take{target=target.sub(value);}
         }
         let mut feasible=true;
-        for (g,&mask) in groups.iter_mut().zip(&masks){
+        for (child,(g,&mask)) in groups.iter_mut().zip(&masks).enumerate(){
             tick(stats,l,1)?;
             stats.separator_children+=1;
             g.target=TritVector{ones:target.ones&mask,twos:target.twos&mask};
-            // Conditioning can create new forced variables or parity
-            // contractions. Re-run the exact reductions for the child,
-            // with the same bounded separator nesting depth.
-            if !solve_affine_component_inner(g,selected,stats,l,depth+1)?{
-                feasible=false;break;
+            let key=(child,g.target);
+            let indices=g.pivot_columns.iter().map(|&(_,i)|i)
+                .chain(g.free_columns.iter().map(|&(i,_)|i));
+            let count=g.pivot_columns.len()+g.free_columns.len();
+            if let Some(saved)=memo.get(&key){
+                stats.separator_cache_hits+=1;
+                match saved{
+                    None=>{feasible=false;break;}
+                    Some(bits)=>{
+                        if bits.len()!=count{return Err(Gf3Error::Invariant);}
+                        tick(stats,l,count)?;
+                        for (i,&value) in indices.zip(bits){selected[i]=value;}
+                        continue;
+                    }
+                }
             }
+            stats.separator_cache_misses+=1;
+            // Conditioning can create new forced variables or parity
+            // contractions. Re-run exact reductions for the child.
+            // Budget errors are propagated, never memoized as false.
+            let ok=solve_affine_component_inner(g,selected,stats,l,depth+1)?;
+            if memo.len()<entry_cap{
+                if !ok{
+                    memo.insert(key,None);stats.separator_cache_entries+=1;
+                }else if count<=MAX_MEMO_BITS.saturating_sub(witness_bits)&&
+                    count<=l.max_work.saturating_sub(stats.work)/4{
+                    tick(stats,l,count)?;
+                    let bits=indices.map(|i|selected[i]).collect();
+                    memo.insert(key,Some(bits));witness_bits+=count;
+                    stats.separator_cache_entries+=1;
+                }
+            }
+            if !ok{feasible=false;break;}
         }
         if feasible{return Ok(true);}
     }
@@ -1463,6 +1500,30 @@ mod tests{
                 assert!(forest_candidates_except(&system,Some(first),&mut stats,l).unwrap().contains(&second));
             }}
         }}}}
+    }
+
+    #[test]
+    fn separator_memo_reuses_exact_positive_and_negative_child_states(){
+        // Manually condition on two free variables. The first child's
+        // target is invariant, while the other two force both choices.
+        // Branches 00,01,10 fail; 11 succeeds. A positive first-child
+        // witness and a negative constant-row result are reused.
+        let original=[v(1,3),v(3,3),v(9,3),v(1,3),v(3,3),v(9,3)];
+        let system=AffineSystem{pivot_columns:vec![(0,0),(1,1),(2,2)],
+            free_columns:vec![(3,original[3]),(4,original[4]),(5,original[5])],target:v(26,3)};
+        let cut=Separator{columns:vec![(4,original[4]),(5,original[5])],groups:vec![
+            AffineSystem{pivot_columns:vec![(0,0)],free_columns:vec![(3,original[3])],target:v(2,3)},
+            AffineSystem{pivot_columns:vec![(1,1)],free_columns:vec![],target:v(6,3)},
+            AffineSystem{pivot_columns:vec![(2,2)],free_columns:vec![],target:v(18,3)},
+        ]};
+        let mut selected=vec![false;6];let mut stats=ReachStats::default();
+        assert!(solve_separator(&system,cut,&mut selected,&mut stats,ReachLimits::default(),0).unwrap());
+        assert_eq!(stats.separator_assignments,4);
+        assert_eq!(stats.separator_cache_hits,5);
+        assert_eq!(stats.separator_cache_misses,5);
+        assert_eq!(stats.separator_cache_entries,5);
+        assert!(selected.iter().all(|&x|x));
+        assert!(verify_boolean(3,&original,system.target,&selected));
     }
 
     #[test]
