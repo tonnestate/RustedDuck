@@ -124,6 +124,10 @@ struct ShellState {
     bail: bool,
     quit: bool,
     failed: bool,
+    echo: bool,
+    timer: bool,
+    redirected: Option<std::fs::File>,
+    once: Option<std::fs::File>,
 }
 
 fn sql_cli(mut args: impl Iterator<Item=std::ffi::OsString>) -> io::Result<()> {
@@ -253,6 +257,28 @@ fn dot_bool(value: &str) -> io::Result<bool> {
     }
 }
 
+// SQL LIKE matching without recursive backtracking. ASCII case folding
+// follows the catalog; Unicode code points are matched as single characters.
+fn shell_like(name: &str, pattern: &str) -> bool {
+    let name = name.to_ascii_lowercase().chars().collect::<Vec<_>>();
+    let pattern = pattern.to_ascii_lowercase();
+    let mut previous = vec![false; name.len() + 1];
+    previous[0] = true;
+    for token in pattern.chars() {
+        let mut next = vec![false; name.len() + 1];
+        next[0] = token == '%' && previous[0];
+        for i in 1..=name.len() {
+            next[i] = match token {
+                '%' => previous[i] || next[i-1],
+                '_' => previous[i-1],
+                c => previous[i-1] && name[i-1] == c,
+            };
+        }
+        previous = next;
+    }
+    previous[name.len()]
+}
+
 fn run_dot(database: &MvccDatabase, db: &mut rustedduck::database::SqlConnection,
     state: &mut ShellState, command: &str, out: &mut impl Write, err: &mut impl Write,
     depth: usize) -> io::Result<()> {
@@ -266,8 +292,50 @@ fn run_dot(database: &MvccDatabase, db: &mut rustedduck::database::SqlConnection
         [".bail", value] => state.bail = dot_bool(value)?,
         [".separator", value] => { validate_separator(value)?; state.output.separator = (*value).into(); }
         [".nullvalue", value] => state.output.null = Some((*value).into()),
-        [".print", rest @ ..] => writeln!(out, "{}", rest.join(" "))?,
-        [".help"] => writeln!(out, ".mode csv|tabs|list|json|jsonlines|trash\n.headers on|off\n.bail on|off\n.separator TEXT\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.checkpoint\n.compact\n.quit")?,
+        [".echo", value] => state.echo = dot_bool(value)?,
+        [".timer", value] => state.timer = dot_bool(value)?,
+        [".output"] | [".output", "stdout"] => { state.redirected = None; state.once = None; }
+        [".output", path] => {
+            if path.starts_with('|') { return Err(invalid_cli("pipe output is unsupported")); }
+            state.redirected = Some(std::fs::File::create(path)?);
+            state.once = None;
+        }
+        [".once", path] => {
+            if path.starts_with('|') { return Err(invalid_cli("pipe output is unsupported")); }
+            state.once = Some(std::fs::File::create(path)?);
+        }
+        [".show"] => {
+            writeln!(out, "mode: {}\nheaders: {}\nbail: {}\necho: {}\ntimer: {}\nseparator: {:?}\nnullvalue: {:?}",
+                state.output.mode_name(), state.output.header, state.bail, state.echo, state.timer,
+                state.output.separator, state.output.null_text())?;
+        }
+        [".tables" | ".indexes"] | [".tables" | ".indexes", _] => {
+            let kind = if args[0] == ".tables" { "table" } else { "index" };
+            let pattern = args.get(1).copied();
+            let objects = db.catalog_objects().map_err(|e| io::Error::other(format!("{e:?}")))?;
+            let mut once = state.once.take();
+            let mut target: &mut dyn Write = if let Some(file) = once.as_mut() { file }
+                else if let Some(file) = state.redirected.as_mut() { file } else { out };
+            for (schema, name, category) in objects {
+                if category != kind { continue; }
+                let qualified = if schema == "main" { name.clone() } else { format!("{schema}.{name}") };
+                if pattern.map_or(true, |p| shell_like(&qualified, p)) {
+                    writeln!(target, "{qualified}")?;
+                }
+            }
+            target.flush()?;
+        }
+        [".schemas"] => {
+            for schema in db.catalog_schemas().map_err(|e| io::Error::other(format!("{e:?}")))? {
+                writeln!(out, "{schema}")?;
+            }
+        }
+        [".print", rest @ ..] => {
+            let target: &mut dyn Write = if let Some(file) = state.redirected.as_mut() { file } else { out };
+            writeln!(target, "{}", rest.join(" "))?;
+            target.flush()?;
+        }
+        [".help"] => writeln!(out, ".mode csv|tabs|list|json|jsonlines|trash\n.headers on|off\n.bail on|off\n.separator TEXT\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schemas\n.checkpoint\n.compact\n.quit")?,
         [".checkpoint" | ".compact"] => {
             let result = if args[0] == ".compact" { database.compact() } else { database.checkpoint() };
             result.map_err(|e| io::Error::other(format!("{e:?}")))?;
@@ -295,7 +363,14 @@ fn run_shell_script(database: &MvccDatabase, db: &mut rustedduck::database::SqlC
                 if state.bail { return Err(e); }
             }
         } else {
-            state.failed |= run_sql_script(db, statement, &state.output, out, err, state.bail)?;
+            if state.echo { writeln!(err, "{}", statement.trim())?; }
+            let started = std::time::Instant::now();
+            let mut once = state.once.take();
+            let mut target: &mut dyn Write = if let Some(file) = once.as_mut() { file }
+                else if let Some(file) = state.redirected.as_mut() { file } else { out };
+            let result = run_sql_script(db, statement, &state.output, &mut target, err, state.bail);
+            if state.timer { writeln!(err, "Run Time (s): real {:.6}", started.elapsed().as_secs_f64())?; }
+            state.failed |= result?;
         }
     }
     out.flush()
@@ -434,8 +509,16 @@ fn json_value(out: &mut impl Write, value: Value) -> io::Result<()> {
         Value::DecimalList(v) => json_array(out, &v, |o, d| write!(o, "{d}")),
         Value::FloatList(v) => json_array(out, &v, |mut o, k| json_float(&mut o, Value::Float(*k).as_float().expect("floating value"))),
         Value::TextList(v) => json_array(out, &v, |mut o, text| json_string(&mut o, text)),
-        // Complex catalog-encoded values retain their canonical SQL text
-        // until a recursive typed JSON export is available.
+        Value::Nested(schema, bytes) => {
+            let json = rustedduck::nested::json_catalog_nested(schema, &bytes)
+                .map_err(|e| io::Error::other(format!("nested JSON export: {e:?}")))?;
+            write!(out, "{json}")
+        }
+        Value::Map(k, v, bytes) => {
+            let json = rustedduck::nested::json_catalog_map(k, v, &bytes)
+                .map_err(|e| io::Error::other(format!("map JSON export: {e:?}")))?;
+            write!(out, "{json}")
+        }
         other => json_string(out, &shell_cell(other, "")),
     }
 }
@@ -490,6 +573,29 @@ fn shell_cell(value: Value, null: &str) -> String {
 #[cfg(test)]
 mod sql_cli_tests {
     use super::*;
+    #[test]
+    fn catalog_commands_observe_transaction_and_like_pattern() {
+        let database = MvccDatabase::default();
+        let mut db = database.connect();
+        let mut state = ShellState::default();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        run_shell_script(&database, &mut db, &mut state,
+            ".mode trash\nCREATE TABLE abc(id INTEGER);\nBEGIN;\nCREATE TABLE ab2(id INTEGER);\n.tables ab_\nROLLBACK;\n.tables ab%\n",
+            &mut out, &mut err, 0).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "ab2\nabc\nabc\n");
+        assert!(err.is_empty());
+        assert!(!state.failed);
+    }
+    #[test]
+    fn json_nested_is_not_double_quoted() {
+        use rustedduck::nested::{NestedType, NestedValue};
+        let schema = NestedType::Json;
+        let descriptor: &'static [u8] = Box::leak(schema.encode_schema().unwrap().into_boxed_slice());
+        let data = schema.encode_value(&NestedValue::Json("{\"x\":[1,null]}".into())).unwrap();
+        let mut out = Vec::new();
+        json_value(&mut out, Value::Nested(descriptor, data.into())).unwrap();
+        assert_eq!(out, b"{\"x\":[1,null]}");
+    }
     #[test]
     fn json_preserves_types_escaping_and_empty_results() {
         let columns = vec!["a\"b".into(), "flag".into(), "n".into(), "items".into()];
