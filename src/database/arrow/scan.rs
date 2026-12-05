@@ -328,7 +328,7 @@ use crate::database::{set_ops::SetRowKey,typed_arithmetic::{AggregateBound,Aggre
 use std::collections::{HashMap,HashSet};
 enum GroupOutput{Key(usize),Aggregate(usize)}
 struct GroupOp{bound:AggregateBound,kind:sql::Agg,input:Option<usize>,distinct:bool}
-struct GroupState{keys:Vec<Value>,values:Vec<AggregateState>,supports:Vec<Option<HashSet<AggregateDistinctKey>>>,charges:Vec<usize>}
+struct GroupState{keys:Vec<Value>,values:Vec<AggregateState>,supports:Vec<Option<HashSet<AggregateDistinctKey>>>,charges:Vec<usize>,ordinal:i64}
 struct GroupPlan{
     key_count:usize,ops:Vec<GroupOp>,outputs:Vec<GroupOutput>,
     index:HashMap<SetRowKey,usize>,groups:Vec<GroupState>,bytes:usize,
@@ -384,11 +384,14 @@ impl GroupPlan{
         self.charge(keys.iter().map(row_charge).fold(128usize.saturating_add(self.ops.len().saturating_mul(128)),usize::saturating_add).saturating_mul(2))?;
         let i=self.groups.len();self.index.insert(key,i);
         self.groups.push(GroupState{keys,values:self.ops.iter().map(|op|op.bound.initial()).collect(),
-            supports:self.ops.iter().map(|op|op.distinct.then(HashSet::new)).collect(),charges:vec![0;self.ops.len()]});
+            supports:self.ops.iter().map(|op|op.distinct.then(HashSet::new)).collect(),charges:vec![0;self.ops.len()],ordinal:0});
         Ok(i)
     }
-    fn fold(&mut self,row:Vec<Value>,limits:Limits)->Result<(),DatabaseError>{
-        let i=self.group(row[..self.key_count].to_vec(),limits)?;
+    fn fold(&mut self,row:Vec<Value>,limits:Limits)->Result<(),DatabaseError>{self.fold_at(row,limits,0)}
+    fn fold_at(&mut self,row:Vec<Value>,limits:Limits,ordinal:i64)->Result<(),DatabaseError>{
+        if row.len()<self.key_count{return Err(error("streamed group key width mismatch"));}
+        let before=self.groups.len();let i=self.group(row[..self.key_count].to_vec(),limits)?;
+        if i==before{self.groups[i].ordinal=ordinal;}
         let mut charge=0usize;
         {
             let g=&mut self.groups[i];
@@ -413,14 +416,18 @@ impl GroupPlan{
         }
         self.charge(charge)
     }
-    fn finish(self)->Result<Vec<Vec<Value>>,DatabaseError>{
-        let Self{ops,outputs,groups,..}=self;
+    fn drain(&mut self)->Result<Vec<(Vec<Value>,i64)>,DatabaseError>{
+        let groups=std::mem::take(&mut self.groups);self.index.clear();self.bytes=0;
         let mut rows=Vec::with_capacity(groups.len());
         for g in groups{
-            let values=ops.iter().zip(g.values).map(|(op,state)|op.bound.finish(state)).collect::<Result<Vec<_>,_>>()?;
-            rows.push(outputs.iter().map(|o|match o{GroupOutput::Key(i)=>g.keys[*i].clone(),GroupOutput::Aggregate(i)=>values[*i].clone()}).collect());
+            let values=self.ops.iter().zip(g.values).map(|(op,state)|op.bound.finish(state)).collect::<Result<Vec<_>,_>>()?;
+            let row=self.outputs.iter().map(|o|match o{GroupOutput::Key(i)=>g.keys[*i].clone(),GroupOutput::Aggregate(i)=>values[*i].clone()}).collect();
+            rows.push((row,g.ordinal));
         }
         Ok(rows)
+    }
+    fn finish(mut self)->Result<Vec<Vec<Value>>,DatabaseError>{
+        Ok(self.drain()?.into_iter().map(|(r,_)|r).collect())
     }
 }
 // An unordered partition is visited in source order, exactly as the
@@ -963,6 +970,7 @@ impl ArrowSqlScan{
     fn next_aggregate(&mut self)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         if self.remaining==Some(0){self.reader=None;self.pending=None;self.aggregate=None;return Ok(None);}
         let mut plan=self.aggregate.take().expect("group plan");
+        if plan.key_count!=0{return self.next_group_spill(plan);}
         while let Some((rows,_))=self.next_unsorted(false,false)?{
             for row in rows{plan.fold(row,self.limits)?;}
         }
@@ -974,6 +982,27 @@ impl ArrowSqlScan{
         // even when GROUP BY produces more than one output batch.
         self.reader=None;self.pending=None;
         self.next_group_output()
+    }
+    fn next_group_spill(&mut self,mut plan:GroupPlan)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
+        let mut input=hash_spill::HashRows::new(&self.scan_columns,&self.scan_types,self.limits)?;
+        while let Some((rows,_))=self.next_unsorted(false,false)?{
+            for row in rows{input.push(row,plan.key_count,0)?;}
+        }
+        let mut input=input.finish()?;
+        let mut output=hash_spill::OrderedRows::new(&self.columns,&self.types,self.sort.clone(),self.limits)?;
+        let mut hash=None;
+        while let Some(row)=input.next()?{
+            if hash!=Some(row.hash){
+                for (values,ordinal) in plan.drain()?{output.push(values,ordinal)?;}
+                hash=Some(row.hash);
+            }
+            // Every group sees its original row order, including
+            // non-associative floating and checked decimal sums.
+            plan.fold_at(row.row,self.limits,row.ordinal)?;
+        }
+        for (values,ordinal) in plan.drain()?{output.push(values,ordinal)?;}
+        drop(input);
+        self.adopt_tagged(output.finish()?)
     }
     fn next_group_output(&mut self)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         let rows=self.sorted.as_mut().expect("group output").by_ref().take(crate::query::BLOCK_ROWS).collect::<Vec<_>>();
