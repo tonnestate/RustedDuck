@@ -97,6 +97,13 @@ pub struct ReachStats{
     pub equivalent_pivot_rows:usize,
     /// Linear forms for which all three residues are forbidden.
     pub incompatible_row_classes:usize,
+    /// Accepted one-variable separators in the affine support graph.
+    pub separator_splits:usize,
+    /// Number of Boolean separator assignments examined.
+    pub separator_assignments:usize,
+    /// Child subproblems considered under separator assignments.
+    pub separator_children:usize,
+    pub separator_max_depth:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
@@ -473,13 +480,117 @@ fn solve_reduced_component(system:&AffineSystem,selected:&mut [bool],
     install_pivots(system,residual,selected);
     Ok(true)
 }
+// Conservative deterministic planner: only inspect a bounded number
+// of high-support free columns. Failure to find a separator is not an
+// infeasibility result. The ordinary exact solver remains the fallback.
+const SEPARATOR_MIN_FREE:usize=16;
+const SEPARATOR_PROBES:usize=8;
+const SEPARATOR_DEPTH:usize=8;
+struct Separator{
+    index:usize,
+    value:TritVector,
+    groups:Vec<AffineSystem>,
+}
+fn separator(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
+    ->Result<Option<Separator>,Gf3Error>{
+    let n=system.free_columns.len();
+    if n<SEPARATOR_MIN_FREE||system.pivot_columns.len()<2{return Ok(None);}
+    // Keep only the best few candidates; avoid sorting all columns.
+    let mut candidates=Vec::<(std::cmp::Reverse<u32>,usize)>::new();
+    for (i,&(_,v)) in system.free_columns.iter().enumerate(){
+        tick(stats,l,1)?;
+        let degree=support(v).count_ones();
+        if degree<2{continue;}
+        let candidate=(std::cmp::Reverse(degree),i);
+        let pos=candidates.partition_point(|x|*x<candidate);
+        if pos<SEPARATOR_PROBES{
+            candidates.insert(pos,candidate);
+            if candidates.len()>SEPARATOR_PROBES{candidates.pop();}
+        }
+    }
+    let mut best:Option<(usize,Separator)>=None;
+    for (_,position) in candidates{
+        // A probe is optional optimization work. Reserve enough for the
+        // actual partition scans; if it cannot fit, use the normal path.
+        let bound=n.saturating_mul(131).saturating_add(system.pivot_columns.len());
+        if bound>l.max_work.saturating_sub(stats.work){break;}
+        let (index,value)=system.free_columns[position];
+        let mut rest=AffineSystem{pivot_columns:system.pivot_columns.clone(),
+            free_columns:Vec::with_capacity(n-1),target:system.target};
+        for (i,&c) in system.free_columns.iter().enumerate(){
+            tick(stats,l,1)?;
+            if i!=position{rest.free_columns.push(c);}
+        }
+        let groups=affine_partition(&rest,stats,l)?;
+        let mut nonempty=0;let mut largest=0usize;
+        for g in &groups{
+            let d=g.free_columns.len();
+            if d!=0{nonempty+=1;largest=largest.max(d);}
+        }
+        // Isolated constant rows alone are not a useful separator.
+        // Require two genuine residual free-variable components.
+        if nonempty<2{continue;}
+        if best.as_ref().map_or(true,|(old,_)|largest<*old){
+            best=Some((largest,Separator{index,value,groups}));
+        }
+    }
+    Ok(best.map(|(_,cut)|cut))
+}
+fn clear_choices(system:&AffineSystem,selected:&mut [bool]){
+    for &(_,index) in &system.pivot_columns{selected[index]=false;}
+    for &(index,_) in &system.free_columns{selected[index]=false;}
+}
+fn solve_separator(system:&AffineSystem,cut:Separator,selected:&mut [bool],
+    stats:&mut ReachStats,l:ReachLimits,depth:usize)->Result<bool,Gf3Error>{
+    stats.separator_splits+=1;
+    stats.separator_max_depth=stats.separator_max_depth.max(depth+1);
+    // Each child has disjoint pivot and free-variable indices. Clear
+    // all tentative choices between separator assignments: a failed
+    // later child must not leak the earlier child's witness.
+    let mut groups=cut.groups;
+    let mut masks=Vec::with_capacity(groups.len());
+    for g in &groups{
+        let mask=g.pivot_columns.iter().fold(0u128,|m,&(p,_)|m|(1u128<<p));
+        masks.push(mask);
+    }
+    for take in [false,true]{
+        tick(stats,l,1)?;
+        stats.separator_assignments+=1;
+        clear_choices(system,selected);
+        selected[cut.index]=take;
+        let target=if take{system.target.sub(cut.value)}else{system.target};
+        let mut feasible=true;
+        for (g,&mask) in groups.iter_mut().zip(&masks){
+            tick(stats,l,1)?;
+            stats.separator_children+=1;
+            g.target=TritVector{ones:target.ones&mask,twos:target.twos&mask};
+            // Reuse the exact bounded solver; no approximation of
+            // child feasibility. Resource errors are not contradictions.
+            if !search_reduced_inner(g,selected,stats,l,depth+1)?{
+                feasible=false;break;
+            }
+        }
+        if feasible{return Ok(true);}
+    }
+    clear_choices(system,selected);
+    Ok(false)
+}
 fn search_reduced(system:&AffineSystem,selected:&mut [bool],
     stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
+    search_reduced_inner(system,selected,stats,l,0)
+}
+fn search_reduced_inner(system:&AffineSystem,selected:&mut [bool],
+    stats:&mut ReachStats,l:ReachLimits,depth:usize)->Result<bool,Gf3Error>{
     if system.target.twos==0{
         install_pivots(system,system.target,selected);
         return Ok(true);
     }
     if system.free_columns.is_empty(){return Ok(false);}
+    if depth<SEPARATOR_DEPTH{
+        if let Some(cut)=separator(system,stats,l)?{
+            return solve_separator(system,cut,selected,stats,l,depth);
+        }
+    }
     let nullity=system.free_columns.len();
     stats.peak_search_nullity=stats.peak_search_nullity.max(nullity);
     let rank=system.pivot_columns.len();
@@ -1134,6 +1245,49 @@ mod tests{
         reduced.lift(&system,&mut selected,&mut stats,ReachLimits::default()).unwrap();
         assert!(verify_boolean(2,&original,system.target,&selected));
     }
+    #[test]
+    fn single_variable_separator_replaces_global_enumeration(){
+        // One free variable spans every coordinate, with three private
+        // free columns per row. No singleton or binary row can force it.
+        let width=20;
+        let mut original:Vec<_>=(0..width).map(|p|TritVector{ones:1u128<<p,twos:0}).collect();
+        for p in 0..width{
+            original.extend([TritVector{ones:1u128<<p,twos:0};3]);
+        }
+        original.push(TritVector{ones:(1u128<<width)-1,twos:0});
+        let target=TritVector{ones:0,twos:(1u128<<width)-1};
+        let system=AffineSystem{pivot_columns:(0..width).map(|p|(p,p)).collect(),
+            free_columns:original.iter().copied().enumerate().skip(width).collect(),target};
+        let mut selected=vec![false;original.len()];let mut stats=ReachStats::default();
+        let l=ReachLimits{max_states:0,max_work:100_000,..ReachLimits::default()};
+        assert!(solve_affine_component(&system,&mut selected,&mut stats,l).unwrap());
+        assert_eq!(stats.separator_splits,1);
+        assert_eq!(stats.separator_assignments,1);
+        assert_eq!(stats.separator_children,20);
+        assert_eq!(stats.peak_search_nullity,3);
+        assert_eq!(stats.retained_states,0);
+        assert!(!selected[original.len()-1]);
+        assert!(verify_boolean(width,&original,target,&selected));
+    }
+    #[test]
+    fn separator_retry_clears_failed_branch_witnesses(){
+        // First child can satisfy either separator assignment. Last
+        // child has no private columns and forces the separator to one.
+        let original=[v(1,2),v(3,2),v(1,2),v(4,2)];
+        let system=AffineSystem{pivot_columns:vec![(0,0),(1,1)],
+            free_columns:vec![(2,original[2]),(3,original[3])],target:v(8,2)};
+        let cut=Separator{index:3,value:original[3],groups:vec![
+            AffineSystem{pivot_columns:vec![(0,0)],free_columns:vec![(2,original[2])],target:v(2,2)},
+            AffineSystem{pivot_columns:vec![(1,1)],free_columns:vec![],target:v(6,2)},
+        ]};
+        let mut selected=vec![false;4];let mut stats=ReachStats::default();
+        assert!(solve_separator(&system,cut,&mut selected,&mut stats,
+            ReachLimits{max_states:0,..ReachLimits::default()},0).unwrap());
+        assert_eq!(stats.separator_assignments,2);
+        assert_eq!(selected,vec![true,true,false,true]);
+        assert!(verify_boolean(2,&original,system.target,&selected));
+    }
+
     #[test]
     fn full_width_saturated_basis_needs_no_exponential_table(){
         let mut columns=Vec::new();let mut target=TritVector::ZERO;
