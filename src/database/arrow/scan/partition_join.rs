@@ -133,54 +133,205 @@ fn partition(mut scan:ArrowSqlScan,indices:&[usize],types:&[T],side:u8,hasher:Ha
     }
     output.finish()
 }
-struct Bucket{left:Vec<Vec<Value>>,right:Vec<Vec<Value>>,bytes:usize}
+type Rows=Vec<Vec<Value>>;
+struct Bucket{left:Rows,right:Rows,bytes:usize}
 impl Bucket{
     fn bound(&self)->usize{self.left.len().saturating_mul(self.right.len()).saturating_add(self.left.len()).saturating_add(self.right.len())}
 }
-struct Buckets{left:TaggedCursor,right:TaggedCursor,l:Option<Tagged>,r:Option<Tagged>,pending:Option<Bucket>}
+enum Work{Small(Bucket),Heavy(HeavyBucket)}
+struct Buckets{left:TaggedCursor,right:TaggedCursor,l:Option<Tagged>,r:Option<Tagged>,pending:Option<Work>}
+fn tile_rows(limits:Limits)->usize{
+    let cap=limits.max_result_rows.min(limits.max_factor_rows).max(1);
+    let mut n=1usize;
+    while n<4096&&(n+1).saturating_mul(n+1)<=cap{n+=1;}
+    n.min(limits.max_table_rows.max(1))
+}
 impl Buckets{
-    fn gather(cursor:&mut TaggedCursor,pending:&mut Option<Tagged>,hash:i64,limits:Limits,bytes:&mut usize)->Result<Vec<Vec<Value>>,DatabaseError>{
-        let mut rows=Vec::new();
+    fn gather(cursor:&mut TaggedCursor,pending:&mut Option<Tagged>,hash:i64,store:&mut spill::TileStore)->Result<(),DatabaseError>{
         while pending.as_ref().is_some_and(|r|r.hash==hash){
-            let row=pending.take().expect("partition head").row;
-            *bytes=bytes.saturating_add(row.iter().map(row_charge).fold(64usize,usize::saturating_add));
-            if rows.len()>=limits.max_table_rows||*bytes>MAX_BATCH_BYTES/4{return Err(error("partition JOIN heavy-key bucket limit"));}
-            rows.push(row);*pending=cursor.next()?;
+            store.push(pending.take().expect("partition head").row)?;
+            *pending=cursor.next()?;
         }
-        Ok(rows)
+        Ok(())
     }
-    fn take_bucket(&mut self,limits:Limits)->Result<Option<Bucket>,DatabaseError>{
+    fn take_bucket(&mut self,limits:Limits,schemas:&[SchemaRef;2],types:&[Vec<T>;2])->Result<Option<Work>,DatabaseError>{
         if let Some(bucket)=self.pending.take(){return Ok(Some(bucket));}
         let hash=match(&self.l,&self.r){
             (None,None)=>return Ok(None),
             (Some(l),None)=>l.hash,(None,Some(r))=>r.hash,(Some(l),Some(r))=>l.hash.min(r.hash),
         };
-        let mut bytes=0;
-        let left=Self::gather(&mut self.left,&mut self.l,hash,limits,&mut bytes)?;
-        let right=Self::gather(&mut self.right,&mut self.r,hash,limits,&mut bytes)?;
-        Ok(Some(Bucket{left,right,bytes}))
+        let cap=tile_rows(limits);
+        let mut left=spill::TileStore::new(schemas[0].clone(),types[0].clone(),cap);
+        let mut right=spill::TileStore::new(schemas[1].clone(),types[1].clone(),cap);
+        Self::gather(&mut self.left,&mut self.l,hash,&mut left)?;
+        Self::gather(&mut self.right,&mut self.r,hash,&mut right)?;
+        let bytes=left.memory_bytes().saturating_add(right.memory_bytes());
+        let bound=left.rows().saturating_mul(right.rows()).saturating_add(left.rows()).saturating_add(right.rows());
+        if left.tiles()<=1&&right.tiles()<=1&&bound<=limits.max_result_rows&&bytes<=8*1024*1024{
+            let l=if left.tiles()==0{Vec::new()}else{left.read(0)?};
+            let r=if right.tiles()==0{Vec::new()}else{right.read(0)?};
+            Ok(Some(Work::Small(Bucket{left:l,right:r,bytes})))
+        }else{Ok(Some(Work::Heavy(HeavyBucket::new(left,right))))}
     }
-    fn next(&mut self,limits:Limits)->Result<Option<(Vec<Vec<Value>>,Vec<Vec<Value>>)>,DatabaseError>{
-        let Some(mut out)=self.take_bucket(limits)?else{return Ok(None);};
+    fn next(&mut self,limits:Limits,schemas:&[SchemaRef;2],types:&[Vec<T>;2])->Result<Option<Work>,DatabaseError>{
+        let Some(work)=self.take_bucket(limits,schemas,types)?else{return Ok(None);};
+        let mut out=match work{Work::Small(b)=>b,other=>return Ok(Some(other))};
         let mut bound=out.bound();
-        // Thousands of singleton hash buckets must not open thousands
-        // of native catalogs. Combine complete disjoint hash groups;
-        // different hashes cannot have matching SQL equality keys.
-        let row_cap=limits.max_table_rows.min(4096);
+        // Combine only complete disjoint hash groups. Heavy groups
+        // remain independent and may be replayed over many tiles.
+        let row_cap=limits.max_table_rows.min(limits.max_factor_rows).min(4096);
         while out.left.len().saturating_add(out.right.len())<row_cap&&out.bytes<8*1024*1024&&bound<limits.max_result_rows{
-            let Some(mut next)=self.take_bucket(limits)?else{break;};
+            let Some(work)=self.take_bucket(limits,schemas,types)?else{break;};
+            let mut next=match work{Work::Small(b)=>b,other=>{self.pending=Some(other);break;}};
             let rows=out.left.len().saturating_add(out.right.len()).saturating_add(next.left.len()).saturating_add(next.right.len());
             let bytes=out.bytes.saturating_add(next.bytes);let new_bound=bound.saturating_add(next.bound());
             if rows>row_cap||bytes>8*1024*1024||new_bound>limits.max_result_rows{
-                self.pending=Some(next);break;
+                self.pending=Some(Work::Small(next));break;
             }
             out.left.append(&mut next.left);out.right.append(&mut next.right);out.bytes=bytes;bound=new_bound;
         }
-        Ok(Some((out.left,out.right)))
+        Ok(Some(Work::Small(out)))
+    }
+}
+// The native kernel determines ON membership for every tile pair.
+// WHERE is deliberately absent from the match query, so filtering a
+// matched pair cannot accidentally produce an unmatched outer row.
+struct HeavyBucket{
+    left:spill::TileStore,right:spill::TileStore,
+    li:usize,ri:usize,tail:usize,active:Option<Rows>,left_matched:Vec<bool>,
+    right_matched:Vec<Vec<bool>>,
+}
+struct Kernel<'a>{schemas:&'a [SchemaRef;2],types:&'a [Vec<T>;2],query:&'a Select,
+    columns:&'a [String],output_types:&'a [T],limits:Limits}
+impl Kernel<'_>{
+    fn run(&self,q:Select,left:&[Vec<Value>],right:&[Vec<Value>])->Result<Rows,DatabaseError>{
+        let mut db=Database::new(self.limits);
+        for (i,rows) in [left,right].iter().enumerate(){
+            let schema=self.schemas[i].clone();
+            let batches=rows.chunks(crate::query::BLOCK_ROWS).map(|r|batch_from_rows(schema.clone(),&self.types[i],r));
+            import_scan_table(&mut db,if i==0{LEFT}else{RIGHT},RecordBatchIterator::new(batches,schema.clone()))?;
+        }
+        let (types,result)=db.select_typed(q)?;
+        let ResultSet::Rows{columns,rows}=result else{return Err(error("partition JOIN requires rows"));};
+        if types!=self.output_types||columns!=self.columns{return Err(error("partition JOIN result schema changed"));}
+        Ok(rows)
+    }
+    fn mark(&self,left:&[Vec<Value>],right:&[Vec<Value>],lm:&mut [bool],rm:Option<&mut [bool]>)->Result<(),DatabaseError>{
+        if left.is_empty()||right.is_empty(){return Ok(());}
+        if wide::width(&self.types[0])>=256||wide::width(&self.types[1])>=256{
+            return Err(error("partition JOIN match ordinal width limit"));
+        }
+        let both=rm.is_some();
+        let mut q=self.query.clone();q.filter=None;q.distinct=None;
+        q.joins[0]=if both{sql::JoinType::Inner}else{sql::JoinType::Semi};
+        q.items.clear();q.aliases.clear();q.distinct_args.clear();
+        let mut db=Database::new(self.limits);
+        for (i,rows) in [left,right].iter().enumerate(){
+            let mut names=self.schemas[i].fields().iter().map(|f|f.name().to_owned()).collect::<Vec<_>>();
+            let mut name="__rd_join_tile_id".to_owned();
+            while names.contains(&name){name.push('_');if name.len()>255{return Err(error("partition JOIN ordinal name limit"));}}
+            names.push(name.clone());
+            let mut types=self.types[i].clone();types.push(T::BigInt);
+            let schema=arrow_schema(&names,&types,&vec![true;types.len()]).map_err(arrow_error)?;
+            let tagged=rows.iter().enumerate().map(|(n,row)|{
+                let mut row=row.clone();row.push(Value::Integer(n as i128));row
+            }).collect::<Vec<_>>();
+            let batches=tagged.chunks(crate::query::BLOCK_ROWS).map(|r|batch_from_rows(schema.clone(),&types,r));
+            import_scan_table(&mut db,if i==0{LEFT}else{RIGHT},RecordBatchIterator::new(batches,schema.clone()))?;
+            if i==0||both{
+                q.items.push(Item::Column(Name{qualifier:Some(q.relations[i].alias.clone()),column:name}));
+                q.aliases.push(None);q.distinct_args.push(false);
+            }
+        }
+        let ResultSet::Rows{rows,..}=db.select(q)?else{return Err(error("partition JOIN match rows missing"));};
+        let mut rm=rm;
+        let ordinal=|v:&Value|if let Value::Integer(n)=v{usize::try_from(*n).map_err(|_|error("partition JOIN match ordinal overflow"))}else{Err(error("partition JOIN match ordinal type"))};
+        for row in rows{
+            if row.len()!=if both{2}else{1}{return Err(error("partition JOIN match width mismatch"));}
+            *lm.get_mut(ordinal(&row[0])?).ok_or_else(||error("partition JOIN left match out of range"))?=true;
+            if let Some(r)=rm.as_deref_mut(){*r.get_mut(ordinal(&row[1])?).ok_or_else(||error("partition JOIN right match out of range"))?=true;}
+        }
+        Ok(())
+    }
+}
+impl HeavyBucket{
+    fn new(left:spill::TileStore,right:spill::TileStore)->Self{
+        Self{left,right,li:0,ri:0,tail:0,active:None,left_matched:Vec::new(),right_matched:Vec::new()}
+    }
+    fn next(&mut self,k:&Kernel<'_>)->Result<Option<Rows>,DatabaseError>{
+        use sql::JoinType::*;
+        let kind=k.query.joins[0];
+        let keep_left=matches!(kind,Left|Full|Semi|Anti);
+        let keep_right=matches!(kind,Right|Full);
+        if keep_right&&self.right_matched.is_empty(){
+            // Occurrence flags, not row keys. Bound even the match
+            // metadata for a duplicate-heavy external input.
+            if self.right.rows()>MAX_BATCH_BYTES/8{return Err(error("partition JOIN match bitmap limit"));}
+            self.right_matched.resize_with(self.right.tiles(),Vec::new);
+        }
+        loop{
+            if self.li<self.left.tiles(){
+                if self.active.is_none(){
+                    let rows=self.left.read(self.li)?;
+                    self.left_matched=vec![false;rows.len()];self.active=Some(rows);self.ri=0;
+                }
+                let left=self.active.as_ref().expect("left join tile");
+                if self.ri<self.right.tiles(){
+                    let ri=self.ri;self.ri+=1;
+                    let right=self.right.read(ri)?;
+                    if keep_right{
+                        let rm=&mut self.right_matched[ri];
+                        if rm.is_empty(){rm.resize(right.len(),false);}
+                        if rm.len()!=right.len(){return Err(error("partition JOIN right tile changed"));}
+                        k.mark(left,&right,&mut self.left_matched,Some(rm))?;
+                    }else if keep_left{
+                        k.mark(left,&right,&mut self.left_matched,None)?;
+                    }
+                    if kind.existence(){
+                        if self.left_matched.iter().all(|v|*v){self.ri=self.right.tiles();}
+                        continue;
+                    }
+                    let mut q=k.query.clone();q.joins[0]=Inner;
+                    let rows=k.run(q,left,&right)?;
+                    if !rows.is_empty(){return Ok(Some(rows));}
+                    continue;
+                }
+                let left=self.active.take().expect("completed left tile");self.li+=1;
+                if keep_left{
+                    let selected=left.into_iter().zip(&self.left_matched)
+                        .filter_map(|(r,&matched)|(matched==(kind==Semi)).then_some(r)).collect::<Rows>();
+                    if !selected.is_empty(){
+                        let mut q=k.query.clone();
+                        if kind.existence(){
+                            // The native binder exposes only left
+                            // columns outside ON for SEMI/ANTI. Now
+                            // that ON is decided, apply WHERE and the
+                            // projection to the retained occurrences.
+                            q.relations.truncate(1);q.joins.clear();q.equalities.clear();
+                        }
+                        let rows=k.run(q,&selected,&[])?;
+                        if !rows.is_empty(){return Ok(Some(rows));}
+                    }
+                }
+                continue;
+            }
+            if keep_right&&self.tail<self.right.tiles(){
+                let i=self.tail;self.tail+=1;
+                let rows=self.right.read(i)?;
+                let matched=&self.right_matched[i];
+                let selected=rows.into_iter().enumerate().filter_map(|(j,r)|(!matched.get(j).copied().unwrap_or(false)).then_some(r)).collect::<Rows>();
+                if !selected.is_empty(){
+                    let rows=k.run(k.query.clone(),&[],&selected)?;
+                    if !rows.is_empty(){return Ok(Some(rows));}
+                }
+                continue;
+            }
+            return Ok(None);
+        }
     }
 }
 pub(super) struct PartitionJoinPlan{
-    sources:Option<(ArrowSqlScan,ArrowSqlScan)>,keys:BoundKeys,buckets:Option<Buckets>,
+    sources:Option<(ArrowSqlScan,ArrowSqlScan)>,keys:BoundKeys,buckets:Option<Buckets>,heavy:Option<HeavyBucket>,
     schemas:[SchemaRef;2],types:[Vec<T>;2],query:Select,
     columns:Vec<String>,output_types:Vec<T>,limits:Limits,
 }
@@ -188,7 +339,7 @@ impl PartitionJoinPlan{
     pub(super) fn new(left:ArrowSqlScan,right:ArrowSqlScan,keys:BoundKeys,query:Select,columns:Vec<String>,output_types:Vec<T>,limits:Limits)->Self{
         let schemas=[left.output.clone(),right.output.clone()];
         let types=[left.types.clone(),right.types.clone()];
-        Self{sources:Some((left,right)),keys,buckets:None,schemas,types,query,columns,output_types,limits}
+        Self{sources:Some((left,right)),keys,buckets:None,heavy:None,schemas,types,query,columns,output_types,limits}
     }
     fn prepare(&mut self)->Result<(),DatabaseError>{
         let (left,right)=self.sources.take().ok_or_else(||error("partition JOIN sources missing"))?;
@@ -198,24 +349,24 @@ impl PartitionJoinPlan{
         let l=left.next()?;let r=right.next()?;
         self.buckets=Some(Buckets{left,right,l,r,pending:None});Ok(())
     }
-    pub(super) fn next(&mut self)->Result<Option<Vec<Vec<Value>>>,DatabaseError>{
+    pub(super) fn next(&mut self)->Result<Option<Rows>,DatabaseError>{
         if self.sources.is_some(){self.prepare()?;}
         loop{
-            let Some(buckets)=self.buckets.as_mut()else{return Ok(None);};
-            let Some((left,right))=buckets.next(self.limits)?else{self.buckets=None;return Ok(None);};
-            // Each exact-key bucket is complete on both sides. Outer,
-            // semi and anti membership can therefore be resolved by
-            // the existing kernel without global match bitmaps.
-            let mut db=Database::new(self.limits);
-            for (i,rows) in [left,right].iter().enumerate(){
-                let schema=self.schemas[i].clone();
-                let batches=rows.chunks(crate::query::BLOCK_ROWS).map(|r|batch_from_rows(schema.clone(),&self.types[i],r));
-                import_scan_table(&mut db,if i==0{LEFT}else{RIGHT},RecordBatchIterator::new(batches,schema.clone()))?;
+            let kernel=Kernel{schemas:&self.schemas,types:&self.types,query:&self.query,
+                columns:&self.columns,output_types:&self.output_types,limits:self.limits};
+            if let Some(heavy)=self.heavy.as_mut(){
+                if let Some(rows)=heavy.next(&kernel)?{return Ok(Some(rows));}
+                self.heavy=None;
             }
-            let (types,result)=db.select_typed(self.query.clone())?;
-            let ResultSet::Rows{columns,rows}=result else{return Err(error("partition JOIN requires rows"));};
-            if types!=self.output_types||columns!=self.columns{return Err(error("partition JOIN result schema changed"));}
-            if !rows.is_empty(){return Ok(Some(rows));}
+            let Some(buckets)=self.buckets.as_mut()else{return Ok(None);};
+            let Some(work)=buckets.next(self.limits,&self.schemas,&self.types)?else{self.buckets=None;return Ok(None);};
+            match work{
+                Work::Heavy(heavy)=>self.heavy=Some(heavy),
+                Work::Small(b)=>{
+                    let rows=kernel.run(self.query.clone(),&b.left,&b.right)?;
+                    if !rows.is_empty(){return Ok(Some(rows));}
+                }
+            }
         }
     }
 }
