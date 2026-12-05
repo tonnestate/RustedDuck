@@ -186,7 +186,7 @@ Use the returned `revision` object (sequence and generation) unchanged as the `e
 {"op":"execute","expected":{"sequence":"0","generation":"00000000000000000000000000000000"},"commands":[{"sql":"CREATE TABLE evidence (id BIGINT)"},{"knowledge":{"op":"head","branch":"main"}},{"sql":"INSERT INTO evidence VALUES (7)"}]}
 ```
 
-Each member contains exactly one SQL mutation, one native memory command object, or one explicit SQL observation capture. The latter uses the existing memory JSON schema (including branch-head preconditions for knowledge mutations). All members succeed or no new generation is published. Knowledge read commands see earlier knowledge changes in the same batch. Read-only knowledge batches and skipped conditional SQL DDL do not advance the generation. SQL SELECT is available separately:
+Each member contains exactly one SQL mutation, one native memory command object, one explicit SQL observation capture, or one explicit SQL observation refresh. The latter uses the existing memory JSON schema (including branch-head preconditions for knowledge mutations). All members succeed or no new generation is published. Knowledge read commands see earlier knowledge changes in the same batch. Read-only knowledge batches and skipped conditional SQL DDL do not advance the generation. SQL SELECT is available separately:
 
 ```json
 {"op":"query_sql","sql":"SELECT id FROM evidence"}
@@ -229,7 +229,23 @@ Federated SELECTs automatically include a sixth detached table, `knowledge_sql_f
 
 For a specific captured source, invoke `recheck_sql_observation` with `at`, the exact `source` revision object returned by capture/audit, and an explicit `sql` string identical to the captured query. This compares the exact ordered typed-result encoding against a new execution on the current SQL snapshot. A matching result does not clear unrelated stale sources, rewrite the capture, or prove future equivalence. Volatile expressions and unordered rows can legitimately produce different results; no stored SQL is automatically dispatched.
 
-The snapshot comparison covers the entire relational snapshot, not per-table dependencies. Unrelated SQL changes can request review. Use explicit recheck to distinguish these cases. No automatic knowledge refresh, historical SQL reconstruction, or authentication of arbitrary externally imported evidence is implied.
+The snapshot comparison covers the entire relational snapshot, not per-table dependencies. Unrelated SQL changes can request review. Use explicit recheck to distinguish these cases. Explicit selective refresh is supported as described below; no automatic execution, historical SQL reconstruction, or authentication of arbitrary externally imported evidence is implied.
+
+## Selective refresh of SQL evidence
+
+Within a unified execute batch, `refresh_sql` takes the exact previous observation revision, the same explicitly supplied SQL text, target branch, expected branch commit and an explicit list of ordinary fact revisions:
+
+```json
+{"refresh_sql":{"branch":"main","expected":"2","sql":"SELECT id FROM evidence ORDER BY id","source":{"key":{"kind":"source","name":"sql-observation:<digest>"},"digest":"<digest>"},"targets":[]}}
+```
+
+Replace the example IDs and digest placeholders with actual revision values. The query executes once on the staged SQL catalog. The exact ordered typed result is compared to the prior record. A new content-addressed source binds the current SQL snapshot; the previous source and historical commits remain available.
+
+If the result is unchanged, explicitly listed ordinary facts may have their existing direct derivation premise replaced by the new source revision. Each fact must have the supplied exact payload revision, a current native knowledge audit state, and the precise old source premise. Other premises and fact bytes are preserved. No other facts, proof objects, executable graph recipes, or refutations are rewritten. The rebound fact and replacement source must satisfy the native audit after staging.
+
+If the result changed, an empty target list captures the new source without changing any claims; a nonempty target list rejects the entire batch. The caller must independently derive or recompute claims from changed evidence. The reply returns previous_source, source, result_matches, created and exact rebound fact revisions. Identical refreshes are no-ops when all requested pins already match. All source and metadata changes publish atomically with the remaining batch; bounds or validation failures discard staging.
+
+The SQL freshness overlay continues to report historical stale sources and their remaining downstream dependencies. It does not erase historical evidence, assert logical correctness, or establish that a query is deterministic. Rebound facts can still require SQL review through other stale sources. No recorded SQL runs automatically.
 
 ## Error handling
 
