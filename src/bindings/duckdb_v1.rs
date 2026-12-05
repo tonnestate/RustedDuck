@@ -2551,6 +2551,9 @@ pub struct DuckScalarFunction{
     volatile:bool,invalid:bool,
 }
 pub struct DuckScalarSet{name:String,functions:Vec<DuckScalarFunction>}
+// Fields are dropped in declaration order: worker state may refer to
+// the bind data, which may in turn refer to registration extra_info.
+struct ScalarExecutionOwner{worker:Mutex<Option<Option<Arc<ScalarExtra>>>>,bind_data:Option<Arc<ScalarExtra>>,extra:Option<Arc<ScalarExtra>>}
 pub struct DuckScalarInfo{extra:usize,bind_data:usize,state:usize,error:Option<String>}
 pub struct DuckScalarBindInfo{context:u64,extra:usize,arguments:Vec<crate::bindings::foreign_scalar::ScalarArgument>,data:Option<Arc<ScalarExtra>>,copy:Option<CopyCallback>,error:Option<String>}
 pub struct DuckScalarInitInfo{context:u64,extra:usize,bind_data:usize,state:Option<Arc<ScalarExtra>>,error:Option<String>}
@@ -2579,11 +2582,12 @@ impl DuckScalarFunction{
             // bound expression owns it and shares it with its one worker.
             let bind_data=bind_info.data.take();
             let bind_ptr=bind_data.as_ref().map_or(0,|v|v.data);
-            let worker=Mutex::new(None::<Option<Arc<ScalarExtra>>>);
+            let owner=Box::new(ScalarExecutionOwner{worker:Mutex::new(None),bind_data,extra});
             let callback=Arc::new(move |types:&[T],rows:&[Vec<Value>]|->Result<Vec<Value>,String>{
-                // Keep registration and bind data alive until after worker state.
-                let _keep_alive=(&extra,&bind_data);
-                let mut worker=worker.lock().map_err(|_|"foreign scalar worker state poisoned")?;
+                // Capture the complete owner, not disjoint fields.
+                let owner=&*owner;
+                let _keep_alive=(&owner.bind_data,&owner.extra);
+                let mut worker=owner.worker.lock().map_err(|_|"foreign scalar worker state poisoned")?;
                 if worker.is_none(){
                     let mut info=DuckScalarInitInfo{context,extra:extra_ptr,bind_data:bind_ptr,state:None,error:None};
                     if let Some(init)=init{
@@ -2806,6 +2810,64 @@ mod c_scalar_function_tests{
             let data=duckdb_vector_get_data(col).cast::<i64>();
             let output=duckdb_vector_get_data(out).cast::<i64>();
             for i in 0..n{*output.add(i)=*data.add(i)+amount;}
+        }
+    }
+    unsafe extern "C" fn free_number(p:*mut c_void){
+        if !p.is_null(){drop(unsafe{Box::from_raw(p.cast::<i64>())});}
+    }
+    unsafe extern "C" fn bind_constant(info:*mut DuckScalarBindInfo){
+        unsafe{
+            let mut context=ptr::null_mut();
+            duckdb_scalar_function_get_client_context(info,&mut context);
+            let mut expr=duckdb_scalar_function_bind_get_argument(info,0);
+            let mut value=ptr::null_mut();
+            let mut error=duckdb_expression_fold(context,expr,&mut value);
+            if duckdb_error_data_has_error(error)||value.is_null(){
+                duckdb_scalar_function_bind_set_error(info,b"constant argument required\0".as_ptr().cast());
+            }else{
+                let n=duckdb_get_int64(value);
+                duckdb_scalar_function_set_bind_data(info,Box::into_raw(Box::new(n)).cast(),Some(free_number));
+            }
+            duckdb_destroy_error_data(&mut error);duckdb_destroy_value(&mut value);
+            duckdb_destroy_expression(&mut expr);duckdb_destroy_client_context(&mut context);
+        }
+    }
+    unsafe extern "C" fn init_counter(info:*mut DuckScalarInitInfo){
+        unsafe{
+            let bind=duckdb_scalar_function_init_get_bind_data(info).cast::<i64>();
+            if bind.is_null(){duckdb_scalar_function_init_set_error(info,b"missing bind data\0".as_ptr().cast());return;}
+            duckdb_scalar_function_init_set_state(info,Box::into_raw(Box::new(*bind*2)).cast(),Some(free_number));
+        }
+    }
+    unsafe extern "C" fn bound_worker(info:*mut DuckScalarInfo,input:*mut DuckDataChunk,out:*mut DuckVector){
+        unsafe{
+            let data=duckdb_scalar_function_get_bind_data(info).cast::<i64>();
+            let state=duckdb_scalar_function_get_state(info).cast::<i64>();
+            if data.is_null()||state.is_null(){duckdb_scalar_function_set_error(info,b"missing scalar state\0".as_ptr().cast());return;}
+            let n=duckdb_data_chunk_get_size(input) as usize;let output=duckdb_vector_get_data(out).cast::<i64>();
+            for i in 0..n{*output.add(i)=*data+*state;}
+        }
+    }
+    #[test]fn scalar_bind_expression_fold_and_worker_init(){
+        unsafe{
+            let(mut db,mut conn)=(ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);assert_eq!(duckdb_connect(db,&mut conn),0);
+            let mut f=duckdb_create_scalar_function();let mut ty=duckdb_create_logical_type(5);
+            duckdb_scalar_function_set_name(f,b"rd_bound_worker\0".as_ptr().cast());
+            duckdb_scalar_function_add_parameter(f,ty);duckdb_scalar_function_set_return_type(f,ty);
+            duckdb_scalar_function_set_bind(f,Some(bind_constant));
+            duckdb_scalar_function_set_init(f,Some(init_counter));
+            duckdb_scalar_function_set_function(f,Some(bound_worker));
+            assert_eq!(duckdb_register_scalar_function(conn,f),0);
+            duckdb_destroy_scalar_function(&mut f);duckdb_destroy_logical_type(&mut ty);
+            let mut result=DuckResult::default();
+            assert_eq!(duckdb_query(conn,b"SELECT rd_bound_worker(CAST(7 AS BIGINT))\0".as_ptr().cast(),&mut result),0);
+            assert_eq!(duckdb_value_int64(&mut result,0,0),21);duckdb_destroy_result(&mut result);
+            assert_eq!(duckdb_query(conn,b"CREATE TABLE t(x BIGINT); INSERT INTO t VALUES (1)\0".as_ptr().cast(),&mut result),0);
+            duckdb_destroy_result(&mut result);
+            assert_ne!(duckdb_query(conn,b"SELECT rd_bound_worker(x) FROM t\0".as_ptr().cast(),&mut result),0);
+            assert!(!duckdb_result_error(&mut result).is_null());duckdb_destroy_result(&mut result);
+            duckdb_disconnect(&mut conn);duckdb_close(&mut db);
         }
     }
     #[test]fn registration_survives_builder_and_is_database_local(){
