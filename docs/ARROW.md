@@ -100,10 +100,10 @@ The scanner binds against an empty projected schema before opening the
 reader, validates every returned batch and executes bounded native blocks.
 Eligible ordinary SQL SELECTs use this path too, retaining the existing
 materialized result limit. Streamed readers can outlive the connection;
-iteration failures are stream errors. More complex queries (joins,
-aggregates, windows, DISTINCT, ORDER BY, expressions, subqueries and
-set operations) use ordinary native materialization. Explicit streaming
-rejects these shapes rather than disguising a materialized result.
+iteration failures are stream errors. Explicit streaming also supports the stateful and row-local operators
+listed below. Other SQL shapes use ordinary native materialization;
+the streaming API rejects unsupported shapes rather than pretending
+they have streamed execution.
 
 Scalar contiguous output shares exact compatible Arrow allocations,
 including UTF-8 and binary, when all rows of the block survive the
@@ -164,6 +164,42 @@ Tests cover independent lifetime after closing a connection,
 NULL bitmap offsets, wide buffer identity, precision loss rejection,
 mixed streaming output and bound values.
 
+## Stateful streaming operators
+
+The explicit streaming reader now supports deterministic row-local
+arithmetic, CAST, Boolean expressions, regular-expression and pattern
+projections, global DISTINCT, bounded ORDER BY on projected outputs,
+and global or grouped COUNT, SUM, AVG, MIN and MAX, including supported
+DISTINCT aggregate arguments. Named grouping columns and deterministic
+aggregate arguments are lowered to a projected input scan. Group states
+use the native typed aggregate accumulator and canonical interval
+equality; they are charged against group count and byte limits.
+COUNT(*) counts the selected row even if its carrier column is NULL.
+
+Unordered DISTINCT retains one canonical row key across all batches.
+ORDER BY with LIMIT retains at most OFFSET+LIMIT candidates using the
+native comparator and bounded heap; an unbounded sort retains rows
+only up to the configured factor and byte limits. GROUP BY aggregates
+consume the input before emitting bounded result batches. These are
+blocking stateful operators with streamed input, not a fully pipelined
+or disk-spilling query engine. All LIMIT/OFFSET processing is global.
+
+Pushdown includes exact integer, text and Boolean predicates, with
+SQL three-valued logic. Safe top-level conjunctions may push only their
+supported parts. OR and NOT require exact supported children; native
+residual evaluation always checks the complete filter.
+
+These new stateful operators are opt-in through the existing explicit
+streaming interfaces (Rust, C, Python, Node). Ordinary SQL retains its
+native execution path for these plans pending runtime differential
+validation. JOIN, set operations, windows, grouping sets, HAVING,
+DISTINCT ON, nonprojected sort keys, volatile expressions and subqueries
+remain outside this streaming implementation.
+
+Source regression fixtures cover cross-batch grouping, aggregate
+DISTINCT, AVG, empty groups, decimal values, global ordering and safe
+partial predicates, plus comparison with native typed query results.
+
 ## Type scope
 
 Native signed/unsigned integers, BOOLEAN, FLOAT/DOUBLE, DECIMAL(1–38),
@@ -207,7 +243,8 @@ not retained by the native UTC domain.
 
 Untyped Arrow Null imports as nullable INTEGER; its original Null
 schema is not retained. Remaining gaps include other physical encodings
-and logical domains, streaming for general SQL plans and one-shot sources,
+and logical domains, streaming for joins, set operations, windows and other remaining plans,
+external spill for stateful operators and repeatable one-shot sources,
 full provider pushdown coverage and complete DuckDB registration semantics,
 DuckDB-specific Arrow C ABI and remaining language-binding parity,
 zero-copy support for additional physical types and native word-mask normalization,
