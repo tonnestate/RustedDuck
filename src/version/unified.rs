@@ -2,7 +2,8 @@
 //! Single owner on Unix, in a dedicated directory. Reuses both native
 //! codecs and executors. The authoritative HEAD references one immutable
 //! generation pair; no independent SQL/MVC WAL commit can leak half a batch.
-//! This is a conservative full-checkpoint implementation, not a shared WAL.
+//! Changed domains use full checkpoints; unchanged domains reuse immutable
+//! file inodes across generations. This is not a shared incremental WAL.
 use super::*;
 use crate::database::{Database,DatabaseError,Limits,ResultSet};
 use sha2::{Digest,Sha256};
@@ -97,14 +98,22 @@ fn hash_file(path:&Path,max:u64)->Result<(u64,VersionDigest)>{
     if total!=meta.len(){return Err(UnifiedError::Invalid("generation file changed"));}
     Ok((total,h.finalize().into()))
 }
-fn load_pair(root:&Path,head:Head,l:UnifiedLimits)->Result<(Database,VersionStore)>{
-    let dir=directory(root,&head.revision.generation);
-    let sql=dir.join("sql.rdb");let mvc=dir.join("knowledge.mvc");
-    if hash_file(&sql,l.max_sql_file_bytes)?!=(head.sql_bytes,head.sql_digest)||
-        hash_file(&mvc,l.archive.max_file_bytes as u64)?!=(head.archive_bytes,head.archive_digest){
-        return Err(UnifiedError::Invalid("generation pair digest mismatch"));
+fn load_sql(root:&Path,head:Head,l:UnifiedLimits)->Result<Database>{
+    let path=directory(root,&head.revision.generation).join("sql.rdb");
+    if hash_file(&path,l.max_sql_file_bytes)?!=(head.sql_bytes,head.sql_digest){
+        return Err(UnifiedError::Invalid("SQL generation digest mismatch"));
     }
-    Ok((Database::open(sql,l.sql)?,VersionStore::load_archive(mvc,l.archive)?))
+    Ok(Database::open(path,l.sql)?)
+}
+fn load_knowledge(root:&Path,head:Head,l:UnifiedLimits)->Result<VersionStore>{
+    let path=directory(root,&head.revision.generation).join("knowledge.mvc");
+    if hash_file(&path,l.archive.max_file_bytes as u64)?!=(head.archive_bytes,head.archive_digest){
+        return Err(UnifiedError::Invalid("knowledge generation digest mismatch"));
+    }
+    Ok(VersionStore::load_archive(path,l.archive)?)
+}
+fn load_pair(root:&Path,head:Head,l:UnifiedLimits)->Result<(Database,VersionStore)>{
+    Ok((load_sql(root,head,l)?,load_knowledge(root,head,l)?))
 }
 struct Unpublished{dir:PathBuf,temp:PathBuf,armed:bool}
 impl Drop for Unpublished{
@@ -112,29 +121,59 @@ impl Drop for Unpublished{
         if self.armed{let _=fs::remove_file(&self.temp);let _=fs::remove_dir_all(&self.dir);}
     }
 }
-fn publish(root:&Path,sequence:u64,db:&Database,store:&VersionStore,l:UnifiedLimits)->Result<Head>{
-    if db.in_transaction(){return Err(UnifiedError::Invalid("nested SQL transaction"));}
+/// Logical data-file bytes, excluding metadata, filesystem allocation and
+/// temporary codec buffers. Hard links share the immutable file inode.
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct UnifiedWriteStats{
+    pub sql_written_bytes:u64,
+    pub knowledge_written_bytes:u64,
+    pub sql_reused_bytes:u64,
+    pub knowledge_reused_bytes:u64,
+}
+fn publish(root:&Path,sequence:u64,previous:Option<Head>,db:Option<&Database>,
+    store:Option<&VersionStore>,l:UnifiedLimits)->Result<(Head,UnifiedWriteStats)>{
+    if db.is_some_and(Database::in_transaction){return Err(UnifiedError::Invalid("nested SQL transaction"));}
+    if previous.is_none()&&(db.is_none()||store.is_none()){
+        return Err(UnifiedError::Invalid("initial generation requires both domains"));
+    }
     let mut generation=[0u8;16];
     getrandom::getrandom(&mut generation).map_err(|_|UnifiedError::Invalid("generation entropy"))?;
     let dir=directory(root,&generation);
-    // create, never replace, any generation. Failed preparation is
-    // invisible to readers because only HEAD determines the active pair.
     let mut builder=fs::DirBuilder::new();builder.mode(0o700);builder.create(&dir)?;
     let temp=root.join(format!(".head-{}.tmp",hex(&generation)));
     let mut guard=Unpublished{dir:dir.clone(),temp:temp.clone(),armed:true};
     let sql=dir.join("sql.rdb");let mvc=dir.join("knowledge.mvc");
-    db.checkpoint(&sql)?;
-    let (sql_bytes,sql_digest)=hash_file(&sql,l.max_sql_file_bytes)?;
-    // Verify that the new SQL checkpoint opens under the recovery limits.
-    drop(Database::open(&sql,l.sql)?);
-    let archive=store.to_structural_archive()?;
-    if archive.len()>l.archive.max_file_bytes{return Err(UnifiedError::Limit("knowledge archive bytes"));}
-    // Validate decoder limits before acknowledging a generation that
-    // could not be reopened. This uses the existing archive verifier.
-    drop(VersionStore::from_archive(&archive,l.archive)?);
-    let archive_digest=sha(&archive);let archive_bytes=archive.len() as u64;
-    let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&mvc)?;
-    file.write_all(&archive)?;file.sync_all()?;drop(file);drop(archive);
+    let mut stats=UnifiedWriteStats::default();
+    let (sql_bytes,sql_digest)=if let Some(db)=db{
+        db.checkpoint(&sql)?;
+        let pair=hash_file(&sql,l.max_sql_file_bytes)?;
+        drop(Database::open(&sql,l.sql)?);
+        stats.sql_written_bytes=pair.0;pair
+    }else{
+        let old=previous.ok_or(UnifiedError::Invalid("missing previous SQL generation"))?;
+        let source=directory(root,&old.revision.generation).join("sql.rdb");
+        // Verify reused bytes without decoding or serializing their rows.
+        let pair=hash_file(&source,l.max_sql_file_bytes)?;
+        if pair!=(old.sql_bytes,old.sql_digest){return Err(UnifiedError::Invalid("SQL reuse digest mismatch"));}
+        fs::hard_link(&source,&sql)?;
+        stats.sql_reused_bytes=pair.0;pair
+    };
+    let (archive_bytes,archive_digest)=if let Some(store)=store{
+        let archive=store.to_structural_archive()?;
+        if archive.len()>l.archive.max_file_bytes{return Err(UnifiedError::Limit("knowledge archive bytes"));}
+        drop(VersionStore::from_archive(&archive,l.archive)?);
+        let pair=(archive.len() as u64,sha(&archive));
+        let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&mvc)?;
+        file.write_all(&archive)?;file.sync_all()?;drop(file);drop(archive);
+        stats.knowledge_written_bytes=pair.0;pair
+    }else{
+        let old=previous.ok_or(UnifiedError::Invalid("missing previous knowledge generation"))?;
+        let source=directory(root,&old.revision.generation).join("knowledge.mvc");
+        let pair=hash_file(&source,l.archive.max_file_bytes as u64)?;
+        if pair!=(old.archive_bytes,old.archive_digest){return Err(UnifiedError::Invalid("knowledge reuse digest mismatch"));}
+        fs::hard_link(&source,&mvc)?;
+        stats.knowledge_reused_bytes=pair.0;pair
+    };
     let head=Head{revision:UnifiedRevision{sequence,generation},sql_bytes,archive_bytes,sql_digest,archive_digest};
     File::open(&dir)?.sync_all()?;
     let parent=File::open(root)?;
@@ -146,7 +185,7 @@ fn publish(root:&Path,sequence:u64,db:&Database,store:&VersionStore,l:UnifiedLim
     // Never delete a possibly published generation after this point.
     guard.armed=false;
     parent.sync_all().map_err(|_|UnifiedError::PublicationUncertain)?;
-    Ok(head)
+    Ok((head,stats))
 }
 #[derive(Clone,Copy,Debug)]
 pub enum UnifiedCommand<'a>{
@@ -158,7 +197,7 @@ pub enum UnifiedCommand<'a>{
 #[derive(Debug)]
 pub enum UnifiedReply{SqlAffected(usize),Knowledge(String)}
 #[derive(Debug)]
-pub struct UnifiedReceipt{pub revision:UnifiedRevision,pub replies:Vec<UnifiedReply>}
+pub struct UnifiedReceipt{pub revision:UnifiedRevision,pub replies:Vec<UnifiedReply>,pub writes:UnifiedWriteStats}
 pub struct UnifiedDatabase{
     root:PathBuf,_owner:File,head:Head,limits:UnifiedLimits,poisoned:bool,
 }
@@ -183,7 +222,7 @@ impl UnifiedDatabase{
                     return Err(UnifiedError::Invalid("missing HEAD in nonempty unified directory"));
                 }
             }
-            publish(&root,0,&Database::new(limits.sql),&VersionStore::new(),limits)?
+            publish(&root,0,None,Some(&Database::new(limits.sql)),Some(&VersionStore::new()),limits)?.0
         };
         Ok(Self{root,_owner:owner,head,limits,poisoned:false})
     }
@@ -198,7 +237,8 @@ impl UnifiedDatabase{
         load_pair(&self.root,self.head,self.limits)
     }
     pub fn query_sql(&self,statement:&str)->Result<ResultSet>{
-        let (mut db,_)=self.read_pair()?;
+        self.revision()?;
+        let mut db=load_sql(&self.root,self.head,self.limits)?;
         Ok(db.execute_snapshot_select(statement)?)
     }
     /// Ordered mixed batch with generation compare-and-set. All execution
@@ -215,15 +255,19 @@ impl UnifiedDatabase{
             if text.len()>b.json.max_request_bytes{return Err(UnifiedError::Limit("unified member bytes"));}
         }
         let sequence=expected.sequence.checked_add(1).ok_or(UnifiedError::Limit("unified sequence"))?;
-        let (mut db,mut store)=self.read_pair()?;
-        let point=store.savepoint();let mut indexed=point.contents;
+        let has_sql=commands.iter().any(|c|matches!(c,UnifiedCommand::Sql(_)));
+        let has_knowledge=commands.iter().any(|c|matches!(c,UnifiedCommand::Knowledge(_)));
+        let mut db=if has_sql{Some(load_sql(&self.root,self.head,l)?)}else{None};
+        let mut store=if has_knowledge{Some(load_knowledge(&self.root,self.head,l)?)}else{None};
+        let point=store.as_ref().map(VersionStore::savepoint);
+        let mut indexed=point.as_ref().map_or(0,|p|p.contents);
         let mut payload_bytes=0usize;let mut response_bytes=0usize;
         let mut replies=Vec::with_capacity(commands.len());
         let mut sql_changed=false;
         for cmd in commands{
             let reply=match cmd{
                 UnifiedCommand::Sql(sql)=>{
-                    let n=db.execute_coordinated_mutation(sql)?;
+                    let n=db.as_mut().expect("SQL staging").execute_coordinated_mutation(sql)?;
                     sql_changed=true;
                     charge(&mut response_bytes,64,b.max_response_bytes,"unified response bytes")?;
                     UnifiedReply::SqlAffected(n)
@@ -231,24 +275,31 @@ impl UnifiedDatabase{
                 UnifiedCommand::Knowledge(json)=>{
                     let mut caps=b.json;
                     caps.max_response_bytes=caps.max_response_bytes.min(b.max_response_bytes-response_bytes);
-                    let response=store.execute_memory_json(json,caps)?;
+                    let response=store.as_mut().expect("knowledge staging").execute_memory_json(json,caps)?;
                     charge(&mut response_bytes,response.len(),b.max_response_bytes,"unified response bytes")?;
                     UnifiedReply::Knowledge(response)
                 }
             };
-            if store.commits.len()-point.commits>b.max_new_commits||
-                store.content.len()-point.contents>b.max_new_contents{
-                return Err(UnifiedError::Limit("unified appended records"));
+            if let (Some(store),Some(point))=(&store,&point){
+                if store.commits.len()-point.commits>b.max_new_commits||
+                    store.content.len()-point.contents>b.max_new_contents{
+                    return Err(UnifiedError::Limit("unified appended records"));
+                }
+                for p in &store.content[indexed..]{
+                    charge(&mut payload_bytes,p.len(),b.max_new_payload_bytes,"unified appended payload bytes")?;
+                }
+                indexed=store.content.len();
             }
-            for p in &store.content[indexed..]{
-                charge(&mut payload_bytes,p.len(),b.max_new_payload_bytes,"unified appended payload bytes")?;
-            }
-            indexed=store.content.len();
             replies.push(reply);
         }
-        if !sql_changed&&!point.changed(&store){return Ok(UnifiedReceipt{revision:expected,replies});}
-        match publish(&self.root,sequence,&db,&store,l){
-            Ok(head)=>{self.head=head;Ok(UnifiedReceipt{revision:head.revision,replies})}
+        let knowledge_changed=match (&store,&point){(Some(s),Some(p))=>p.changed(s),_=>false};
+        if !sql_changed&&!knowledge_changed{
+            return Ok(UnifiedReceipt{revision:expected,replies,writes:UnifiedWriteStats::default()});
+        }
+        let sql=if sql_changed{db.as_ref()}else{None};
+        let knowledge=if knowledge_changed{store.as_ref()}else{None};
+        match publish(&self.root,sequence,Some(self.head),sql,knowledge,l){
+            Ok((head,writes))=>{self.head=head;Ok(UnifiedReceipt{revision:head.revision,replies,writes})}
             Err(UnifiedError::PublicationUncertain)=>{self.poisoned=true;Err(UnifiedError::PublicationUncertain)}
             Err(e)=>Err(e),
         }
@@ -337,4 +388,50 @@ mod tests{
         fs::remove_file(t.0.join("HEAD")).unwrap();
         assert!(matches!(UnifiedDatabase::open(&t.0,l),Err(UnifiedError::Invalid(_))));
     }
+
+    #[test]
+    fn unchanged_domains_share_inodes_and_survive_pruning(){
+        use std::os::unix::fs::MetadataExt;
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();let zero=db.revision().unwrap();
+        let first=directory(&t.0,&zero.generation);
+        let sql0=fs::metadata(first.join("sql.rdb")).unwrap();
+        let mvc0=fs::metadata(first.join("knowledge.mvc")).unwrap();
+        let r=db.execute(zero,&[UnifiedCommand::Knowledge(PUT)]).unwrap();
+        assert_eq!(r.writes.sql_written_bytes,0);
+        assert_eq!(r.writes.sql_reused_bytes,sql0.len());
+        assert!(r.writes.knowledge_written_bytes>0);
+        let second=directory(&t.0,&r.revision.generation);
+        let sql1=fs::metadata(second.join("sql.rdb")).unwrap();
+        let mvc1=fs::metadata(second.join("knowledge.mvc")).unwrap();
+        assert_eq!((sql0.dev(),sql0.ino()),(sql1.dev(),sql1.ino()));
+        assert_ne!(mvc0.ino(),mvc1.ino());
+        let next=db.execute(r.revision,&[UnifiedCommand::Sql("CREATE TABLE t (x BIGINT)"),
+            UnifiedCommand::Knowledge(r#"{"op":"head","branch":"main"}"#)]).unwrap();
+        assert!(next.writes.sql_written_bytes>0);
+        assert_eq!(next.writes.knowledge_written_bytes,0);
+        assert_eq!(next.writes.knowledge_reused_bytes,mvc1.len());
+        let third=directory(&t.0,&next.revision.generation);
+        let mvc2=fs::metadata(third.join("knowledge.mvc")).unwrap();
+        assert_eq!((mvc1.dev(),mvc1.ino()),(mvc2.dev(),mvc2.ino()));
+        let read=db.execute(next.revision,&[UnifiedCommand::Knowledge(r#"{"op":"head","branch":"main"}"#)]).unwrap();
+        assert_eq!(read.revision,next.revision);assert_eq!(read.writes,UnifiedWriteStats::default());
+        assert_eq!(db.prune_obsolete().unwrap(),2);
+        drop(db);
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert_eq!(fact(&db.read_pair().unwrap().1),Some(b"evidence".as_slice()));
+        assert!(db.query_sql("SELECT x FROM t").is_ok());
+    }
+    #[test]
+    fn corrupt_untouched_domain_prevents_reuse_publication(){
+        let t=Temp::new();let mut db=UnifiedDatabase::open(&t.0,UnifiedLimits::default()).unwrap();
+        let zero=db.revision().unwrap();
+        let dir=directory(&t.0,&zero.generation);
+        let mut f=OpenOptions::new().append(true).open(dir.join("sql.rdb")).unwrap();
+        f.write_all(b"corrupt").unwrap();drop(f);
+        assert!(matches!(db.execute(zero,&[UnifiedCommand::Knowledge(PUT)]),Err(UnifiedError::Invalid(_))));
+        assert_eq!(db.revision().unwrap(),zero);
+        assert_eq!(read_head(&t.0).unwrap().revision,zero);
+    }
+
 }
