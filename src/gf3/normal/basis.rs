@@ -38,9 +38,12 @@ impl Frame{
         (value,coeff)
     }
     fn new(lines:&[LineClass],order:&[usize])->Option<Self>{
+        Self::from_vectors(order.iter().map(|&j|lines[j].vector))
+    }
+    fn from_vectors(vectors:impl IntoIterator<Item=TritVector>)->Option<Self>{
         let mut frame=Self{rows:[None;MAX_RANK]};
-        for (i,&j) in order.iter().enumerate(){
-            let (v,coeff)=frame.decompose(lines[j].vector);
+        for (i,vector) in vectors.into_iter().enumerate(){
+            let (v,coeff)=frame.decompose(vector);
             let p=v.pivot()?;
             let k=v.coordinate(p);
             let unit=TritVector{ones:1u128<<i,twos:0};
@@ -191,6 +194,165 @@ pub(super) fn basis_form(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimit
     Ok(Some(form))
 }
 
+/// A coordinate of the centered affine solution space, expressed as
+/// constant + linear·v. Its overall sign corresponds to complementing
+/// the original Boolean variable. A frame may contain only independent
+/// linear parts, but different affine offsets must remain distinct.
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
+struct AffineRow{
+    constant:u8,
+    linear:TritVector,
+}
+impl AffineRow{
+    fn neg(self)->Self{
+        Self{constant:(3-self.constant)%3,linear:self.linear.neg()}
+    }
+    fn oriented(self)->(Self,bool){
+        let neg=self.neg();
+        if neg<self{(neg,true)}else{(self,false)}
+    }
+}
+struct AffineClass{
+    row:AffineRow,
+    members:Vec<Member>,
+}
+fn insert_row(groups:&mut BTreeMap<AffineRow,Vec<Member>>,index:usize,row:AffineRow){
+    let (row,negated)=row.oriented();
+    groups.entry(row).or_default().push(Member{index,negated});
+}
+struct DualSearch<'a>{
+    classes:&'a [AffineClass],
+    eligible:&'a [usize],
+    rank:usize,
+    dimension:usize,
+    order:Vec<usize>,
+    used:Vec<bool>,
+    best:Option<NormalForm>,
+    frames:usize,
+}
+impl DualSearch<'_>{
+    fn visit(&mut self)->Result<(),Gf3Error>{
+        if self.order.len()==self.dimension{return self.evaluate();}
+        for j in 0..self.eligible.len(){
+            let j=self.eligible[j];
+            if self.used[j]{continue;}
+            self.used[j]=true;self.order.push(j);
+            self.visit()?;
+            self.order.pop();self.used[j]=false;
+        }
+        Ok(())
+    }
+    fn evaluate(&mut self)->Result<(),Gf3Error>{
+        let Some(frame)=Frame::from_vectors(self.order.iter().map(|&j|self.classes[j].row.linear))
+            else{return Ok(());};
+        // Parameter coordinates are the chosen affine row values,
+        // not just their linear parts. The translation is essential
+        // when exchanging a free variable with an affine pivot.
+        let mut rows=Vec::with_capacity(self.classes.len());
+        for class in self.classes{
+            let linear=frame.coordinates(class.row.linear)?;
+            let mut constant=class.row.constant;
+            for (p,&j) in self.order.iter().enumerate(){
+                constant=(constant+3-(linear.coordinate(p)*self.classes[j].row.constant)%3)%3;
+            }
+            rows.push(AffineRow{constant,linear});
+        }
+        for signs in 0..(1u128<<self.dimension){self.evaluate_signs(&rows,signs);}
+        Ok(())
+    }
+    fn evaluate_signs(&mut self,rows:&[AffineRow],signs:u128){
+        self.frames+=1;
+        let mut dependent=Vec::new();
+        for (j,class) in self.classes.iter().enumerate(){
+            let row=AffineRow{constant:rows[j].constant,linear:flip_rows(rows[j].linear,signs)};
+            let (row,flip)=row.oriented();
+            for member in &class.members[usize::from(self.used[j])..]{
+                dependent.push((row,member.index,member.negated^flip));
+            }
+        }
+        dependent.sort_unstable();
+        let mut centered=TritVector::ZERO;
+        let mut columns=vec![TritVector::ZERO;self.dimension];
+        let mut indices=Vec::with_capacity(dependent.len()+self.dimension);
+        let mut flips=Vec::with_capacity(indices.capacity());
+        for (p,&(row,index,flip)) in dependent.iter().enumerate(){
+            let bit=1u128<<p;
+            match row.constant{1=>centered.ones|=bit,2=>centered.twos|=bit,_=>{}}
+            // u_i = constant + linear·v' becomes u_i + C_i·v' = h_i.
+            for (j,col) in columns.iter_mut().enumerate(){
+                match row.linear.coordinate(j){1=>col.twos|=bit,2=>col.ones|=bit,_=>{}}
+            }
+            indices.push(index);flips.push(flip);
+        }
+        for (p,&j) in self.order.iter().enumerate(){
+            let member=self.classes[j].members[0];
+            indices.push(member.index);
+            flips.push(member.negated^(signs&(1u128<<p)!=0));
+        }
+        let key=NormalKey{rank:self.rank,centered,columns};
+        if self.best.as_ref().map_or(true,|old|key<old.key){
+            self.best=Some(NormalForm{key,indices,flips});
+        }
+    }
+}
+
+/// Dual normal form for small nullity, even when rank is large.
+/// The centered solution space is (h-C*v,v). Enumerating independent
+/// coordinate projections of that affine space is invariant under
+/// a change of equation basis, variable order and Boolean complements.
+/// The full primal equation and inverse witness map are reconstructed.
+pub(super) fn dual_form(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
+    ->Result<Option<NormalForm>,Gf3Error>{
+    let rank=system.pivot_columns.len();let dimension=system.free_columns.len();
+    if dimension==0||dimension>MAX_RANK||rank==0{return Ok(None);}
+    let n=rank+dimension;
+    let allowance=MAX_WORK.min(l.max_work.saturating_sub(stats.work)/8);
+    let lg=usize::BITS as usize-n.leading_zeros() as usize;
+    let setup=n.saturating_mul(dimension.saturating_add(lg).saturating_add(8));
+    if setup>allowance{return Ok(None);}
+    tick(stats,l,setup)?;
+    let mask=system.pivot_columns.iter().fold(0u128,|m,&(p,_)|m|(1u128<<p));
+    let centered=center(system,mask);
+    let mut groups=BTreeMap::new();
+    for &(p,index) in &system.pivot_columns{
+        let mut linear=TritVector::ZERO;
+        for (j,&(_,v)) in system.free_columns.iter().enumerate(){
+            match v.coordinate(p){1=>linear.twos|=1u128<<j,2=>linear.ones|=1u128<<j,_=>{}}
+        }
+        insert_row(&mut groups,index,AffineRow{constant:centered.coordinate(p),linear});
+    }
+    for (j,&(index,_)) in system.free_columns.iter().enumerate(){
+        insert_row(&mut groups,index,AffineRow{constant:0,linear:TritVector{ones:1u128<<j,twos:0}});
+    }
+    let mut classes=Vec::new();let mut eligible=Vec::new();
+    for (row,mut members) in groups{
+        members.sort_unstable_by_key(|m|m.index);
+        if row.linear!=TritVector::ZERO{eligible.push(classes.len());}
+        classes.push(AffineClass{row,members});
+    }
+    if eligible.len()<dimension{return Err(Gf3Error::Invariant);}
+    let mut bound=1usize<<dimension;
+    for i in 0..dimension{
+        bound=bound.saturating_mul(eligible.len()-i);
+        if bound>MAX_FRAMES{return Ok(None);}
+    }
+    let per=dimension.saturating_mul(dimension).saturating_add(1)
+        .saturating_mul(classes.len().saturating_add(dimension).saturating_add(1))
+        .saturating_add(n.saturating_mul(lg.saturating_add(dimension).saturating_add(8)));
+    let work=per.saturating_mul(bound);
+    if work>allowance.saturating_sub(setup){return Ok(None);}
+    tick(stats,l,work)?;
+    let mut search=DualSearch{classes:&classes,eligible:&eligible,rank,dimension,
+        order:Vec::with_capacity(dimension),used:vec![false;classes.len()],best:None,frames:0};
+    search.visit()?;
+    let Some(form)=search.best else{return Err(Gf3Error::Invariant);};
+    stats.normal_dual_forms+=1;
+    stats.normal_dual_frames+=search.frames;
+    stats.normal_dual_twins+=n-classes.len();
+    stats.normal_complemented_variables+=form.flips.iter().filter(|&&b|b).count();
+    Ok(Some(form))
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -254,6 +416,71 @@ mod tests{
             }}
         }}}
     }
+    #[test]
+    fn dual_normalization_handles_large_rank_with_one_free_variable(){
+        let rank=96;let mask=(1u128<<rank)-1;
+        let a=AffineSystem{pivot_columns:(0..rank).map(|p|(p,p)).collect(),
+            free_columns:vec![(rank,TritVector{ones:mask,twos:0})],
+            target:TritVector{ones:0,twos:mask}};
+        // Exchange the first pivot with the free variable. Its original
+        // coefficient was one, so z=2-x_0 and all other pivots equal x_0.
+        let b=AffineSystem{pivot_columns:std::iter::once((0,rank))
+            .chain((1..rank).map(|p|(p,p))).collect(),
+            free_columns:vec![(0,TritVector{ones:0,twos:mask})],
+            target:TritVector{ones:0,twos:1}};
+        let mut stats=ReachStats::default();let l=ReachLimits::default();
+        let x=dual_form(&a,&mut stats,l).unwrap().unwrap();
+        let y=dual_form(&b,&mut stats,l).unwrap().unwrap();
+        assert_eq!(x.key,y.key);
+        let mut cache=NormalCache::default();let mut selected=vec![false;rank+1];
+        assert!(cache.solve(&a,&mut selected,&mut stats,l,0).unwrap());
+        assert!(cache.solve(&b,&mut selected,&mut stats,l,0).unwrap());
+        assert_eq!(stats.normal_cache_hits,1);
+        assert!(selected.iter().all(|&x|x));
+        assert!(verify_local(&a,&selected));assert!(verify_local(&b,&selected));
+    }
+    #[test]
+    fn dual_frames_preserve_affine_offsets_and_every_boolean_assignment(){
+        let l=ReachLimits::default();
+        let values:Vec<_>=(0..9).map(|i|v(i%3,i/3)).collect();
+        for &c in &values{for &d in &values{for &target in &values{
+            let a=form(&[(2,c),(3,d)],target);
+            let mut stats=ReachStats::default();
+            let canonical=dual_form(&a,&mut stats,l).unwrap().unwrap();
+            let all=[v(1,0),v(0,1),c,d];
+            for i in 0..4{for j in 0..4{
+                if i==j{continue;}
+                let Some(frame)=Frame::from_vectors([all[i],all[j]])else{continue;};
+                let b=AffineSystem{pivot_columns:vec![(0,i),(1,j)],
+                    free_columns:all.iter().copied().enumerate().filter(|&(k,_)|k!=i&&k!=j)
+                        .map(|(k,x)|(k,frame.coordinates(x).unwrap())).collect(),
+                    target:frame.coordinates(target).unwrap()};
+                let changed=dual_form(&b,&mut stats,l).unwrap().unwrap();
+                assert_eq!(canonical.key,changed.key);
+                for bits in 0..16usize{
+                    let selected:Vec<_>=(0..4).map(|k|bits&(1<<k)!=0).collect();
+                    let canonical_bits:Vec<_>=changed.indices.iter().zip(&changed.flips)
+                        .map(|(&k,&flip)|selected[k]^flip).collect();
+                    assert_eq!(verify_local(&b,&selected),verify_normal(&changed.key,&canonical_bits));
+                }
+            }}
+        }}}
+    }
+    #[test]
+    fn dual_constant_zero_rows_are_not_dropped_as_free_coordinates(){
+        // x0=2 has no Boolean solution. Centered u0=0 is a constant
+        // zero row; the other equation leaves a free Boolean variable.
+        let a=form(&[(2,v(0,1))],v(2,1));
+        let mut stats=ReachStats::default();let l=ReachLimits::default();
+        let normal=dual_form(&a,&mut stats,l).unwrap().unwrap();
+        for bits in 0..8usize{
+            let selected:Vec<_>=(0..3).map(|i|bits&(1<<i)!=0).collect();
+            let encoded:Vec<_>=normal.indices.iter().zip(&normal.flips)
+                .map(|(&i,&flip)|selected[i]^flip).collect();
+            assert!(!verify_local(&a,&selected));assert!(!verify_normal(&normal.key,&encoded));
+        }
+    }
+
     #[test]
     fn repeated_projective_lines_preserve_every_occurrence_and_complement(){
         let mut a=form(&[(2,v(1,1)),(3,v(2,2)),(4,v(0,0))],v(2,2));
