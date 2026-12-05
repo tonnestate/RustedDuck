@@ -6,9 +6,10 @@ use rustedduck::version::{ExternalIdentity,ExternalObjectKind,ExternalProvider,E
     ExternalVerification,ExternalVerifyError,GitVersionProvider};
 use std::ffi::{CString,OsString};
 use std::fs::{self,File};
-use std::io::{self,Read};
+use std::io::{self,Read,Write};
 use std::os::fd::{AsRawFd,FromRawFd,OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path,PathBuf};
 use std::process::{Command,Stdio};
 use std::time::{Duration,Instant};
@@ -154,13 +155,23 @@ impl Group{
     }
     fn check(&self,l:Limits)->Result<()>{
         check_group(&self.path,l)?;
-        if !self.path.join("cgroup.kill").is_file(){return Err(ExternalVerifyError::IsolationUnavailable);}
+        // Opening without writing verifies delegation of the kill control.
+        fs::OpenOptions::new().write(true).open(self.path.join("cgroup.kill")).map_err(unavailable)?;
         Ok(())
     }
-    fn kill(&self){let _=fs::write(self.path.join("cgroup.kill"),b"1");}
+    fn kill(&self)->Result<()>{fs::write(self.path.join("cgroup.kill"),b"1").map_err(failed)}
 }
 impl Drop for Group{
-    fn drop(&mut self){self.kill();let _=fs::remove_dir(&self.path);}
+    fn drop(&mut self){
+        let _=self.kill();
+        // Dying tasks may remain attached briefly after cgroup.kill.
+        for _ in 0..10{
+            match fs::remove_dir(&self.path){
+                Ok(())=>break,Err(e) if e.kind()==io::ErrorKind::NotFound=>break,
+                Err(_)=>std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
 }
 fn check_group(path:&Path,l:Limits)->Result<()>{
     let read=|name:&str|fs::read_to_string(path.join(name)).map_err(unavailable);
@@ -178,7 +189,7 @@ fn check_group(path:&Path,l:Limits)->Result<()>{
     }
     Ok(())
 }
-fn join_group(path:&Path,l:Limits)->Result<()>{
+fn confirm_group(path:&Path,l:Limits)->Result<()>{
     let root=cgroup_root()?;
     if path.parent()!=Some(root.as_path())||
         !path.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("rd-git-")){
@@ -186,23 +197,64 @@ fn join_group(path:&Path,l:Limits)->Result<()>{
     }
     check_group(path,l)?;
     let pid=std::process::id().to_string();
-    fs::write(path.join("cgroup.procs"),pid.as_bytes()).map_err(unavailable)?;
     let members=fs::read_to_string(path.join("cgroup.procs")).map_err(unavailable)?;
     if !members.lines().any(|s|s==pid){return Err(ExternalVerifyError::IsolationUnavailable);}
     Ok(())
 }
-fn process_limits(l:Limits)->Result<()>{
-    // Use libc's platform-specific resource constant types directly.
-    macro_rules! cap{($kind:expr,$value:expr)=>{{
-        let value=libc::rlim_t::try_from($value).map_err(unavailable)?;
-        let limit=libc::rlimit{rlim_cur:value,rlim_max:value};
-        // SAFETY: valid resource constant and initialized rlimit.
-        if unsafe{libc::setrlimit($kind,&limit)}!=0{return Err(ExternalVerifyError::IsolationUnavailable);}
-    }}}
-    cap!(libc::RLIMIT_AS,l.address);
-    cap!(libc::RLIMIT_CPU,l.cpu_seconds);
-    cap!(libc::RLIMIT_FSIZE,l.disk);
-    cap!(libc::RLIMIT_CORE,0u64);
+/// Install resource limits in the forked child before exec. The callback
+/// uses only async-signal-safe syscalls; it does not allocate or log.
+fn arm_child(cmd:&mut Command,group:&Group,l:Limits)->Result<()>{
+    let procs=cpath(&group.path.join("cgroup.procs"))?;
+    let parent=unsafe{libc::getpid()};
+    let values=[
+        (libc::RLIMIT_AS,libc::rlim_t::try_from(l.address).map_err(unavailable)?),
+        (libc::RLIMIT_CPU,libc::rlim_t::try_from(l.cpu_seconds).map_err(unavailable)?),
+        (libc::RLIMIT_FSIZE,libc::rlim_t::try_from(l.disk).map_err(unavailable)?),
+        (libc::RLIMIT_CORE,0),
+    ];
+    // SAFETY: captured values have been validated; no allocator, locks or
+    // Rust I/O machinery in the child. The error pipe remains available.
+    unsafe{cmd.pre_exec(move ||{
+        if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGKILL as libc::c_ulong,
+            0 as libc::c_ulong,0 as libc::c_ulong,0 as libc::c_ulong)!=0{
+            return Err(io::Error::last_os_error());
+        }
+        // Close the parent-death race before touching any resources.
+        if libc::getppid()!=parent{return Err(io::Error::from_raw_os_error(libc::ESRCH));}
+        let fd=libc::open(procs.as_ptr(),libc::O_WRONLY|libc::O_CLOEXEC);
+        if fd<0{return Err(io::Error::last_os_error());}
+        // cgroup v2 interprets PID 0 as the calling process.
+        let wrote=libc::write(fd,b"0".as_ptr().cast(),1);
+        let err=if wrote!=1{Some(io::Error::last_os_error())}else{None};
+        libc::close(fd);
+        if let Some(err)=err{return Err(err);}
+        for &(kind,value) in &values{
+            let limit=libc::rlimit{rlim_cur:value,rlim_max:value};
+            if libc::setrlimit(kind,&limit)!=0{return Err(io::Error::last_os_error());}
+        }
+        // Prevent arbitrary inherited host descriptors from surviving exec.
+        // CLOEXEC preserves Rust's own pre-exec error reporting until exec.
+        const CLOSE_RANGE_CLOEXEC:libc::c_uint=4;
+        if libc::syscall(libc::SYS_close_range,3 as libc::c_uint,
+            libc::c_uint::MAX,CLOSE_RANGE_CLOEXEC)!=0{return Err(io::Error::last_os_error());}
+        Ok(())
+    });}
+    Ok(())
+}
+fn confirm_process_limits(l:Limits)->Result<()>{
+    for (kind,max) in [(libc::RLIMIT_AS,l.address),(libc::RLIMIT_CPU,l.cpu_seconds),
+        (libc::RLIMIT_FSIZE,l.disk),(libc::RLIMIT_CORE,0)]{
+        let mut r=std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        if unsafe{libc::getrlimit(kind,r.as_mut_ptr())}!=0{return Err(ExternalVerifyError::IsolationUnavailable);}
+        let r=unsafe{r.assume_init()};
+        if r.rlim_cur>max as libc::rlim_t||r.rlim_max>max as libc::rlim_t{
+            return Err(ExternalVerifyError::IsolationUnavailable);
+        }
+    }
+    let mut sig=0i32;
+    if unsafe{libc::prctl(libc::PR_GET_PDEATHSIG,&mut sig as *mut i32,0 as libc::c_ulong,0 as libc::c_ulong,0 as libc::c_ulong)}!=0||sig!=libc::SIGKILL{
+        return Err(ExternalVerifyError::IsolationUnavailable);
+    }
     Ok(())
 }
 // Linux Landlock ABI >= 3 includes REFER and TRUNCATE. Do not silently
@@ -279,35 +331,69 @@ impl GitVersionProvider for IsolatedGitProvider{
             cmd.env(key,value.to_string());
         }
         for key in NET_ENV{if let Some(value)=std::env::var_os(key){cmd.env(key,value);}}
-        let mut child=cmd.spawn().map_err(unavailable)?;
-        let deadline=Instant::now()+Duration::from_secs(self.limits.wall);
-        let status=loop{
-            match child.try_wait(){
-                Ok(Some(status))=>break status,
-                Ok(None) if Instant::now()<deadline=>std::thread::sleep(Duration::from_millis(20)),
-                Ok(None)=>{
-                    group.kill();let _=child.kill();let _=child.wait();
-                    return Err(ExternalVerifyError::NetworkTimeout);
-                }
-                Err(e)=>{
-                    group.kill();let _=child.kill();let _=child.wait();return Err(failed(e));
+        let (success,response)=run_child(cmd,&group,self.limits)?;
+        parse_response(success,&response,storage,identity)
+    }
+}
+/// Drain a strictly bounded receipt while the child runs, not after wait:
+/// this prevents a full stdout pipe from deadlocking a worker. Nonblocking
+/// reads and an absolute parent deadline also bound descendant-held pipes.
+fn run_child(mut cmd:Command,group:&Group,l:Limits)->Result<(bool,Vec<u8>)>{
+    arm_child(&mut cmd,group,l)?;
+    let mut child=cmd.spawn().map_err(unavailable)?;
+    let deadline=Instant::now()+Duration::from_secs(l.wall);
+    let operation=(||{
+        let mut stdout=child.stdout.take().ok_or(ExternalVerifyError::IsolationFailed)?;
+        let fd=stdout.as_raw_fd();
+        // SAFETY: fd is live for this scope; preserve existing file flags.
+        let flags=unsafe{libc::fcntl(fd,libc::F_GETFL)};
+        if flags<0||unsafe{libc::fcntl(fd,libc::F_SETFL,flags|libc::O_NONBLOCK)}<0{
+            return Err(ExternalVerifyError::IsolationFailed);
+        }
+        let mut response=Vec::with_capacity(128);
+        let mut exit=None;let mut eof=false;
+        loop{
+            if Instant::now()>=deadline{return Err(ExternalVerifyError::NetworkTimeout);}
+            if !eof{
+                let mut buf=[0u8;128];
+                match stdout.read(&mut buf){
+                    Ok(0)=>eof=true,
+                    Ok(n)=>{
+                        if response.len()+n>127{return Err(ExternalVerifyError::IsolationFailed);}
+                        response.extend_from_slice(&buf[..n]);
+                    }
+                    Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)=>{},
+                    Err(e)=>return Err(failed(e)),
                 }
             }
-        };
-        // Kill any stray process before reading the bounded response.
-        group.kill();
-        let mut response=Vec::new();
-        child.stdout.take().ok_or(ExternalVerifyError::IsolationFailed)?
-            .take(128).read_to_end(&mut response).map_err(failed)?;
-        parse_response(status.success(),&response,storage,identity)
+            if exit.is_none(){
+                exit=child.try_wait().map_err(failed)?;
+                // Stop any residual descendants before waiting for pipe EOF.
+                if exit.is_some(){group.kill()?;}
+            }
+            if eof{if let Some(status)=exit{return Ok((status.success(),response));}}
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })();
+    if operation.is_err(){
+        let _=group.kill();let _=child.kill();
+        // A killed process may briefly remain in uninterruptible kernel
+        // sleep. Do not wait without a bound on the caller's critical path.
+        let cleanup=Instant::now()+Duration::from_secs(2);
+        while Instant::now()<cleanup{
+            match child.try_wait(){Ok(Some(_))|Err(_)=>break,_=>std::thread::sleep(Duration::from_millis(10))}
+        }
     }
+    operation
 }
 fn parse_response(success:bool,bytes:&[u8],storage:&str,identity:ExternalIdentity)->Result<ExternalReference>{
     let s=std::str::from_utf8(bytes).map_err(failed)?;
     if success{
         let oid=s.strip_prefix("OK ").and_then(|s|s.strip_suffix('\n'))
             .ok_or(ExternalVerifyError::IsolationFailed)?;
-        return ExternalReference::new(storage,identity,ExternalObjectKind::Commit,oid).map_err(failed);
+        let pin=ExternalReference::new(storage,identity,ExternalObjectKind::Commit,oid).map_err(failed)?;
+        if pin.oid()!=oid{return Err(ExternalVerifyError::IsolationFailed);}
+        return Ok(pin);
     }
     Err(match s{
         "ERR isolation_unavailable\n"=>ExternalVerifyError::IsolationUnavailable,
@@ -318,6 +404,71 @@ fn parse_response(success:bool,bytes:&[u8],storage:&str,identity:ExternalIdentit
         "ERR hash_mismatch\n"=>ExternalVerifyError::HashMismatch,
         _=>ExternalVerifyError::IsolationFailed,
     })
+}
+/// Local host self-test: same resource launcher, cgroup and Landlock as
+/// the network worker, without fetching or publishing a database commit.
+pub(super) fn check_cli(mut args:impl Iterator<Item=OsString>)->io::Result<()>{
+    let path=args.next().map(PathBuf::from).ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,
+        "usage: rustedduck --check-git-isolation GIT_DIR"))?;
+    if args.next().is_some(){return Err(io::Error::new(io::ErrorKind::InvalidInput,"unexpected argument"));}
+    match check_host(path){
+        Ok(())=>{println!("{{\"ok\":true,\"status\":\"isolation_probe_passed\"}}");Ok(())}
+        Err(e)=>{println!("{{\"ok\":false,\"error\":\"{}\"}}",e.code());Err(io::Error::other("Git isolation probe failed"))}
+    }
+}
+struct ProbeDir(PathBuf);
+impl Drop for ProbeDir{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+fn check_host(path:PathBuf)->Result<()>{
+    let provider=IsolatedGitProvider::new(path)?;
+    let group=Group::new(&provider.group_root,provider.limits)?;
+    let outside=std::env::temp_dir().canonicalize().map_err(unavailable)?
+        .join(format!("rd-isolation-probe-{}",nonce()?));
+    if outside.starts_with(&provider.root){return Err(ExternalVerifyError::IsolationUnavailable);}
+    let mut dir=fs::DirBuilder::new();
+    use std::os::unix::fs::DirBuilderExt;
+    dir.mode(0o700).create(&outside).map_err(unavailable)?;
+    let outside=ProbeDir(outside);
+    let sentinel=outside.0.join("sentinel");
+    fs::write(&sentinel,b"unchanged").map_err(unavailable)?;
+    let exe=std::env::current_exe().map_err(unavailable)?;
+    let mut cmd=Command::new(exe);
+    cmd.arg("--internal-git-isolation-probe").arg(&group.path).arg(&provider.root).arg(&sentinel)
+        .env_clear().env("RD_GIT_CGROUP_ROOT",&provider.group_root)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    for (key,value) in LIMIT_NAMES.iter().zip(provider.limits.values()){cmd.env(key,value.to_string());}
+    let (success,receipt)=run_child(cmd,&group,provider.limits)?;
+    if !success||receipt!=b"OK isolation\n"||fs::read(&sentinel).map_err(failed)?!=b"unchanged"||
+        outside.0.join("forbidden").exists(){return Err(ExternalVerifyError::IsolationFailed);}
+    Ok(())
+}
+fn probe(mut args:impl Iterator<Item=OsString>)->Result<()>{
+    let mut path=||args.next().map(PathBuf::from).ok_or(ExternalVerifyError::IsolationFailed);
+    let group=path()?;let root=path()?;let sentinel=path()?;
+    if args.next().is_some(){return Err(ExternalVerifyError::IsolationFailed);}
+    let l=Limits::from_env()?;
+    confirm_group(&group,l)?;confirm_process_limits(l)?;
+    let root=root.canonicalize().map_err(unavailable)?;
+    check_repository(&root,l)?;
+    if sentinel.starts_with(&root){return Err(ExternalVerifyError::IsolationFailed);}
+    restrict_writes(&root)?;
+    // Positive control: normal writes inside the bounded filesystem work.
+    let inside=root.join(format!(".rd-isolation-probe-{}",nonce()?));
+    let mut file=fs::OpenOptions::new().create_new(true).write(true).open(&inside).map_err(failed)?;
+    file.write_all(b"probe").map_err(failed)?;drop(file);fs::remove_file(&inside).map_err(failed)?;
+    // Negative controls: the caller-owned temporary sentinel is writable
+    // before Landlock; neither truncation nor creation outside may work.
+    let denied=|r:io::Result<File>|matches!(r,Err(e) if e.kind()==io::ErrorKind::PermissionDenied);
+    if !denied(fs::OpenOptions::new().write(true).truncate(true).open(&sentinel))||
+        !denied(fs::OpenOptions::new().write(true).create_new(true).open(sentinel.with_file_name("forbidden"))){
+        return Err(ExternalVerifyError::IsolationFailed);
+    }
+    Ok(())
+}
+pub(super) fn probe_cli(args:impl Iterator<Item=OsString>)->io::Result<()>{
+    match probe(args){
+        Ok(())=>{println!("OK isolation");Ok(())}
+        Err(e)=>{println!("ERR {}",e.code());Err(io::Error::other("isolation probe failed"))}
+    }
 }
 fn worker(mut args:impl Iterator<Item=OsString>)->Result<ExternalReference>{
     fn path(args:&mut impl Iterator<Item=OsString>)->Result<PathBuf>{
@@ -333,9 +484,10 @@ fn worker(mut args:impl Iterator<Item=OsString>)->Result<ExternalReference>{
     let max=string(&mut args)?.parse::<u64>().map_err(failed)?;
     if args.next().is_some()||!remote.starts_with("https://"){return Err(ExternalVerifyError::RemoteRejected);}
     let limits=Limits::from_env()?;
-    // Join and cap before constructing Gitoxide, reqwest or worker threads.
-    join_group(&group,limits)?;
-    process_limits(limits)?;
+    // The launcher attaches the child before exec. An independently
+    // invoked internal command must not self-attach or weaken the caps.
+    confirm_group(&group,limits)?;
+    confirm_process_limits(limits)?;
     let root=root.canonicalize().map_err(unavailable)?;
     check_repository(&root,limits)?;
     restrict_writes(&root)?;
@@ -376,6 +528,8 @@ mod tests{
         assert_eq!(parse_response(true,data.as_bytes(),"repo",ExternalIdentity::GitSha1).unwrap().oid(),id);
         assert!(parse_response(false,data.as_bytes(),"repo",ExternalIdentity::GitSha1).is_err());
         assert!(parse_response(true,b"OK bad\n","repo",ExternalIdentity::GitSha1).is_err());
+        assert!(parse_response(true,format!("OK {}\n","A".repeat(40)).as_bytes(),"repo",ExternalIdentity::GitSha1).is_err());
+        assert!(parse_response(true,format!("OK {id}\nextra\n").as_bytes(),"repo",ExternalIdentity::GitSha1).is_err());
         assert!(matches!(parse_response(false,b"ERR limit\n","repo",ExternalIdentity::GitSha1),Err(ExternalVerifyError::Limit)));
     }
 }
