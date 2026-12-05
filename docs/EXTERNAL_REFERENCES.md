@@ -40,3 +40,20 @@ The existing read-only `knowledge_sql` and unified `query_federated_sql` command
 ```
 
 For the unified store, use `query_federated_sql` with the same `at`, optional `before`, and SQL statement. The existing catalog rejects collisions with projection relation names. No external mutation or retention operation occurs.
+
+## Versioned provider catalog and Git tracking
+
+The logical provider catalog is versioned as metadata; local paths and credentials remain outside the database. Register a provider, configure a tracked branch name, and synchronize an independently verified commit. Each operation requires the current RustedDuck branch head. Provider identity and tracking mappings cannot be silently changed through these typed commands. The generic trusted Source API remains a lower-level escape hatch, not an ACL boundary.
+
+```json
+{"op":"register_external_provider","branch":"main","expected":"0","storage":"git/project","identity":"git-sha1"}
+{"op":"track_git_ref","branch":"main","expected":"1","name":"project/code","storage":"git/project","git_ref":"refs/heads/main"}
+{"op":"external_provider","at":"2","storage":"git/project"}
+{"op":"git_tracking","at":"2","name":"project/code"}
+```
+
+```sh
+rustedduck --sync-git memory ./memory main 2 project/code git/project /trusted/project/.git 67108864
+```
+
+The command resolves the exact configured local branch or remote-tracking ref, verifies the observed immutable commit object, and publishes only its reference against the expected metadata head. Repeated identical observations are no-ops. It does not fetch remote changes or guarantee that the ref is still current at publication; it records an observed OID, not a distributed atomic snapshot. The lower-level `record_tracked_git` JSON command is a trusted metadata operation and does not itself verify the object. No Git files or credentials are copied. The CLI currently uses external Git, not Gitoxide; no background watcher is installed. Rust build and test execution remain to be verified.
