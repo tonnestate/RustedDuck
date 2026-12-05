@@ -148,7 +148,7 @@ pub(super) fn read(path:&Path,file:File,limits:Limits)
         return Err(invalid("overlapping live page extents").into());
     }
     super::super::foreign::validate_catalog(&catalog)?;
-    Ok((Database{catalog,type_aliases,limits,transaction:None,random_state:crate::database::RandomState::default()},meta,committed,slot))
+    Ok((Database{catalog,type_aliases,limits,transaction:None,random_state:crate::database::RandomState::default(),main_scope_active:false},meta,committed,slot))
 }
 
 fn read_summary<R:Read>(d:&mut Decoder<R>,width:usize,rows:usize,oriented:bool)

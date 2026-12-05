@@ -335,11 +335,11 @@ impl Database{
     // Type inference and evaluation must see exactly the same scope,
     // including empty relations with declared types (e.g. CTAS).
     pub(super) fn select_typed(&mut self,s:Select)->Result<(Vec<LogicalType>,ResultSet),DatabaseError>{
-        self.with_ctes(s,|db,source|{
+        self.with_main_scope(s,|db,source|db.with_ctes(source,|db,source|{
             let types=db.ctas_types(&source)?;
             let result=db.select(source)?;
             Ok((types,result))
-        })
+        }))
     }
     pub(super) fn with_ctes<T>(&mut self,mut s:Select,
         run:impl FnOnce(&mut Self,Select)->Result<T,DatabaseError>)->Result<T,DatabaseError>
@@ -1454,7 +1454,7 @@ impl Database{
     // A dependent schema-only invocation has no row, but still exposes
     // the argument's declared result type.
     fn unnest_input_relation(&mut self,source:sql::UnnestSource,relation:sql::Relation,allow_empty:bool,cells:&mut usize)->Result<Entry,DatabaseError>{
-        let query=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
+        let query=Select{main_tables:Vec::new(),ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
             items:vec![Item::Expression(source.input.clone())],relations:vec![relation],
             equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,positional:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),grouping_sets:None,having:None,qualify:None,aliases:vec![Some("_input".into())],order:Vec::new(),limit:None,offset:0};
         let (types,result)=self.select_typed(query)?;
@@ -5555,7 +5555,7 @@ impl Database{
             let entry=self.build_cte(names,domains,materialized)?;
             let name=temporary_relation_name(&self.catalog,0,"having")?;
             self.catalog.insert(name.clone(),entry);
-            let q=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
+            let q=Select{main_tables:Vec::new(),ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
                 items:vec![Item::Column(sql::Name{qualifier:None,column:"_group_row".into()})],
                 relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
                     unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,positional:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),
@@ -5608,7 +5608,7 @@ impl Database{
         let entry=self.build_cte(names,domains,materialized)?;
         let name=temporary_relation_name(&self.catalog,0,"qualify")?;
         self.catalog.insert(name.clone(),entry);
-        let q=Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
+        let q=Select{main_tables:Vec::new(),ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
             items:vec![Item::Column(sql::Name{qualifier:None,column:"_qualify_row".into()})],
             relations:vec![sql::Relation{table:name.clone(),alias:name.clone(),json_source:None,series_source:None,
                 unnest_source:None,ppr_source:None,derived:None}],equalities:Vec::new(),range_comparisons:Vec::new(),join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,positional:false,using_join:None,using_columns:Vec::new(),joins:Vec::new(),

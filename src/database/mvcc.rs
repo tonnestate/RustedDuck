@@ -19,7 +19,7 @@ fn snapshot(db:&Database)->Result<Database,DatabaseError>{
     let mut catalog=BTreeMap::new();
     for (name,e) in &db.catalog{catalog.insert(name.clone(),copy_entry(e)?);}
     Ok(Database{catalog,type_aliases:db.type_aliases.clone(),limits:db.limits,
-        transaction:None,random_state:RandomState::default()})
+        transaction:None,random_state:RandomState::default(),main_scope_active:false})
 }
 
 // A stable identity is independent of page/column layout and of SQL

@@ -597,11 +597,11 @@ fn insert_input_from_value(value:Value)->Result<sql::InsertCell,DatabaseError>{
         Value::DecimalList(v)=>Some(Input::Text(crate::list::decimal_format(&v))),
     }))
 }
-pub struct Database{catalog:BTreeMap<String,Entry>,type_aliases:BTreeMap<String,LogicalType>,limits:Limits,transaction:Option<(BTreeMap<String,Entry>,BTreeMap<String,LogicalType>,i64)>,random_state:RandomState}
+pub struct Database{catalog:BTreeMap<String,Entry>,type_aliases:BTreeMap<String,LogicalType>,limits:Limits,transaction:Option<(BTreeMap<String,Entry>,BTreeMap<String,LogicalType>,i64)>,random_state:RandomState,main_scope_active:bool}
 fn cache_limit()->CacheLimit{CacheLimit{entries:8,bitmap_bytes:4096}}
 impl Default for Database{fn default()->Self{Self::new(Limits::default())}}
 impl Database{
-    pub fn new(limits:Limits)->Self{Self{catalog:BTreeMap::new(),type_aliases:BTreeMap::new(),limits,transaction:None,random_state:RandomState::default()}}
+    pub fn new(limits:Limits)->Self{Self{catalog:BTreeMap::new(),type_aliases:BTreeMap::new(),limits,transaction:None,random_state:RandomState::default(),main_scope_active:false}}
     pub fn in_transaction(&self)->bool{self.transaction.is_some()}
     pub fn column_types(&self,name:&str)->Option<&[LogicalType]>{self.catalog.get(name).map(|e|e.types.as_slice())}
 
@@ -1229,7 +1229,35 @@ impl Database{
             Statement::Select(s)=>self.select(s),
         }
     }
-    fn select(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
+    // Qualified reads bind to the persistent base catalog as it stood
+    // at statement entry, even when a nested CTE shadows the same name.
+    // Only syntactically requested names receive shared-buffer views.
+    // Stage all views before publishing any temporary key.
+    fn with_main_scope<T>(&mut self,s:Select,run:impl FnOnce(&mut Self,Select)->Result<T,DatabaseError>)->Result<T,DatabaseError>{
+        if self.main_scope_active{return run(self,s);}
+        let mut staged=Vec::new();
+        for name in &s.main_tables{
+            if let Some(e)=self.catalog.get(name){
+                staged.push((sql::main_relation_name(name),Entry{
+                    names:e.names.clone(),types:e.types.clone(),rows:e.rows,
+                    dictionary:e.dictionary.clone(),defaults:e.defaults.clone(),
+                    not_null:e.not_null.clone(),checks:e.checks.clone(),keys:e.keys.clone(),
+                    foreign:e.foreign.clone(),table:e.table.query_view(cache_limit())?,
+                }));
+            }
+        }
+        let keys=staged.iter().map(|(key,_)|key.clone()).collect::<Vec<_>>();
+        self.catalog.extend(staged);
+        self.main_scope_active=true;
+        let result=run(self,s);
+        self.main_scope_active=false;
+        for key in keys{self.catalog.remove(&key);}
+        result
+    }
+    fn select(&mut self,s:Select)->Result<ResultSet,DatabaseError>{
+        self.with_main_scope(s,Self::select_scoped)
+    }
+    fn select_scoped(&mut self,mut s:Select)->Result<ResultSet,DatabaseError>{
         let _clock_scope=ClockScope::enter(self.transaction.as_ref().map(|(_,_,t)|*t)).map_err(DatabaseError::Sql)?;
         let _random_scope=RandomScope::enter(self.random_state.clone());
         if !window::has_window(&s)&&s.grouping_sets.is_none()&&s.having.is_none(){

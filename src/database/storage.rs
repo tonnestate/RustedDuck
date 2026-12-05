@@ -1100,7 +1100,7 @@ fn decode<R:Read>(reader:R,size:u64,limits:Limits,file:Arc<Mutex<File>>)->Result
     }
     d.finish()?;
     super::foreign::validate_catalog(&catalog)?;
-    Ok((Database{catalog,type_aliases,limits,transaction:None,random_state:super::RandomState::default()},meta))
+    Ok((Database{catalog,type_aliases,limits,transaction:None,random_state:super::RandomState::default(),main_scope_active:false},meta))
 }
 
 struct Temporary{path:PathBuf,armed:bool}

@@ -65,7 +65,7 @@ impl Database{
                 r.ppr_source.is_some()||r.derived.is_some()||r.table.is_empty(){
                 return None;
             }
-            names.insert(r.table.clone());
+            names.insert(sql::base_relation_name(&r.table).to_owned());
         }
         Some(names)
     }
@@ -82,7 +82,8 @@ impl Database{
             return None;
         }
         let r=&s.relations[0];
-        let entry=self.catalog.get(&r.table)?;
+        let table=sql::base_relation_name(&r.table);
+        let entry=self.catalog.get(table)?;
         if entry.types.iter().any(|t|*t!=LogicalType::BigInt)||
             !entry.keys.is_empty()||!entry.checks.is_empty()||!entry.foreign.is_empty(){
             return None;
@@ -121,7 +122,7 @@ impl Database{
         }
         drop(add);
         if columns.is_empty()||columns.len()>4096{return None;}
-        Some((r.table.clone(),columns))
+        Some((table.to_owned(),columns))
     }
 
     /// Conservative mutation footprint used only for cache eviction.

@@ -307,6 +307,8 @@ pub(crate) fn join_operand_alias(e:&Scalar)->Result<Option<&str>,String>{
 }
 #[derive(Clone)]
 pub(crate) struct Select {
+    // Qualified base sources requested by the entire parsed statement.
+    pub main_tables:Vec<String>,
     pub ctes:Vec<Cte>,
     pub set_ops:Vec<(SetOp,Select)>,
     // None = ALL, empty = DISTINCT, nonempty = DISTINCT ON columns.
@@ -363,6 +365,8 @@ pub(crate) enum Statement {
 // Quoted dots are ordinary name data; internal scope keys cannot be
 // constructed by the SQL lexer, which rejects NUL.
 pub(crate) fn recurring_name(name:&str)->String{format!("\0recurring.{name}")}
+pub(crate) fn main_relation_name(name:&str)->String{format!("\0main.{name}")}
+pub(crate) fn base_relation_name(name:&str)->&str{name.strip_prefix("\0main.").unwrap_or(name)}
 pub(crate) fn catalog_identifier(s:&str)->bool{
     !s.is_empty()&&s.len()<=1_048_576&&
         !s.chars().any(|c|c.is_control()||c.is_ascii_uppercase())
@@ -1561,8 +1565,13 @@ impl Parser<'_> {
             return Ok(Relation{table:first,alias,json_source:Some(JsonSource{document,path,tree}),series_source:None,unnest_source:None,ppr_source:None,derived:None});
         }
         let (table,default_alias)=if self.take(Token::Dot){
-            if first!="recurring"{return Err("only recurring.<cte> qualified relations are supported".into());}
-            let name=self.ident()?;(recurring_name(&name),name)
+            let name=self.ident()?;
+            let key=match first.as_str(){
+                "main"=>main_relation_name(&name),
+                "recurring"=>recurring_name(&name),
+                _=>return Err("unknown or unsupported relation schema".into()),
+            };
+            (key,name)
         }else{(first.clone(),first)};
         let alias=if self.eat("as"){self.ident()?}
             else if matches!(self.peek(),Some(Token::QuotedIdent(_))) || matches!(self.peek(),Some(Token::Word(w)) if !matches!(w.as_str(),
@@ -2126,7 +2135,7 @@ impl Parser<'_> {
                         series_source:None,unnest_source:None,ppr_source:None,
                         derived:Some(DerivedSource{query,columns:None,lateral:false})}
                 }else{self.relation()?};
-                Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
+                Ok(Select{main_tables:Vec::new(),ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false],
                     items:vec![Item::Star],relations:vec![relation],equalities:Vec::new(),range_comparisons:Vec::new(),
                     join_expressions:Vec::new(),join_predicates:Vec::new(),asof:false,positional:false,
                     using_join:None,using_columns:Vec::new(),joins:Vec::new(),filter:None,groups:Vec::new(),
@@ -2141,7 +2150,7 @@ impl Parser<'_> {
     fn values_core(&mut self)->Result<Select,String>{
         fn unit(items:Vec<Item>)->Select{
             let width=items.len();
-            Select{ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false;width],
+            Select{main_tables:Vec::new(),ctes:Vec::new(),set_ops:Vec::new(),distinct:None,distinct_args:vec![false;width],
                 items,relations:vec![Relation{table:"range".into(),alias:"\0.scalar_unit".into(),json_source:None,
                     series_source:Some(SeriesSource{args:vec![Some(1)],input_columns:vec![None],
                         temporal:None,inclusive:false,ordinality:false,columns:Some(vec!["_scalar_unit".into()])}),
@@ -2482,7 +2491,7 @@ impl Parser<'_> {
         if qualify.is_some()&&!items.iter().any(|i|matches!(i,Item::Expression(Scalar::BinaryCall(crate::blob::Function::Window(_),_)))){
             return Err("QUALIFY requires a projected window function".into());
         }
-        Ok(Select{ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,range_comparisons,join_expressions,join_predicates,asof,positional,using_join,using_columns:Vec::new(),joins,filter,groups,grouping_sets,having,qualify,aliases,
+        Ok(Select{main_tables:Vec::new(),ctes:Vec::new(),set_ops:Vec::new(),distinct,distinct_args,items,relations,equalities,range_comparisons,join_expressions,join_predicates,asof,positional,using_join,using_columns:Vec::new(),joins,filter,groups,grouping_sets,having,qualify,aliases,
             order:Vec::new(),limit:None,offset:0})
     }
     fn select_tail(&mut self)->Result<(Vec<Order>,Option<usize>,usize),String>{
@@ -2739,6 +2748,25 @@ pub(crate) fn parse_with_types(sql:&str,aliases:&std::collections::BTreeMap<Stri
     }
     p.take(Token::Semi);
     if p.peek().is_some(){return Err(format!("unsupported trailing syntax at token {}",p.at));}
+    // Include captured subqueries, whose canonical token strings are
+    // parsed again only after entering the statement's lexical scopes.
+    // A column qualification may over-admit a name here, but cannot
+    // affect binding: only a qualified FROM source uses the private key.
+    let mut names=std::collections::BTreeSet::new();
+    for window in p.tokens.windows(3){
+        if let [Token::Word(schema)|Token::QuotedIdent(schema),Token::Dot,
+                Token::Word(name)|Token::QuotedIdent(name)]=window{
+            if schema=="main"{names.insert(name.clone());}
+        }
+    }
+    fn attach(s:&mut Statement,names:Vec<String>){
+        match s{
+            Statement::Select(q)|Statement::CreateAs(_,q)|Statement::InsertSelect(_,_,_,q,_)=>q.main_tables=names,
+            Statement::ConditionalDdl(inner)|Statement::Returning(inner,_)=>attach(inner,names),
+            _=>{},
+        }
+    }
+    if !names.is_empty(){attach(&mut s,names.into_iter().collect());}
     Ok(s)
 }
 
@@ -4661,5 +4689,40 @@ mod default_schema_mutation_tests{
         db.execute("DROP TABLE main.child").unwrap();
         db.execute("DROP TABLE main.parent").unwrap();
         db.execute("DROP TYPE main.mood").unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod qualified_base_read_tests{
+    use crate::database::{Database,ResultSet,Value};
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn qualified_reads_bypass_cte_shadowing_and_preserve_dotted_names(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (7)").unwrap();
+        db.execute(r#"CREATE TABLE "main.t"(id BIGINT)"#).unwrap();
+        db.execute(r#"INSERT INTO "main.t" VALUES (19)"#).unwrap();
+        assert_eq!(rows(&mut db,"TABLE main.t"),vec![vec![Value::Integer(7)]]);
+        assert_eq!(rows(&mut db,"WITH t AS (SELECT CAST(3 AS BIGINT) AS id) SELECT a.id,b.id FROM t a CROSS JOIN main.t b"),
+            vec![vec![Value::Integer(3),Value::Integer(7)]]);
+        assert_eq!(rows(&mut db,r#"SELECT id FROM "main.t""#),vec![vec![Value::Integer(19)]]);
+        assert!(db.execute("WITH missing AS (SELECT 1 AS id) SELECT id FROM main.missing").is_err());
+        assert_eq!(rows(&mut db,"SELECT id FROM main.t"),vec![vec![Value::Integer(7)]]);
+    }
+    #[test]
+    fn qualified_sources_survive_nested_queries_and_typed_mutations(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(id BIGINT)").unwrap();
+        db.execute("INSERT INTO t VALUES (7)").unwrap();
+        db.execute("CREATE TABLE main.copied AS WITH t AS (SELECT CAST(3 AS BIGINT) AS id) SELECT d.id FROM (SELECT id FROM main.t) d").unwrap();
+        db.execute("INSERT INTO main.copied SELECT id FROM main.t").unwrap();
+        assert_eq!(rows(&mut db,"SELECT id FROM main.copied ORDER BY id"),vec![vec![Value::Integer(7)];2]);
+        assert!(db.execute("WITH t AS (SELECT 1 AS id) SELECT absent FROM main.t").is_err());
+        db.execute("DROP TABLE t").unwrap();
+        assert!(db.execute("SELECT id FROM main.t").is_err());
     }
 }
