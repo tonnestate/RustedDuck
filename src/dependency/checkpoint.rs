@@ -143,6 +143,22 @@ pub(super) fn encode_factor(out:&mut Vec<u8>,value:&Value)->Result<()>{
             }
     Ok(())
 }
+/// Canonical standalone factor payload using the same scope/weight codec
+/// as the existing mathematical checkpoint. No independent storage engine.
+pub fn encode_factor_payload(value:&Value)->Result<Vec<u8>>{
+    let mut bytes=b"RDFACT01".to_vec();
+    encode_factor(&mut bytes,value)?;
+    if bytes.len()>MAX_PAYLOAD{return Err(DependencyError::SizeLimit);}
+    Ok(bytes)
+}
+pub fn decode_factor_payload(bytes:&[u8])->Result<Value>{
+    if bytes.len()>MAX_PAYLOAD||bytes.get(..8)!=Some(b"RDFACT01".as_slice()){return Err(bad());}
+    let mut reader=Reader{bytes,pos:8};
+    let mut resident=0usize;
+    let value=reader.factor(&mut resident)?;
+    if reader.pos!=bytes.len(){return Err(bad());}
+    Ok(value)
+}
 impl DependencyGraph{
     /// Encode a single immutable version. Canonical little-endian data
     /// includes all node values, not the thread-local optimization caches.
