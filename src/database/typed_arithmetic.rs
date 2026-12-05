@@ -1986,6 +1986,21 @@ fn bind(e:&Scalar,types:&[LogicalType],resolve:&dyn Fn(&Name)->Result<ColumnRef,
         Scalar::Binary(op,a,b)=>{
             let mut l=bind(a,types,resolve)?;let mut r=bind(b,types,resolve)?;
             if l.ty==LogicalType::Interval||r.ty==LogicalType::Interval{
+                use LogicalType::*;
+                if *op==Arithmetic::Multiply{
+                    let (interval,factor,expr)=if l.ty==Interval{(l,r,b.as_ref())}else{(r,l,a.as_ref())};
+                    let target=if integer_type(factor.ty)||matches!(expr,Scalar::Literal(None)){BigInt}
+                        else if numeric_type(factor.ty){Double}
+                        else{return Err(error("INTERVAL scale requires numeric factor"));};
+                    let factor=conditional_cast(factor,expr,target,types,resolve)?;
+                    return Ok(Bound{ty:Interval,kind:Kind::IntervalBinary(*op,Box::new(interval),Box::new(factor))});
+                }
+                if l.ty==Interval&&matches!(b.as_ref(),Scalar::Literal(None)){r=conditional_null(Interval);}
+                if r.ty==Interval&&matches!(a.as_ref(),Scalar::Literal(None)){l=conditional_null(Interval);}
+                if r.ty==Interval&&*op==Arithmetic::Subtract&&matches!(a.as_ref(),Scalar::Literal(Some(0))){
+                    // Unary minus is lowered by the parser to zero minus expression.
+                    l=Bound{ty:Interval,kind:Kind::Constant(vec![Some(0),Some(0)])};
+                }
                 if l.ty==LogicalType::Interval&&r.ty==LogicalType::Interval&&matches!(op,Arithmetic::Add|Arithmetic::Subtract){
                     return Ok(Bound{ty:LogicalType::Interval,kind:Kind::IntervalBinary(*op,Box::new(l),Box::new(r))});
                 }
@@ -2908,9 +2923,20 @@ impl Bound{
                             (None,None)=>Ok(None),_=>Err(QueryError::InvalidBindings),
                         }
                     };
-                    let result=match (get(&left)?,get(&right)?){
-                        (Some(a),Some(b))=>Some(a.arithmetic(b,*op==Arithmetic::Subtract).ok_or(QueryError::Overflow)?.lanes()),
-                        _=>None,
+                    let result=if *op==Arithmetic::Multiply{
+                        match(get(&left)?,right.first().ok_or(QueryError::InvalidBindings)?.get(i)){
+                            (Some(v),Some(k))=>{
+                                let scaled=if b.ty==LogicalType::BigInt{v.scale_integer(k)}
+                                    else{v.scale_float(numeric::double_from_key(k))};
+                                Some(scaled.map_err(QueryError::ScalarData)?.lanes())
+                            }
+                            _=>None,
+                        }
+                    }else{
+                        match (get(&left)?,get(&right)?){
+                            (Some(a),Some(b))=>Some(a.arithmetic(b,*op==Arithmetic::Subtract).ok_or(QueryError::Overflow)?.lanes()),
+                            _=>None,
+                        }
                     };
                     high.push(result.map(|v|v.0));low.push(result.map(|v|v.1));
                 }
@@ -6725,6 +6751,17 @@ fn bind_math(f:numeric::MathFunction,args:&[Scalar],types:&[LogicalType],
     use LogicalType::*;
     if !f.accepts_arity(args.len()){return Err(error("invalid numeric function arity"));}
     if f==Pi{return Ok(Bound{ty:Double,kind:Kind::Constant(vec![Some(numeric::double_key(std::f64::consts::PI))])});}
+    if f==Divide{
+        let left=bind(&args[0],types,resolve)?;
+        if left.ty==Interval{
+            let right=bind(&args[1],types,resolve)?;
+            if !integer_type(right.ty)&&!numeric_type(right.ty)&&!matches!(&args[1],Scalar::Literal(None)){
+                return Err(error("INTERVAL divisor must be numeric"));
+            }
+            let right=conditional_cast(right,&args[1],Double,types,resolve)?;
+            return Ok(Bound{ty:Interval,kind:Kind::BinaryCall(crate::blob::Function::Math(f),vec![left,right])});
+        }
+    }
     let mut bound=Vec::with_capacity(args.len());
     for (i,e) in args.iter().enumerate(){
         let b=match e{
@@ -6894,6 +6931,15 @@ fn eval_math(f:numeric::MathFunction,target:LogicalType,args:&[Bound],inputs:&[V
     let encode=|v:wide::Integer|wide::encode_value(target,Some(v)).ok_or(QueryError::Overflow);
     let signed=|v:i128|encode(wide::Integer::Signed(v));
     let source=args[0].ty;
+    if f==Divide&&source==Interval{
+        let divisor=numeric::double_from_key(inputs[1][0].get(i).ok_or(QueryError::InvalidBindings)?);
+        if divisor==0.0{return Ok(null());}
+        let h=inputs[0][0].get(i).ok_or(QueryError::InvalidBindings)?;
+        let l=inputs[0].get(1).and_then(|c|c.get(i)).ok_or(QueryError::InvalidBindings)?;
+        let (h,l)=crate::temporal::Interval::from_lanes(h,l).scale_float(1.0/divisor)
+            .map_err(QueryError::ScalarData)?.lanes();
+        return Ok(vec![Some(h),Some(l)]);
+    }
     let places=if matches!(f,Round|RoundEven)&&args.len()==2{
         let v=math_integer(args[1].ty,&inputs[1],i)?.as_i128().ok_or(QueryError::Overflow)?;
         i64::try_from(v).map_err(|_|QueryError::Overflow)?
@@ -7845,5 +7891,25 @@ mod stable_clock_sql_tests{
         assert!(rows.iter().all(|r|r[0]==rows[0][0]&&r[2]==r[0]));
         assert_eq!(rows[1][1],Value::Null);
         assert_eq!(rows[0][1],rows[2][1]);
+    }
+}
+
+#[cfg(test)]
+mod interval_scale_sql_tests{
+    use super::*;
+    #[test]
+    fn integer_and_fractional_scaling_and_division(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT month(INTERVAL '1 month' * 3),day(3 * INTERVAL '2 days'),day(INTERVAL '1 month' * 0.5),hour(INTERVAL '1 day' / 2),microsecond(INTERVAL '5 microseconds' * 0.5),day(-INTERVAL '2 days'),day(INTERVAL '2 days' / 0),day(INTERVAL '2 days' * NULL)").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(3),Value::Integer(6),Value::Integer(15),Value::Integer(12),Value::Integer(2),Value::Integer(-2),Value::Null,Value::Null]]);
+        assert!(db.execute("SELECT INTERVAL '2147483647 months' * 2").is_err());
+    }
+    #[test]
+    fn nullable_columns_keep_two_lanes(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE interval_scaling(id BIGINT, v INTERVAL, n BIGINT)").unwrap();
+        db.execute("INSERT INTO interval_scaling VALUES (1,INTERVAL '2 months 4 days',2),(2,NULL,3),(3,INTERVAL '2 months',NULL)").unwrap();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT month(v*n),day(n*v),month(v/n) FROM interval_scaling ORDER BY id").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(4),Value::Integer(8),Value::Integer(1)],vec![Value::Null;3],vec![Value::Null;3]]);
     }
 }
