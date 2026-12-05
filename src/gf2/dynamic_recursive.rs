@@ -501,6 +501,7 @@ struct TransferMeter{
     budget:PairwiseTransferBudget,
     stats:PairwiseTransferStats,
     reduction:Option<TransferReductionStats>,
+    symmetry:Option<AffineTransferSearch>,
 }
 impl TransferMeter{
     fn work(&mut self,n:usize)->Result<(),Gf2Error>{
@@ -624,6 +625,89 @@ fn reduce_transfer_factor(scope:&TransferScope,table:&[TransferNatural],m:&mut T
         }
     }
     Ok(None)
+}
+
+/// Bounds for optional value-dependent, invertible GF(2) shears.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct AffineTransferOptions{
+    pub trials:usize,
+    pub rewrites:usize,
+    /// Total charged search work across the entire contraction.
+    pub work:usize,
+}
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct AffineTransferStats{
+    pub attempted_trials:usize,
+    pub accepted_rewrites:usize,
+    pub transformed_factors:usize,
+    pub removed_incidences:usize,
+    pub planning_work:usize,
+}
+
+struct AffineTransferSearch{
+    options:AffineTransferOptions,
+    stats:AffineTransferStats,
+}
+
+struct AffineRewrite{
+    old:Vec<TransferScope>,
+    new:Vec<TransferFactor>,
+    removed:usize,
+}
+
+/// Drop invariant coordinate axes from a small table by projection,
+/// not summation. The independent variables remain live globally.
+/// Tables have at most four input axes here (sixteen entries).
+fn strip_shear_axes(mut scope:TransferScope,mut table:Vec<TransferNatural>,m:&mut TransferMeter)
+    ->Result<TransferFactor,Gf2Error>
+{
+    let mut bit=0;
+    while bit<scope.len(){
+        let mask=1usize<<bit;
+        m.work(table.len())?;
+        if (0..table.len()).all(|i|table[i]==table[i^mask]){
+            scope.remove(bit);
+            table=table.into_iter().enumerate()
+                .filter_map(|(i,w)|(i&mask==0).then_some(w)).collect();
+        }else{bit+=1;}
+    }
+    Ok((scope,table))
+}
+
+/// Invertible shear in the current free coordinate system:
+/// old x_p=y_p, old x_i=y_i XOR y_p for i in direction except p.
+/// Toggling new y_p translates old x by the selected direction.
+/// Every affected factor is pulled back exactly, including factors
+/// other than the one in which the translation was discovered.
+/// Equality of Above values is valid in the overflow-class semiring.
+fn shear_transfer_factor(scope:&TransferScope,table:&[TransferNatural],pivot:usize,
+    toggled:&[usize],m:&mut TransferMeter)->Result<TransferFactor,Gf2Error>
+{
+    if !scope.iter().any(|v|toggled.binary_search(v).is_ok()){
+        return Err(Gf2Error::NonIntegral);
+    }
+    let mut expanded=scope.clone();
+    if let Err(i)=expanded.binary_search(&pivot){expanded.insert(i,pivot);}
+    if expanded.len()>4{return Err(Gf2Error::NonIntegral);}
+    let pivot_bit=expanded.binary_search(&pivot).map_err(|_|Gf2Error::NonIntegral)?;
+    let positions=scope.iter().map(|v|{
+        Ok((expanded.binary_search(v).map_err(|_|Gf2Error::NonIntegral)?,
+            toggled.binary_search(v).is_ok()))
+    }).collect::<Result<Vec<_>,Gf2Error>>()?;
+    let states=1usize<<expanded.len();
+    m.work(states*(positions.len()+1))?;
+    let mut transformed=Vec::with_capacity(states);
+    for y in 0..states{
+        let yp=(y>>pivot_bit)&1;
+        let mut x=0usize;
+        for (i,&(p,flip)) in positions.iter().enumerate(){
+            let bit=((y>>p)&1)^(if flip{yp}else{0});
+            x|=bit<<i;
+        }
+        transformed.push(table[x]);
+    }
+    strip_shear_axes(expanded,transformed,m)
 }
 
 struct TransferGraph{
@@ -757,13 +841,117 @@ impl TransferGraph{
         }
         Ok(out)
     }
+    /// Scan only factors in the live graph. A candidate is detached
+    /// until all affected scopes have passed their exact pullback and
+    /// the total incidence count strictly decreases. This objective
+    /// guarantees termination of accepted rewrites even without a
+    /// search limit. It does not certify globally optimal treewidth.
+    fn find_affine_rewrite(&self,search:&mut AffineTransferSearch,m:&mut TransferMeter)
+        ->Result<Option<AffineRewrite>,Gf2Error>
+    {
+        for (scope,table) in &self.factors{
+            m.work(1)?;
+            if scope.len()<2{continue;}
+            for direction in 1usize..table.len(){
+                if direction.count_ones()<2{continue;}
+                m.work(table.len())?;
+                if !(0..table.len()).all(|x|table[x]==table[x^direction]){continue;}
+                let support:Vec<_>=scope.iter().enumerate().filter_map(|(i,&v)|
+                    (direction>>i&1!=0).then_some(v)).collect();
+                for &pivot in &support{
+                    if search.stats.attempted_trials>=search.options.trials{return Ok(None);}
+                    search.stats.attempted_trials+=1;
+                    let toggled:Vec<_>=support.iter().copied().filter(|&v|v!=pivot).collect();
+                    let mut affected=BTreeSet::<TransferScope>::new();
+                    for &v in &toggled{
+                        for incident in &self.incident[v]{
+                            m.work(1+incident.len())?;
+                            affected.insert(incident.clone());
+                        }
+                    }
+                    let mut before=0usize;
+                    let mut after=0usize;
+                    let mut rewritten=Vec::with_capacity(affected.len());
+                    let mut fits=true;
+                    for old in &affected{
+                        let source=self.factors.get(old).ok_or(Gf2Error::NonIntegral)?;
+                        let new=shear_transfer_factor(old,source,pivot,&toggled,m)?;
+                        if new.0.len()>3{fits=false;break;}
+                        before=before.checked_add(old.len()).ok_or(Gf2Error::StateBudget)?;
+                        after=after.checked_add(new.0.len()).ok_or(Gf2Error::StateBudget)?;
+                        rewritten.push(new);
+                    }
+                    if fits&&after<before{
+                        return Ok(Some(AffineRewrite{old:affected.into_iter().collect(),
+                            new:rewritten,removed:before-after}));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn try_affine_rewrite(&mut self,m:&mut TransferMeter)->Result<bool,Gf2Error>{
+        let Some(mut search)=m.symmetry.take()else{return Ok(false);};
+        let allowance=search.options.work.saturating_sub(search.stats.planning_work)
+            .min(m.budget.work.saturating_sub(m.stats.work)/3);
+        if allowance==0||search.stats.accepted_rewrites>=search.options.rewrites
+            ||search.stats.attempted_trials>=search.options.trials{
+            m.symmetry=Some(search);return Ok(false);
+        }
+        let mut trial=TransferMeter{
+            budget:PairwiseTransferBudget{work:allowance,..m.budget},
+            stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,
+        };
+        let candidate=self.find_affine_rewrite(&mut search,&mut trial);
+        let charged=trial.stats.work.min(allowance);
+        search.stats.planning_work=search.stats.planning_work.checked_add(charged)
+            .ok_or(Gf2Error::StateBudget)?;
+        m.work(charged)?;
+        let candidate=match candidate{
+            Ok(candidate)=>candidate,
+            Err(Gf2Error::StateBudget)=>None,
+            Err(e)=>return Err(e),
+        };
+        let accepted=if let Some(candidate)=candidate{
+            // The complete coordinate change is validated before any
+            // graph mutation. Any subsequent budget failure abandons
+            // the entire local contraction without publishing a value.
+            for old in &candidate.old{self.remove(old,m)?;}
+            for (scope,table) in candidate.new{self.insert(scope,table,m)?;}
+            search.stats.accepted_rewrites+=1;
+            search.stats.transformed_factors=search.stats.transformed_factors
+                .checked_add(candidate.old.len()).ok_or(Gf2Error::StateBudget)?;
+            search.stats.removed_incidences=search.stats.removed_incidences
+                .checked_add(candidate.removed).ok_or(Gf2Error::StateBudget)?;
+            true
+        }else{false};
+        m.symmetry=Some(search);
+        Ok(accepted)
+    }
+
     fn eliminate(mut self,max_degree:usize,m:&mut TransferMeter)->Result<Option<u128>,Gf2Error>{
         let rank=self.incident.len();
         let mut ready=BTreeSet::<(usize,usize)>::new();
         for (i,n) in self.neighbors.iter().enumerate(){
             if n.len()<=max_degree{ready.insert((n.len(),i));}
         }
-        while let Some((degree,x))=ready.pop_first(){
+        // Rebuild the ready queue only after an admitted global
+        // coordinate change. Elimination itself keeps its local repair.
+        let mut eliminated=if m.symmetry.is_some(){vec![false;rank]}else{Vec::new()};
+        let mut inspect_symmetry=m.symmetry.is_some();
+        loop{
+            if inspect_symmetry&&self.try_affine_rewrite(m)?{
+                m.work(rank)?;
+                ready.clear();
+                for (i,n) in self.neighbors.iter().enumerate(){
+                    if !eliminated[i]&&n.len()<=max_degree{ready.insert((n.len(),i));}
+                }
+                // A successful rewrite may expose another symmetry.
+                continue;
+            }
+            inspect_symmetry=false;
+            let Some((degree,x))=ready.pop_first()else{break;};
             if self.neighbors[x].len()!=degree{return Err(Gf2Error::NonIntegral);}
             m.interface(degree)?;
             let boundary:Vec<_>=self.neighbors[x].keys().copied().collect();
@@ -780,6 +968,12 @@ impl TransferGraph{
                 if self.neighbors[n].len()<=max_degree{ready.insert((self.neighbors[n].len(),n));}
             }
             m.stats.eliminated+=1;
+            if !eliminated.is_empty(){
+                eliminated[x]=true;
+                // New multi-axis messages can acquire translations
+                // that were absent in every input factor.
+                inspect_symmetry=degree>=2;
+            }
         }
         if m.stats.eliminated!=rank{return Ok(None);}
         if !self.factors.is_empty(){return Err(Gf2Error::NonIntegral);}
@@ -830,7 +1024,7 @@ fn contract_transfer_impl(width:usize,blocks:&[DynamicWeight<'_>],max_arity:usiz
             return Err(Gf2Error::InvalidShape);
         }
     }
-    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None};
+    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None};
     let words=(width/64+usize::from(width%64!=0)).max(1);
     let mut ids=BTreeMap::<&BitVector,usize>::new();
     let mut forms=Vec::<&BitVector>::new();
@@ -1025,7 +1219,7 @@ pub fn contract_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>],
     ->Result<Option<BasisTransferContraction>,Gf2Error>
 {
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
-    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None};
+    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None};
     let basis=prepare_transfer_basis(width,blocks,&mut m)?;
     execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut m)
 }
@@ -1264,7 +1458,7 @@ fn search_transfer_basis(basis:&mut TransferBasis,max_width:usize,options:BasisS
     // Keep the search transactional. Each candidate is detached,
     // and a budget failure cannot modify the last accepted basis.
     let mut trial_meter=TransferMeter{budget:PairwiseTransferBudget{work:allowance,..m.budget},
-        stats:PairwiseTransferStats::default(),reduction:None};
+        stats:PairwiseTransferStats::default(),reduction:None,symmetry:None};
     let mut score=match basis_structure(basis.rank,&basis.locals,&basis.expressions,max_width,&mut trial_meter){
         Ok(score)=>score,
         Err(Gf2Error::StateBudget)=>{
@@ -1325,7 +1519,7 @@ pub fn contract_optimized_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>]
     ->Result<Option<OptimizedBasisTransferContraction>,Gf2Error>
 {
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
-    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None};
+    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),reduction:None,symmetry:None};
     let mut basis=prepare_transfer_basis(width,blocks,&mut meter)?;
     let search=search_transfer_basis(&mut basis,max_interface_rank,options,&mut meter)?;
     let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
@@ -1353,11 +1547,41 @@ pub fn contract_reduced_basis_transfer(width:usize,blocks:&[DynamicWeight<'_>],
 {
     if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
     let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
-        reduction:Some(TransferReductionStats::default())};
+        reduction:Some(TransferReductionStats::default()),symmetry:None};
     let basis=prepare_transfer_basis(width,blocks,&mut meter)?;
     let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
     let reduction=meter.reduction.ok_or(Gf2Error::NonIntegral)?;
     Ok(result.map(|result|ReducedBasisTransferContraction{result,reduction}))
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct AffineTransferContraction{
+    pub result:BasisTransferContraction,
+    pub reduction:TransferReductionStats,
+    pub symmetry:AffineTransferStats,
+}
+
+/// Exact transfer evaluation with live affine coordinate changes.
+/// A symmetry of one factor alone is never used to delete a global
+/// variable. All other affected factors are transformed as well.
+/// Independent coordinate multiplicity remains unchanged because
+/// every admitted shear is bijective on the remaining assignments.
+///
+/// Local search is heuristic, globally bounded, and may decline.
+/// A successful result is still an exact checked natural count.
+pub fn contract_affine_transfer(width:usize,blocks:&[DynamicWeight<'_>],
+    max_interface_rank:usize,budget:PairwiseTransferBudget,options:AffineTransferOptions)
+    ->Result<Option<AffineTransferContraction>,Gf2Error>
+{
+    if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
+    let mut meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+        reduction:Some(TransferReductionStats::default()),
+        symmetry:Some(AffineTransferSearch{options,stats:AffineTransferStats::default()})};
+    let basis=prepare_transfer_basis(width,blocks,&mut meter)?;
+    let result=execute_transfer_basis(width,blocks,max_interface_rank,&basis,&mut meter)?;
+    let reduction=meter.reduction.ok_or(Gf2Error::NonIntegral)?;
+    let symmetry=meter.symmetry.ok_or(Gf2Error::NonIntegral)?.stats;
+    Ok(result.map(|result|AffineTransferContraction{result,reduction,symmetry}))
 }
 
 /// Exact dynamic separator contraction. Limits bound recursive visits,
@@ -1407,10 +1631,17 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
                     match contract_reduced_basis_transfer(width,blocks,3,transfer){
                         Ok(Some(r))=>Some(r.result.contraction),
                         Ok(None)|Err(Gf2Error::StateBudget)=>{
-                            let options=BasisSearchOptions{rounds:4,trials:64,work:transfer.work/3};
-                            match contract_optimized_basis_transfer(width,blocks,3,transfer,options){
-                                Ok(r)=>r.map(|r|r.result.contraction),
-                                Err(Gf2Error::StateBudget)=>None,
+                            let symmetry=AffineTransferOptions{trials:64,rewrites:16,work:transfer.work/3};
+                            match contract_affine_transfer(width,blocks,3,transfer,symmetry){
+                                Ok(Some(r))=>Some(r.result.contraction),
+                                Ok(None)|Err(Gf2Error::StateBudget)=>{
+                                    let options=BasisSearchOptions{rounds:4,trials:64,work:transfer.work/3};
+                                    match contract_optimized_basis_transfer(width,blocks,3,transfer,options){
+                                        Ok(r)=>r.map(|r|r.result.contraction),
+                                        Err(Gf2Error::StateBudget)=>None,
+                                        Err(e)=>return Err(e),
+                                    }
+                                }
                                 Err(e)=>return Err(e),
                             }
                         }
@@ -1800,7 +2031,7 @@ mod tests{
         }).collect();
         let refs:Vec<_>=forms.iter().collect();
         let frequency:Vec<_>=(0..forms.len()).map(|i|(7*i)%11+1).collect();
-        let mut meter=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),reduction:None};
+        let mut meter=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),reduction:None,symmetry:None};
         let (rank,expressions)=sparse_transfer_basis(130,&refs,&frequency,&mut meter).unwrap();
         assert_eq!(rank,4);
         let mut selected=vec![None;rank];
@@ -1877,7 +2108,7 @@ mod tests{
             v(4,&indices)
         }).collect();
         let refs:Vec<_>=forms.iter().collect();
-        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),reduction:None};
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),reduction:None,symmetry:None};
         let (rank,expressions)=sparse_transfer_basis(4,&refs,&vec![1;forms.len()],&mut m).unwrap();
         assert_eq!(rank,4);
         for (id,row) in expressions.iter().enumerate(){
@@ -2079,5 +2310,102 @@ mod tests{
         let used=got.result.contraction.stats.work;
         assert_eq!(contract_reduced_basis_transfer(5,&blocks,0,PairwiseTransferBudget{
             work:used-1,..transfer_budget()}),Err(Gf2Error::StateBudget));
+    }
+
+    fn affine_transfer_options()->AffineTransferOptions{
+        AffineTransferOptions{trials:4096,rewrites:256,work:300_000}
+    }
+
+    #[test]
+    fn affine_shear_reduces_parity_chain_to_independent_unary_factors(){
+        let n=12usize;
+        let forms:Vec<_>=(0..n-1).map(|i|[v(n,&[i]),v(n,&[i+1])]).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[2,1,1,2]}).collect();
+        assert_eq!(contract_reduced_basis_transfer(n,&blocks,0,transfer_budget()),Ok(None));
+        let got=contract_affine_transfer(n,&blocks,0,transfer_budget(),
+            affine_transfer_options()).unwrap().unwrap();
+        assert_eq!(got.result.contraction.value,2*3u128.pow((n-1) as u32));
+        assert_eq!(got.result.contraction.stats.rank,n);
+        assert_eq!(got.result.contraction.stats.maximum_interface_rank,0);
+        assert_eq!(got.result.contraction.stats.interface_states,n);
+        assert_eq!(got.symmetry.accepted_rewrites,n-1);
+        assert!(got.symmetry.removed_incidences>=n-1);
+    }
+
+    #[test]
+    fn symmetry_of_generated_message_is_detected_after_elimination(){
+        let f=[v(3,&[0]),v(3,&[1])];
+        let g=[v(3,&[0]),v(3,&[2])];
+        let h=[v(3,&[1]),v(3,&[2])];
+        // Sum_x F(x,a)G(x,b) gives [10,5,5,10].
+        // Multiplication by H gives [20,5,5,20].
+        let blocks=[DynamicWeight{forms:&f,weights:&[2,1,1,3]},
+            DynamicWeight{forms:&g,weights:&[5,0,1,3]},
+            DynamicWeight{forms:&h,weights:&[2,1,1,2]}];
+        let ordinary=contract_reduced_basis_transfer(3,&blocks,2,transfer_budget()).unwrap().unwrap();
+        let got=contract_affine_transfer(3,&blocks,2,transfer_budget(),
+            affine_transfer_options()).unwrap().unwrap();
+        assert_eq!(got.result.contraction.value,50);
+        assert_eq!(got.result.contraction.value,ordinary.result.contraction.value);
+        assert_eq!(got.symmetry.accepted_rewrites,1);
+        assert_eq!(got.result.contraction.stats.interface_states,6);
+        assert_eq!(ordinary.result.contraction.stats.interface_states,7);
+    }
+
+    #[test]
+    fn shear_transforms_other_affected_factors_pointwise(){
+        let mut m=TransferMeter{budget:transfer_budget(),stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None};
+        let scope=vec![1,3,4];
+        let table:Vec<_>=(0..8u128).map(TransferNatural::Exact).collect();
+        let (new,weights)=shear_transfer_factor(&scope,&table,0,&[1,4],&mut m).unwrap();
+        assert_eq!(new,vec![0,1,3,4]);
+        for y in 0..16usize{
+            let p=y&1;
+            let x=((y>>1)&1)^p;
+            let z=(y>>2)&1;
+            let t=((y>>3)&1)^p;
+            assert_eq!(weights[y],table[x+2*z+4*t]);
+        }
+    }
+
+    #[test]
+    fn affine_transfer_matches_small_weighted_maps_including_dependent_forms(){
+        for a in 1..8u64{for b in 1..8u64{for c in 1..8u64{
+            let f=[BitVector::from_words(3,vec![a]).unwrap(),
+                BitVector::from_words(3,vec![b]).unwrap()];
+            let g=[BitVector::from_words(3,vec![c]).unwrap(),
+                BitVector::from_words(3,vec![a^b]).unwrap()];
+            let blocks=[DynamicWeight{forms:&f,weights:&[2,1,1,2]},
+                DynamicWeight{forms:&g,weights:&[3,0,2,1]}];
+            let got=contract_affine_transfer(3,&blocks,3,transfer_budget(),
+                affine_transfer_options()).unwrap().unwrap();
+            assert_eq!(got.result.contraction.value,dynamic::contract(3,&blocks,32).unwrap().value);
+        }}}
+    }
+
+    #[test]
+    fn symmetry_search_declines_expansion_and_preserves_exact_result(){
+        let n=5usize;
+        let forms:Vec<_>=(0..n).flat_map(|i|(i+1..n).map(move|j|
+            [v(n,&[i]),v(n,&[j])])).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[2,1,1,2]}).collect();
+        // Each candidate removes one incidence but introduces at
+        // least three others. It cannot certify width three.
+        assert_eq!(contract_affine_transfer(n,&blocks,3,transfer_budget(),
+            affine_transfer_options()),Ok(None));
+        let f=[v(2,&[0]),v(2,&[1])];
+        let b=[DynamicWeight{forms:&f,weights:&[2,1,1,2]}];
+        let ordinary=contract_reduced_basis_transfer(2,&b,1,transfer_budget()).unwrap().unwrap();
+        for options in [AffineTransferOptions{trials:0,..affine_transfer_options()},
+            AffineTransferOptions{rewrites:0,..affine_transfer_options()},
+            AffineTransferOptions{work:1,..affine_transfer_options()}]{
+            let got=contract_affine_transfer(2,&b,1,transfer_budget(),options).unwrap().unwrap();
+            assert_eq!(got.symmetry.accepted_rewrites,0);
+            assert!(got.symmetry.planning_work<=options.work);
+            assert_eq!(got.result.contraction.value,ordinary.result.contraction.value);
+        }
     }
 }
