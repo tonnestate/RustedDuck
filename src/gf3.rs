@@ -191,6 +191,7 @@ pub struct ReachStats{
     pub symbolic_full_dimensions:usize,
     pub symbolic_nodes_built:usize,
     pub symbolic_nodes_retained:usize,
+    pub symbolic_shared_factors:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
