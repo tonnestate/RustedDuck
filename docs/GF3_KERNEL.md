@@ -76,6 +76,23 @@ multiplicities of witnesses or implement a general SQL predicate optimizer.
   infeasible. Projecting duplicate restrictions preserves the full set
   of feasible free assignments. Reconstruct and check all original
   pivot values after search.
+* For connected residual systems, condition on a single Boolean free
+  variable whose removal disconnects at least two nonempty free-variable
+  components. Candidate completeness follows from a coordinate spanning
+  forest: if a column did not contribute a forest edge, removing it
+  preserves that entire forest. Hence every connectivity-changing column
+  is among at most r-1 forest contributors, at most 127 at width 128.
+  Probes are deterministic and work-budget limited, so the planner may
+  skip a candidate; this is never treated as infeasibility.
+  For each separator assignment z_s in {0,1}, substitute y'=y-c_s*z_s,
+  solve each remaining component independently, and combine the local
+  witnesses with z_s. Both choices must fail exactly to reject. Resource
+  errors propagate; a failed tentative branch is cleared before trying
+  the other choice. Reapply algebraic propagation, projection and
+  decomposition in each conditioned child. Separator nesting is capped
+  at eight, with ordinary exact bounded search beyond that cap.
+  Planning is enabled for components with at least 16 free variables;
+  optional forest/probe work is bounded relative to remaining work.
 * For each reduced affine component, compare the remaining free assignment bound 2^d
   with the reachable-state upper bound 3^r. When the conservative
   enumeration work bound fits the remaining work budget and the free
@@ -110,6 +127,26 @@ search when its enumeration bound fits; it forbids the table fallback. These are
 bounds, not precise allocator or runtime measurements.
 
 ## Structural consequences and validation scope
+
+A direct affine fixture with 61 free variables consists of 20 triples
+joined by one unforced separator. Conditioning on the separator leaves
+20 independent three-variable problems. The exhaustive free-assignment
+bound for this decomposition is 2*20*2^3=320, versus 2^61 for a flat
+enumeration. The selected fixture's first separator assignment is
+feasible. A second fixture has 17 free variables; after conditioning,
+16 child variables are forced by propagation and no free enumeration
+is necessary. These statements describe the mathematical fixture
+structure, not a measured runtime. The spanning-forest candidate property
+has a regression fixture covering all 512 triples of support masks in
+three coordinates. Other fixtures cover narrow bridges, failed-branch
+witness isolation and reactivated child propagation.
+
+ReachStats includes separator_candidates, separator_probes,
+separator_splits, separator_assignments, separator_children and
+separator_max_depth. The planner finds single-variable separators only;
+it does not compute general treewidth or claim polynomial complexity
+for arbitrary connected systems.
+
 
 A direct affine fixture starts with a single bridge joining 16 triples of
 free variables. A private row forces the bridge. The 48 remaining free
