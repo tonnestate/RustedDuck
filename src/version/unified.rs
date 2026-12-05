@@ -213,6 +213,7 @@ pub struct UnifiedReceipt{pub revision:UnifiedRevision,pub replies:Vec<UnifiedRe
 pub struct UnifiedDatabase{
     root:PathBuf,_owner:File,head:Head,limits:UnifiedLimits,poisoned:bool,
     lane_memo:std::sync::Mutex<lane_memo::PersistentMemo>,
+    result_memo:std::sync::Mutex<crate::database::knowledge_view::PairedResultMemo>,
 }
 fn charge(total:&mut usize,n:usize,max:usize,label:&'static str)->Result<()>{
     let next=total.checked_add(n).ok_or(UnifiedError::Limit(label))?;
@@ -295,7 +296,7 @@ impl UnifiedDatabase{
             publish(&root,0,None,Some(&Database::new(limits.sql)),Some(&VersionStore::new()),None,None,limits)?.0
         };
         let lane_memo=lane_memo::PersistentMemo::restore(&root,head);
-        Ok(Self{root,_owner:owner,head,limits,poisoned:false,lane_memo:std::sync::Mutex::new(lane_memo)})
+        Ok(Self{root,_owner:owner,head,limits,poisoned:false,lane_memo:std::sync::Mutex::new(lane_memo),result_memo:std::sync::Mutex::default()})
     }
     pub fn revision(&self)->Result<UnifiedRevision>{
         if self.poisoned{return Err(UnifiedError::Poisoned);}
@@ -316,9 +317,27 @@ impl UnifiedDatabase{
         self.revision()?;load_knowledge(&self.root,self.head,self.limits)
     }
     pub fn query_sql(&self,statement:&str)->Result<ResultSet>{
+        Ok(self.query_incremental_sql(statement)?.0)
+    }
+    /// Exact native results with diagnostic counts of executed and reused
+    /// blocks. The full SQL executor remains the authoritative fallback.
+    pub fn query_incremental_sql(&self,statement:&str)->Result<(ResultSet,crate::database::PairedResultStats)>{
         self.revision()?;
         let mut db=load_sql(&self.root,self.head,self.limits)?;
-        Ok(db.execute_snapshot_select(statement)?)
+        self.evaluate_verified_sql(&mut db,statement)
+    }
+    pub(super) fn evaluate_verified_sql(&self,db:&mut Database,statement:&str)
+        ->Result<(ResultSet,crate::database::PairedResultStats)>{
+        // A fingerprint budget failure must never reject a valid ordinary
+        // SELECT. The optional acceleration simply falls back to native SQL.
+        let pins={
+            let warm=self.lane_memo.lock().unwrap_or_else(|e|e.into_inner());
+            if db.paired_select_columns(statement).is_some(){
+                freshness::observation_tables(db,statement,self.limits,&warm.memo).ok().and_then(|(_,_,pins)|pins)
+            }else{None}
+        };
+        let mut memo=self.result_memo.lock().unwrap_or_else(|e|e.into_inner());
+        Ok(db.paired_incremental_select(statement,pins.as_ref(),&mut memo)?)
     }
     /// Ordered mixed batch with generation compare-and-set. All execution
     /// occurs in private native stores; replies are released only after
@@ -360,6 +379,7 @@ impl UnifiedDatabase{
         let mut replies=Vec::with_capacity(commands.len());
         let mut sql_changed=false;
         let mut staged_memo=if has_sql{Some(self.lane_memo.get_mut().unwrap_or_else(|e|e.into_inner()).memo.clone())}else{None};
+        let mut staged_results=if has_sql{Some(self.result_memo.get_mut().unwrap_or_else(|e|e.into_inner()).clone())}else{None};
         let mut sql_body=Some(Vec::new());
         for cmd in commands{
             let reply=match cmd{
@@ -382,14 +402,16 @@ impl UnifiedDatabase{
                 }
                 UnifiedCommand::CaptureSql{sql,branch,expected}=>{
                     let response=bridge::capture(db.as_mut().expect("SQL staging"),store.as_mut().expect("knowledge staging"),
-                        branch,*expected,sql,l,b.max_new_payload_bytes-payload_bytes,
+                        branch,*expected,sql,l,staged_memo.as_ref().expect("SQL memo staging"),
+                        staged_results.as_mut().expect("SQL result staging"),b.max_new_payload_bytes-payload_bytes,
                         b.json.max_response_bytes.min(b.max_response_bytes-response_bytes))?;
                     charge(&mut response_bytes,response.len(),b.max_response_bytes,"unified response bytes")?;
                     UnifiedReply::Knowledge(response)
                 }
                 UnifiedCommand::RefreshSql(request)=>{
                     let response=freshness::refresh(db.as_mut().expect("SQL staging"),store.as_mut().expect("knowledge staging"),
-                        request,l,b.max_new_payload_bytes-payload_bytes,
+                        request,l,staged_memo.as_ref().expect("SQL memo staging"),
+                        staged_results.as_mut().expect("SQL result staging"),b.max_new_payload_bytes-payload_bytes,
                         b.json.max_response_bytes.min(b.max_response_bytes-response_bytes))?;
                     charge(&mut response_bytes,response.len(),b.max_response_bytes,"unified response bytes")?;
                     UnifiedReply::Knowledge(response)
@@ -416,6 +438,7 @@ impl UnifiedDatabase{
         }
         let knowledge_changed=match (&store,&point){(Some(s),Some(p))=>p.changed(s),_=>false};
         if !sql_changed&&!knowledge_changed{
+            if let Some(next)=staged_results.take(){*self.result_memo.get_mut().unwrap_or_else(|e|e.into_inner())=next;}
             return Ok(UnifiedReceipt{revision:expected,replies,writes:UnifiedWriteStats::default()});
         }
         let sql=if sql_changed{db.as_ref()}else{None};
@@ -427,6 +450,7 @@ impl UnifiedDatabase{
                 if sql_changed{
                     self.lane_memo.get_mut().unwrap_or_else(|e|e.into_inner()).advance(&self.root,head,staged_memo.take().expect("SQL memo staging"));
                 }
+                if let Some(next)=staged_results.take(){*self.result_memo.get_mut().unwrap_or_else(|e|e.into_inner())=next;}
                 self.head=head;Ok(UnifiedReceipt{revision:head.revision,replies,writes})
             }
             Err(UnifiedError::PublicationUncertain)=>{self.poisoned=true;Err(UnifiedError::PublicationUncertain)}
