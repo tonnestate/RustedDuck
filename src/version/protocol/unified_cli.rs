@@ -169,6 +169,7 @@ impl UnifiedDatabase{
                 number(&mut w,"hashed_lane_blocks",report.hashed_lane_blocks)?;
                 number(&mut w,"reused_lane_blocks",report.reused_lane_blocks)?;
                 number(&mut w,"warm_lane_blocks",report.warm_lane_blocks)?;
+                w.raw(",\"lane_memo_persisted\":")?;w.raw(if report.lane_memo_persisted{"true"}else{"false"})?;
                 number(&mut w,"hashed_table_bytes",report.hashed_table_bytes)?;
                 w.raw(",\"observations\":[")?;
                 for (i,o) in report.observations.iter().enumerate(){
