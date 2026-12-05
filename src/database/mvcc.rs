@@ -6,7 +6,7 @@ use super::{cache_limit,error,Database,DatabaseError,DurableDatabase,Entry,Limit
 use crate::sql::{self,Statement,ConflictAction,Condition,Input,InsertCell,ReturnItem};
 use std::collections::{BTreeMap,BTreeSet};
 use std::path::Path;
-use std::sync::{Arc,Mutex,MutexGuard,atomic::{AtomicU64,AtomicUsize,Ordering}};
+use std::sync::{Arc,Condvar,Mutex,MutexGuard,atomic::{AtomicU64,AtomicUsize,Ordering}};
 mod row_merge;
 
 fn copy_entry(e:&Entry)->Result<Entry,DatabaseError>{
@@ -92,6 +92,7 @@ struct State{
 pub struct MvccDatabase{
     state:Arc<Mutex<State>>,ids:Arc<AtomicU64>,leases:Arc<AtomicUsize>,
     next_tx:Arc<AtomicU64>,reservations:Arc<Mutex<BTreeMap<u64,WriteReservation>>>,
+    checkpoint_waiters:Arc<AtomicUsize>,snapshot_changed:Arc<Condvar>,
 }
 // Row ownership is independent of the physical block permutation.
 // Appenders reserve the table against DDL, not existing rows.
@@ -134,13 +135,30 @@ impl WriteReservation{
 }
 struct SnapshotLease{
     count:Arc<AtomicUsize>,id:u64,registry:Arc<Mutex<BTreeMap<u64,WriteReservation>>>,
+    changed:Arc<Condvar>,
 }
 impl Drop for SnapshotLease{
     fn drop(&mut self){
         // Publication takes coordinator then registry; drop takes
         // only the registry. Never invert that lock order.
-        self.registry.lock().unwrap_or_else(|e|e.into_inner()).remove(&self.id);
+        let mut registry=self.registry.lock().unwrap_or_else(|e|e.into_inner());
+        registry.remove(&self.id);
         self.count.fetch_sub(1,Ordering::AcqRel);
+        self.changed.notify_all();
+    }
+}
+// The registry mutex protects the admission gate and notification
+// predicate. Keep it closed until every waiting checkpoint finishes,
+// even on an I/O failure. No coordinator lock is taken in Drop.
+struct CheckpointGate{
+    waiters:Arc<AtomicUsize>,registry:Arc<Mutex<BTreeMap<u64,WriteReservation>>>,
+    changed:Arc<Condvar>,
+}
+impl Drop for CheckpointGate{
+    fn drop(&mut self){
+        let _registry=self.registry.lock().unwrap_or_else(|e|e.into_inner());
+        self.waiters.fetch_sub(1,Ordering::AcqRel);
+        self.changed.notify_all();
     }
 }
 impl MvccDatabase{
@@ -155,6 +173,7 @@ impl MvccDatabase{
         let indices=fresh_indices(backend.committed()?,&ids,0)?;
         Ok(Self{ids,leases:Arc::new(AtomicUsize::new(0)),
             next_tx:Arc::new(AtomicU64::new(1)),reservations:Arc::new(Mutex::new(BTreeMap::new())),
+            checkpoint_waiters:Arc::new(AtomicUsize::new(0)),snapshot_changed:Arc::new(Condvar::new()),
             state:Arc::new(Mutex::new(State{backend,revision:0,type_revision:0,
                 tables:BTreeMap::new(),schemas:BTreeMap::new(),indices}))})
     }
@@ -175,6 +194,38 @@ impl MvccDatabase{
         let mut state=self.lock()?;
         match &mut state.backend{Backend::Memory(_)=>Err(error("no database file configured")),
             Backend::Durable(db)=>db.checkpoint()}
+    }
+    // SQL CHECKPOINT is stricter than the embedding checkpoint API.
+    // FORCE closes snapshot admission and waits without holding the
+    // coordinator, so running transactions can commit or roll back.
+    fn sql_checkpoint(&self,force:bool)->Result<(),DatabaseError>{
+        if !force{
+            let mut state=self.lock()?;
+            if self.active_snapshots()!=0||self.checkpoint_waiters.load(Ordering::Acquire)!=0{
+                return Err(error("CHECKPOINT requires no running transactions; use FORCE CHECKPOINT"));
+            }
+            return Self::checkpoint_idle(&mut state);
+        }
+        let registry=self.reservations.lock().map_err(|_|error("SQL MVCC write registry poisoned"))?;
+        self.checkpoint_waiters.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1))
+            .map_err(|_|error("SQL checkpoint waiter overflow"))?;
+        let _gate=CheckpointGate{waiters:self.checkpoint_waiters.clone(),registry:self.reservations.clone(),
+            changed:self.snapshot_changed.clone()};
+        let registry=self.snapshot_changed.wait_while(registry,|r|!r.is_empty())
+            .map_err(|_|error("SQL MVCC write registry poisoned"))?;
+        drop(registry);
+        let mut state=self.lock()?;
+        Self::checkpoint_idle(&mut state)
+    }
+    fn checkpoint_idle(state:&mut State)->Result<(),DatabaseError>{
+        match &mut state.backend{
+            Backend::Memory(_)=>{},
+            Backend::Durable(db)=>db.checkpoint()?,
+        }
+        // In-memory mutations already discard deleted row payloads.
+        // Old conflict tombstones are unnecessary without snapshots.
+        state.tables.clear();state.schemas.clear();
+        Ok(())
     }
     /// Publish a fresh page inode and unlink the retired store.
     /// Existing snapshots own file handles and keep that inode alive.
@@ -213,17 +264,25 @@ impl MvccDatabase{
     fn start(&self,random:RandomState)->Result<Transaction,DatabaseError>{
         let id=self.next_tx.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1))
             .map_err(|_|error("SQL transaction identity overflow"))?;
-        let (base,mut view,indices,lease)={
+        let (base,mut view,indices,lease)=loop{
             let mut state=self.lock()?;
-            let view=snapshot(state.backend.committed()?)?;
             let mut registry=self.reservations.lock().map_err(|_|error("SQL MVCC write registry poisoned"))?;
+            if self.checkpoint_waiters.load(Ordering::Acquire)!=0{
+                // Waiting with the coordinator held would deadlock an
+                // already running transaction that must publish first.
+                drop(state);
+                drop(self.snapshot_changed.wait_while(registry,|_|self.checkpoint_waiters.load(Ordering::Acquire)!=0)
+                    .map_err(|_|error("SQL MVCC write registry poisoned"))?);
+                continue;
+            }
+            let view=snapshot(state.backend.committed()?)?;
             Self::reclaim(&mut state,&registry);
             self.leases.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1))
                 .map_err(|_|error("SQL snapshot count overflow"))?;
             registry.insert(id,WriteReservation{base:state.revision,..WriteReservation::default()});
-            (state.revision,view,state.indices.clone(),SnapshotLease{
-                count:self.leases.clone(),id,registry:self.reservations.clone(),
-            })
+            break (state.revision,view,state.indices.clone(),SnapshotLease{
+                count:self.leases.clone(),id,registry:self.reservations.clone(),changed:self.snapshot_changed.clone(),
+            });
         };
         view.random_state=random;
         // The entire view is already private and rollback discards it.
@@ -471,7 +530,50 @@ impl SqlConnection{
             Err(e)=>{tx.failed=true;Err(e)},
         }
     }
+    /// Execute a SQL 2.0 batch in order and return its last result.
+    /// Each statement autocommits unless BEGIN opened a transaction.
+    /// Stop at the first error; previously committed statements stay.
     pub fn execute(&mut self,text:&str)->Result<ResultSet,DatabaseError>{
+        let mut last=ResultSet::Affected(0);
+        self.execute_batch(text,|result|last=result)?;
+        Ok(last)
+    }
+    /// Stream every statement result to the caller without retaining
+    /// an unbounded collection of materialized results across a batch.
+    pub fn execute_batch(&mut self,text:&str,mut emit:impl FnMut(ResultSet))->Result<usize,DatabaseError>{
+        let mut batch=sql::SqlBatch::new(text);
+        let mut executed=0usize;
+        loop{
+            let statement=match batch.next(){
+                Ok(Some(s))=>s,
+                Ok(None)=>return Ok(executed),
+                Err(e)=>{
+                    if let Some(tx)=self.active.as_mut(){tx.failed=true;}
+                    return Err(DatabaseError::Sql(e));
+                }
+            };
+            let result=self.execute_one(statement)?;
+            executed=executed.checked_add(1).ok_or_else(||error("SQL batch statement count overflow"))?;
+            emit(result);
+        }
+    }
+    fn execute_one(&mut self,text:&str)->Result<ResultSet,DatabaseError>{
+        let checkpoint=match sql::checkpoint_command(text){
+            Ok(command)=>command,
+            Err(e)=>{
+                if let Some(tx)=self.active.as_mut(){tx.failed=true;}
+                return Err(DatabaseError::Sql(e));
+            }
+        };
+        if let Some(force)=checkpoint{
+            // A connection must never wait for its own transaction.
+            if let Some(tx)=self.active.as_mut(){
+                tx.failed=true;
+                return Err(error("CHECKPOINT is not allowed inside an active transaction"));
+            }
+            self.shared.sql_checkpoint(force)?;
+            return Ok(ResultSet::Affected(0));
+        }
         if self.active.is_some(){
             let parsed={
                 let tx=self.active.as_ref().expect("active");
@@ -928,5 +1030,93 @@ mod statement_conflict_tests{
         assert_eq!(rows,vec![vec![Value::Integer(100)]]);
         assert_eq!(db.durable_sequence().unwrap(),Some(6));
         drop(c);drop(db);std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod sql_transaction_control_tests{
+    use super::*;
+    use crate::database::Value;
+
+    fn count(c:&mut SqlConnection,table:&str)->u128{
+        let ResultSet::Rows{rows,..}=c.execute(&format!("SELECT COUNT(*) FROM {table}")).unwrap()else{panic!("rows");};
+        match &rows[0][0]{Value::Count(n)=>*n,_=>panic!("count")}
+    }
+    #[test]
+    fn sql_batch_autocommits_prefix_and_stops_at_first_error(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        let mut results=Vec::new();
+        assert!(c.execute_batch("CREATE TABLE t(s VARCHAR); INSERT INTO t VALUES ('a;''b'); /* ; */ INSERT INTO missing VALUES (2); INSERT INTO t VALUES ('unreachable')",|r|results.push(r)).is_err());
+        assert_eq!(results.len(),2);
+        assert_eq!(count(&mut c,"t"),1);
+        let ResultSet::Rows{rows,..}=c.execute("INSERT INTO t VALUES ('x'); SELECT s FROM t ORDER BY s; -- trailing ;").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Text(Arc::from("a;'b"))],vec![Value::Text(Arc::from("x"))]]);
+    }
+    #[test]
+    fn explicit_batch_atomicity_and_late_lexical_error(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t(x BIGINT);").unwrap();
+        assert!(a.execute("BEGIN; INSERT INTO t VALUES (1); INSERT INTO t VALUES ('unterminated").is_err());
+        assert!(a.is_aborted());assert_eq!(count(&mut b,"t"),0);
+        a.execute("ROLLBACK; BEGIN; INSERT INTO t VALUES (2); INSERT INTO t VALUES (3); COMMIT;").unwrap();
+        assert_eq!(count(&mut b,"t"),2);
+        assert!(a.execute("INSERT INTO t VALUES (4); /* unclosed").is_err());
+        assert_eq!(count(&mut b,"t"),3);
+    }
+    #[test]
+    fn checkpoint_rejects_live_transactions_and_self_wait(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.begin().unwrap();
+        assert!(b.execute("CHECKPOINT").is_err());
+        assert!(a.execute("FORCE CHECKPOINT").is_err());assert!(a.is_aborted());
+        a.rollback().unwrap();
+        b.execute("CHECKPOINT; FORCE CHECKPOINT;").unwrap();
+        assert_eq!(db.active_snapshots(),0);
+    }
+    #[test]
+    fn force_checkpoint_blocks_admission_and_allows_existing_commit(){
+        use std::sync::mpsc;
+        use std::time::{Duration,Instant};
+        let db=MvccDatabase::default();let mut a=db.connect();
+        a.execute("CREATE TABLE t(x BIGINT); BEGIN; INSERT INTO t VALUES (1)").unwrap();
+        let shared=db.clone();let (done_tx,done_rx)=mpsc::channel();
+        let force=std::thread::spawn(move||{
+            let result=shared.connect().execute("FORCE CHECKPOINT");
+            done_tx.send(result.is_ok()).unwrap();
+        });
+        let until=Instant::now()+Duration::from_secs(5);
+        while db.checkpoint_waiters.load(Ordering::Acquire)==0{
+            assert!(Instant::now()<until,"checkpoint failed to close admission");
+            std::thread::yield_now();
+        }
+        let shared=db.clone();let (read_tx,read_rx)=mpsc::channel();
+        let reader=std::thread::spawn(move||{
+            let mut c=shared.connect();read_tx.send(count(&mut c,"t")).unwrap();
+        });
+        assert!(done_rx.try_recv().is_err());assert!(read_rx.try_recv().is_err());
+        a.commit().unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert_eq!(read_rx.recv_timeout(Duration::from_secs(5)).unwrap(),1);
+        force.join().unwrap();reader.join().unwrap();
+        assert_eq!(db.checkpoint_waiters.load(Ordering::Acquire),0);
+        assert_eq!(db.active_snapshots(),0);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn sql_checkpoint_rotates_durable_wal_after_batch(){
+        let root=std::env::temp_dir().join(format!("rd-mvcc-sql-checkpoint-{}-{}",std::process::id(),
+            super::super::wall_clock_micros().unwrap()));
+        std::fs::create_dir(&root).unwrap();let path=root.join("test.rdb");
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();let mut c=db.connect();
+            c.execute("CREATE TABLE t(x BIGINT); BEGIN; INSERT INTO t VALUES (1),(2); COMMIT; CHECKPOINT").unwrap();
+            assert_eq!(count(&mut c,"t"),2);
+            let mut wal=path.as_os_str().to_os_string();wal.push(".wal");
+            assert_eq!(std::fs::metadata(std::path::PathBuf::from(wal)).unwrap().len(),40);
+        }
+        let db=MvccDatabase::open(&path,Limits::default()).unwrap();
+        assert_eq!(count(&mut db.connect(),"t"),2);
+        drop(db);std::fs::remove_dir_all(root).unwrap();
     }
 }
