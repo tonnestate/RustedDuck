@@ -716,6 +716,46 @@ impl SqlConnection{
             self.shared.reserve(&tx)?;self.shared.publish(&mut tx)?;Ok(n)
         }
     }
+    /// Inspect the current transaction's catalog, or the committed catalog.
+    pub fn catalog_objects(&self)->Result<Vec<(String,String,String)>,DatabaseError>{
+        fn collect(db:&Database)->Vec<(String,String,String)>{
+            let mut rows=Vec::new();
+            for key in db.catalog.keys(){
+                if let Some((schema,name))=sql::object_parts(key){
+                    rows.push((schema.into(),name.into(),"table".into()));
+                }
+            }
+            for key in db.index_names(){
+                if let Some((schema,name))=sql::object_parts(&key){
+                    rows.push((schema.into(),name.into(),"index".into()));
+                }
+            }
+            rows
+        }
+        let mut rows=if let Some(tx)=&self.active{
+            if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
+            collect(&tx.view)
+        }else{
+            let state=self.shared.lock()?;
+            collect(state.backend.committed()?)
+        };
+        #[cfg(feature="arrow")]
+        for name in self.registered_arrow.keys(){
+            if let Some((schema,name))=sql::object_parts(name){
+                rows.push((schema.into(),name.into(),"table".into()));
+            }
+        }
+        rows.sort();rows.dedup();Ok(rows)
+    }
+    pub fn catalog_schemas(&self)->Result<Vec<String>,DatabaseError>{
+        if let Some(tx)=&self.active{
+            if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
+            return Ok(tx.view.schema_names().map(str::to_owned).collect());
+        }
+        let state=self.shared.lock()?;
+        Ok(state.backend.committed()?.schema_names().map(str::to_owned).collect())
+    }
+
     pub fn in_transaction(&self)->bool{self.active.is_some()}
     pub fn is_aborted(&self)->bool{self.active.as_ref().is_some_and(|tx|tx.failed)}
     pub fn begin(&mut self)->Result<(),DatabaseError>{
