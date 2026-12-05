@@ -1250,6 +1250,10 @@ impl SqlConnection{
     }
 
     pub(crate) fn client_context_id(&self)->u64{self.client_context_id}
+    pub(crate) fn register_foreign_cast(&self,spec:crate::bindings::foreign_scalar::CastSpec)->Result<(),DatabaseError>{
+        if self.active.is_some(){return Err(error("foreign cast registration requires autocommit"));}
+        self.shared.foreign_scalars.register_cast(spec).map_err(DatabaseError::Sql)
+    }
     pub(crate) fn register_foreign_scalars(&self,specs:Vec<crate::bindings::foreign_scalar::ScalarSpec>)->Result<(),DatabaseError>{
         if self.active.is_some(){return Err(error("foreign scalar registration requires autocommit"));}
         self.shared.foreign_scalars.register(specs).map_err(DatabaseError::Sql)
