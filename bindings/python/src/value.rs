@@ -4,7 +4,22 @@ use pyo3::types::{PyBool,PyBytes,PyFloat,PyInt,PyList,PyString,PyTuple};
 use rd::{database::{ParameterValue,Value},types::LogicalType};
 use crate::{DataError,NotSupportedError};
 
+#[pyclass(module="rustedduck",frozen)]
+pub(super) struct Structured{value:rd::database::StructuredParameter}
+#[pymethods]
+impl Structured{
+    #[new]
+    fn new(type_sql:&str,json:&str)->PyResult<Self>{
+        Ok(Self{value:rd::database::StructuredParameter::from_json(type_sql,json).map_err(DataError::new_err)?})
+    }
+    #[staticmethod]
+    fn from_packet(data:&Bound<'_,PyBytes>)->PyResult<Self>{
+        Ok(Self{value:rd::database::StructuredParameter::from_packet(data.as_bytes()).map_err(DataError::new_err)?})
+    }
+    fn packet<'py>(&self,py:Python<'py>)->Bound<'py,PyBytes>{PyBytes::new(py,self.value.packet())}
+}
 pub(super) fn parameter(value:&Bound<'_,PyAny>)->PyResult<ParameterValue>{
+    if let Ok(v)=value.extract::<PyRef<'_,Structured>>(){return Ok(ParameterValue::Structured(v.value.clone()));}
     if value.is_none(){return Ok(ParameterValue::Null);}
     if value.is_instance_of::<PyBool>(){return Ok(ParameterValue::Boolean(value.extract()?));}
     if value.is_instance_of::<PyInt>(){
@@ -148,6 +163,16 @@ pub(super) fn type_name(ty:LogicalType)->String{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn structured_python_binding(){
+        Python::attach(|py|{
+            let p=Py::new(py,Structured::new("STRUCT(a BIGINT)",r#"{"a":7}"#).unwrap()).unwrap();
+            let ParameterValue::Structured(p)=parameter(p.bind(py).as_any()).unwrap()else{panic!("structured");};
+            assert!(matches!(p.logical_type(),LogicalType::Nested(_)));
+            assert!(Structured::from_packet(&PyBytes::new(py,p.packet())).is_ok());
+            assert!(Structured::new("BIGINT[2]","[7]").is_err());
+        });
+    }
     #[test]
     fn exact_python_integer_decimal_and_null_roundtrip(){
         Python::attach(|py|{

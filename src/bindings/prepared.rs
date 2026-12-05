@@ -82,6 +82,14 @@ pub unsafe extern "C" fn rd_bind(id:u64,index:usize,kind:u32,data:*const u8,len:
                 let text=std::str::from_utf8(&bytes[1..]).map_err(|_|argument("typed parameter must be UTF-8"))?;
                 ParameterValue::typed_text(ty,text).map_err(|e|argument(&e))?
             }
+            101=>ParameterValue::structured_packet(bytes).map_err(|e|argument(&e))?,
+            102 if len>=4=>{
+                let n=u32::from_le_bytes(bytes[..4].try_into().expect("length"))as usize;
+                if n>16*1024||n>len-4{return Err(argument("structured SQL type length"));}
+                let ty=std::str::from_utf8(&bytes[4..4+n]).map_err(|_|argument("structured type must be UTF-8"))?;
+                let json=std::str::from_utf8(&bytes[4+n..]).map_err(|_|argument("structured JSON must be UTF-8"))?;
+                ParameterValue::structured_json(ty,json).map_err(|e|argument(&e))?
+            }
             26=>ParameterValue::Text(std::str::from_utf8(bytes)
                 .map_err(|_|argument("parameter must be UTF-8"))?.to_owned()),
             _=>return Err(argument("unsupported parameter kind or payload length")),
@@ -245,5 +253,31 @@ mod tests{
         assert_eq!(rd_connection_close(a),OK);
         assert_eq!(rd_execute_prepared(s,&mut r),INVALID_HANDLE);
         assert_eq!(rd_statement_close(s),OK);rd_connection_close(b);rd_database_close(db);
+    }}
+}
+
+#[cfg(test)]
+mod structured_abi_tests{
+    use super::*;
+    #[test]fn structured_packet_and_json_bind(){unsafe{
+        let(mut db,mut c,mut s,mut result)=(0,0,0,0);
+        assert_eq!(rd_open(std::ptr::null(),0,&mut db),OK);assert_eq!(rd_connect(db,&mut c),OK);
+        let q=b"SELECT ? AS v";
+        assert_eq!(rd_prepare(c,q.as_ptr(),q.len(),&mut s),OK);
+        let p=crate::database::StructuredParameter::from_json("BIGINT[]","[7,null]").unwrap();
+        assert_eq!(rd_bind(s,1,101,p.packet().as_ptr(),p.packet().len()),OK);
+        assert_eq!(rd_execute_prepared_typed(s,&mut result),OK);
+        let(mut needed,mut kind)=(0,0);let mut data=[0u8;32];
+        assert_eq!(rd_cell(result,0,0,&mut kind,data.as_mut_ptr(),data.len(),&mut needed),OK);
+        assert_eq!(kind,20);assert_eq!(u64::from_le_bytes(data[..8].try_into().unwrap()),2);
+        let expected=data[..needed].to_vec();rd_result_close(result);
+        let ty=b"BIGINT[]";let mut packet=(ty.len() as u32).to_le_bytes().to_vec();
+        packet.extend_from_slice(ty);packet.extend_from_slice(b"[7,null]");
+        assert_eq!(rd_bind(s,1,102,packet.as_ptr(),packet.len()),OK);
+        assert_eq!(rd_bind(s,1,101,packet.as_ptr(),packet.len()),INVALID_ARGUMENT);
+        assert_eq!(rd_execute_prepared_typed(s,&mut result),OK);
+        assert_eq!(rd_cell(result,0,0,&mut kind,data.as_mut_ptr(),data.len(),&mut needed),OK);
+        assert_eq!(&data[..needed],expected.as_slice());
+        rd_result_close(result);rd_statement_close(s);rd_connection_close(c);rd_database_close(db);
     }}
 }

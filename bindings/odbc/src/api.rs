@@ -907,3 +907,26 @@ mod rowset_tests{
         assert_eq!(SQLFetch(s),NO_DATA);close(e,c,s);
     }}
 }
+
+#[cfg(test)]
+mod structured_parameter_tests{
+    use super::*;
+    #[test]fn odbc_binds_validated_compound_value(){unsafe{
+        let(mut e,mut c,mut s)=(std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut());
+        assert_eq!(SQLAllocHandle(ENV,std::ptr::null_mut(),&mut e),SUCCESS);
+        assert_eq!(SQLAllocHandle(DBC,e,&mut c),SUCCESS);
+        let cs=b"Database=:memory:";
+        assert_eq!(SQLDriverConnect(c,std::ptr::null_mut(),cs.as_ptr(),cs.len() as i16,std::ptr::null_mut(),0,std::ptr::null_mut(),0),SUCCESS);
+        assert_eq!(SQLAllocHandle(STMT,c,&mut s),SUCCESS);
+        let q=b"SELECT rd_structured_json('BIGINT[2]',?) AS v";
+        assert_eq!(SQLPrepare(s,q.as_ptr(),q.len() as i32),SUCCESS);
+        let mut json=*b"[7,null]";let mut len=json.len() as isize;
+        assert_eq!(SQLBindParameter(s,1,1,1,12,16,0,json.as_mut_ptr().cast(),json.len() as isize,&mut len),SUCCESS);
+        assert_eq!(SQLExecute(s),SUCCESS);assert_eq!(SQLFetch(s),SUCCESS);
+        let mut out=[0u8;32];let mut len=0isize;
+        assert_eq!(SQLGetData(s,1,1,out.as_mut_ptr().cast(),out.len() as isize,&mut len),SUCCESS);
+        assert_eq!(&out[..len as usize],b"[7,NULL]");
+        assert_eq!(SQLFreeHandle(STMT,s),SUCCESS);assert_eq!(SQLDisconnect(c),SUCCESS);
+        assert_eq!(SQLFreeHandle(DBC,c),SUCCESS);assert_eq!(SQLFreeHandle(ENV,e),SUCCESS);
+    }}
+}

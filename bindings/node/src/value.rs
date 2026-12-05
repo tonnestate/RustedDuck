@@ -15,6 +15,7 @@ pub struct Parameter{
     pub boolean:Option<bool>,
     pub text:Option<String>,
     pub bytes:Option<Buffer>,
+    pub type_sql:Option<String>,
     pub precision:Option<u32>,
     pub scale:Option<u32>,
 }
@@ -40,7 +41,7 @@ fn signed_value(n:&BigInt)->Result<i128>{
 fn convert(p:Parameter)->Result<ParameterValue>{
     let count=usize::from(p.integer.is_some())+usize::from(p.number.is_some())+
         usize::from(p.boolean.is_some())+usize::from(p.text.is_some())+
-        usize::from(p.precision.is_some())+usize::from(p.scale.is_some())+usize::from(p.bytes.is_some());
+        usize::from(p.precision.is_some())+usize::from(p.scale.is_some())+usize::from(p.bytes.is_some())+usize::from(p.type_sql.is_some());
     match p.kind.as_str(){
         "null" if count==0=>Ok(ParameterValue::Null),
         "boolean" if count==1=>p.boolean.map(ParameterValue::Boolean).ok_or_else(||invalid("missing boolean")),
@@ -62,6 +63,11 @@ fn convert(p:Parameter)->Result<ParameterValue>{
         }
         "text" if count==1=>p.text.map(ParameterValue::Text).ok_or_else(||invalid("missing text")),
         "blob" if count==1=>ParameterValue::blob(p.bytes.as_ref().ok_or_else(||invalid("missing Buffer"))?.as_ref()).map_err(invalid),
+        "structured" if count==2=>ParameterValue::structured_json(
+            &p.type_sql.ok_or_else(||invalid("missing typeSql"))?,
+            &p.text.ok_or_else(||invalid("missing structured JSON"))?).map_err(invalid),
+        "structured_packet" if count==1=>ParameterValue::structured_packet(p.bytes.as_ref()
+            .ok_or_else(||invalid("missing structured packet Buffer"))?.as_ref()).map_err(invalid),
         kind @ ("date"|"time"|"timestamp"|"timestamp_s"|"timestamp_ms"|"timestamp_ns"|"timestamptz"|"timetz"|"uuid"|"interval"|"bitstring") if count==1=>{
             let ty=match kind{
                 "date"=>LogicalType::Date,"time"=>LogicalType::Time,"timestamp"=>LogicalType::Timestamp,
@@ -176,7 +182,14 @@ pub(super) fn type_name(ty:LogicalType)->String{
 mod tests{
     use super::*;
     fn parameter(kind:&str)->Parameter{
-        Parameter{kind:kind.into(),integer:None,number:None,boolean:None,text:None,bytes:None,precision:None,scale:None}
+        Parameter{kind:kind.into(),integer:None,number:None,boolean:None,text:None,bytes:None,type_sql:None,precision:None,scale:None}
+    }
+    #[test]
+    fn explicit_structured_descriptor(){
+        let mut p=parameter("structured");p.type_sql=Some("BIGINT[2]".into());p.text=Some("[1,null]".into());
+        let ParameterValue::Structured(p)=convert(p).unwrap()else{panic!("structured");};
+        assert_eq!(p.logical_type(),LogicalType::BigIntArray(2));
+        let mut p=parameter("structured");p.type_sql=Some("BIGINT[2]".into());p.text=Some("[1]".into());assert!(convert(p).is_err());
     }
     #[test]
     fn bigint_preserves_128_bit_boundaries(){

@@ -296,6 +296,12 @@ public final class RustedDuckDriver implements Driver {
             if(o==null)return new Param(0,Native.EMPTY);
             if(o instanceof Boolean v)return new Param(4,new byte[]{(byte)(v?1:0)});
             if(o instanceof String v)return new Param(26,Native.utf8(v));
+            if(o instanceof StructuredValue v){
+                byte[] ty=Native.utf8(v.typeSql()),json=Native.utf8(v.json());
+                if(ty.length>16384||json.length>262144)throw invalid("structured parameter input limit");
+                return new Param(102,ByteBuffer.allocate(4+ty.length+json.length).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(ty.length).put(ty).put(json).array());
+            }
             if(o instanceof byte[] v){if(v.length>524288)throw invalid("BLOB parameter byte limit");return new Param(16,v.clone());}
             if(o instanceof java.sql.Date v)return typed(15,v.toLocalDate().toString());
             if(o instanceof java.sql.Time v)return typed(16,v.toLocalTime().format(java.time.format.DateTimeFormatter.ISO_LOCAL_TIME));
@@ -378,6 +384,9 @@ public final class RustedDuckDriver implements Driver {
         };}
     }
     public record CalendarInterval(int months,int days,long microseconds){}
+    public record StructuredValue(String typeSql,String json){
+        public StructuredValue{Objects.requireNonNull(typeSql);Objects.requireNonNull(json);}
+    }
     static final class Result extends Handler {
         final Stmt stmt;final long id,rows;final Field[] fields;ResultSet proxy;
         long pos=-1;boolean closed=false,wasNull=false;

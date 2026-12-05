@@ -45,13 +45,20 @@ fn open_database(py:Python<'_>,path:String)->PyResult<MvccDatabase>{
         else{MvccDatabase::open(path,Limits::default()).map_err(engine_error)})
 }
 fn bind_parameters(template:&PreparedSql,parameters:&Bound<'_,PyAny>)->PyResult<Vec<ParameterValue>>{
+    let mut admitted=0usize;
+    let mut read=|v:&Bound<'_,PyAny>|->PyResult<ParameterValue>{
+        let p=value::parameter(v)?;
+        admitted=admitted.checked_add(p.admission_bytes()).ok_or_else(||DataError::new_err("parameter byte budget overflow"))?;
+        if admitted>1_048_576{return Err(DataError::new_err("parameter byte budget"));}
+        Ok(p)
+    };
     if let Ok(dict)=parameters.cast::<PyDict>(){
         if dict.len()!=template.parameter_count(){return Err(ProgrammingError::new_err("wrong parameter count"));}
         let mut out=Vec::with_capacity(dict.len());
         for i in 0..template.parameter_count(){
             let name=template.parameter_name(i).ok_or_else(||InternalError::new_err("missing parameter name"))?;
             let v=dict.get_item(name)?.ok_or_else(||ProgrammingError::new_err(format!("missing parameter {name}")))?;
-            out.push(value::parameter(&v)?);
+            out.push(read(&v)?);
         }
         Ok(out)
     }else{
@@ -62,7 +69,7 @@ fn bind_parameters(template:&PreparedSql,parameters:&Bound<'_,PyAny>)->PyResult<
         let mut out=Vec::new();
         for v in parameters.try_iter()?{
             if out.len()==template.parameter_count(){return Err(ProgrammingError::new_err("too many parameters"));}
-            out.push(value::parameter(&v?)?);
+            out.push(read(&v?)?);
         }
         if out.len()!=template.parameter_count(){return Err(ProgrammingError::new_err("wrong parameter count"));}
         Ok(out)
@@ -450,6 +457,7 @@ fn rustedduck(m:&Bound<'_,PyModule>)->PyResult<()>{
     m.add("paramstyle","qmark")?;
     m.add("__version__",env!("CARGO_PKG_VERSION"))?;
     m.add_class::<Database>()?;m.add_class::<Connection>()?;m.add_class::<Cursor>()?;
+    m.add_class::<value::Structured>()?;
     m.add_function(wrap_pyfunction!(connect,m)?)?;
     m.add("Warning",py.get_type::<Warning>())?;
     m.add("Error",py.get_type::<Error>())?;
