@@ -329,9 +329,52 @@ reverse lifting bound from O(k^2) to O(k), excluding the residual
 solve and original-column verification. Preparation takes O(k^2)
 charged field-vector steps for a new plan; an unchanged prefix needs
 no lifting-trace reconstruction. These are structural operation
-bounds, not measured runtimes. Residual affine search still runs
-for each saturated query; its basis and partition are not retained
-by this plan.
+bounds, not measured runtimes. Residual affine bases and partitions are now retained in memory by
+the prepared quotient plan. They are separate from disk persistence.
+
+### Incremental residual preparation
+
+The residual plan stores each projected coordinate direct summand,
+its compact echelon basis (only occupied pivot rows), and its
+target-independent affine partition. A query reduces only the
+target against the prepared basis and restricts its basis coordinates
+to the prepared affine groups. It does not eliminate all original
+columns again or reconstruct unchanged connectivity.
+
+During refresh, compare old and new projected columns using stable
+ID mapping and exact vector equality. New columns dirty their full
+support; removed columns dirty their old support; changed vectors
+dirty both. Close this region over every intersecting old component.
+Because old component supports are disjoint and every changed edge
+is already included, no unchanged edge can connect the resulting
+region to a clean component. Rebuild connectivity only within the
+dirty region. Clean components retain their exact basis and affine
+groups, remapping variable positions. Merges and splits are handled
+by rebuilding the affected components. Global membership comparison
+still scans the projected columns; this is not a fully sublinear
+dynamic connectivity data structure.
+
+The structural canonical cache survives refresh through exact full
+keys. Each unchanged component also retains up to min(max_states,4)
+local target outcomes, limited to 16 KiB logical bytes per component.
+Positive witnesses use the component's column order and are remapped
+on slot changes, then independently verified on replay. Negative
+outcomes are reused only with an unchanged component. A changed
+component discards its local target memo; a resource error is never
+stored as a negative result. Optional memo copying may be skipped
+under a tight work budget. max_states=0 disables local memoization.
+The total positive memo witness length is at most four times the
+residual column count, with additional bounded entry metadata.
+
+Diagnostics: quotient_residual_partition_columns,
+quotient_residual_basis_builds, quotient_residual_basis_reused,
+quotient_residual_columns_reused, quotient_residual_target_reductions,
+quotient_residual_target_hits, quotient_residual_target_entries.
+Prepared regressions compare all 6,561 targets of small three-column
+systems and 243 targets of a changed five-coordinate fixture against
+the cold solver. Other fixtures cover merges, splits, stable-slot
+remapping and invalidation of negative outcomes. No native test
+execution or measured performance improvement is claimed.
 
 Diagnostics: quotient_plan_builds, quotient_plan_hits,
 quotient_prefix_reused, quotient_columns_reused, saturated_dimensions,
