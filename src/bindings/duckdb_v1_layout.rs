@@ -908,6 +908,47 @@ pub const DUCKDB_V1_IMPLEMENTED_SYMBOLS:&[&str]=&[
     "duckdb_destroy_selection_vector",
     "duckdb_selection_vector_get_data_ptr",
     "duckdb_vector_copy_sel",
+    "duckdb_execute_prepared_streaming",
+    "duckdb_pending_prepared_streaming",
+    "duckdb_stream_fetch_chunk",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_query_arrow",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_query_arrow_schema",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_prepared_arrow_schema",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_result_arrow_array",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_query_arrow_array",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_arrow_column_count",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_arrow_row_count",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_arrow_rows_changed",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_query_arrow_error",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_destroy_arrow",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_execute_prepared_arrow",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_to_arrow_schema",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_data_chunk_to_arrow",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_schema_from_arrow",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_data_chunk_from_arrow",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_destroy_arrow_converted_schema",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_connection_get_arrow_options",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_destroy_arrow_options",
+    #[cfg(feature="arrow-ffi")]
+    "duckdb_result_get_arrow_options",
 ];
 pub fn duckdb_v1_missing_slots()->Vec<&'static str>{
     DUCKDB_V1_SLOTS.iter().copied().filter(|s|!DUCKDB_V1_IMPLEMENTED_SYMBOLS.contains(s)).collect()
