@@ -287,6 +287,61 @@ reuse, failed-batch atomicity, and 6,561 cold-versus-incremental target
 comparisons after edits to three-column systems. They have not been
 executed in the current environment.
 
+## Reusable saturation quotient
+
+The incremental index also exposes `solve_saturated(target)` as an
+explicit alternative to the existing maintained-basis `solve(target)`.
+Its elimination plan depends on columns only, not on the target.
+Each pair of nonzero collinear projected columns saturates a full
+ternary line. Removing the pair and projecting the other columns
+preserves Boolean existence, with an exact reverse lifting map.
+
+The index retains the old snapshot on successful edits and marks it
+dirty. On the next saturated query, match the old sorted stable IDs
+to the new sorted IDs, checking original vector equality as well as
+ID equality. Reuse the maximal valid elimination prefix until the
+first pair whose original column changed or disappeared. This prefix
+is sound even if newly inserted columns could have produced a different
+elimination order. Reproject the remaining columns and find further
+saturations. If the entire old prefix survives, unchanged residual
+columns (including projected zeros) are reused without repeating
+their projection. Dense positions are remapped after each refresh;
+there are no ever-growing deleted-ID tombstones. Failed edits leave
+the current plan valid; a failed refresh does not publish a partial
+plan. Unchanged-target and canonical caches of the ordinary solve
+remain separate; saturated queries reuse their structural plan, not
+an old target result.
+
+For an elimination sequence of length k, let T(v) be the k-vector
+of eliminated pivot coefficients during forward projection of v.
+T is linear. Precompute T(a_i) and T(b_i) for both original consumed
+columns of every pair. Their coefficients after their own elimination
+step are zero. During lifting, compute T(missing) once, choose the
+Boolean pair at the last remaining trace coordinate, then subtract
+the selected pair's precomputed traces. Repeat in reverse order.
+Both the remaining trace and the original residual must be zero
+at termination; the public result is independently verified against
+current stable IDs and original column values.
+
+At most k<=128 independent directions can be saturated. For fixed
+128-coordinate bitplanes, the lifting trace changes the per-target
+reverse lifting bound from O(k^2) to O(k), excluding the residual
+solve and original-column verification. Preparation takes O(k^2)
+charged field-vector steps for a new plan; an unchanged prefix needs
+no lifting-trace reconstruction. These are structural operation
+bounds, not measured runtimes. Residual affine search still runs
+for each saturated query; its basis and partition are not retained
+by this plan.
+
+Diagnostics: quotient_plan_builds, quotient_plan_hits,
+quotient_prefix_reused, quotient_columns_reused, saturated_dimensions,
+residual_columns and zero_columns. Prepared regressions include
+stable-ID insertion/deletion with full and partial prefix reuse,
+reuse of projected zeros, nonorthogonal triangular lifting, and
+196,830 cold-versus-refreshed comparisons (729 original triples,
+30 possible single edits, 9 targets). Native execution has not
+been performed.
+
 ## Structural consequences and validation scope
 
 Basis-independent normal forms have prepared regressions for all
