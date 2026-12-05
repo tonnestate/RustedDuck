@@ -181,7 +181,8 @@ impl MvccDatabase{
         self.state.lock().map_err(|_|error("SQL MVCC coordinator poisoned"))
     }
     pub fn connect(&self)->SqlConnection{
-        SqlConnection{shared:self.clone(),active:None,random:RandomState::default()}
+        SqlConnection{shared:self.clone(),active:None,random:RandomState::default(),
+            #[cfg(feature="arrow")] registered_arrow:BTreeMap::new()}
     }
     /// Process-local committed generation; not a persistent WAL sequence.
     pub fn revision(&self)->Result<u64,DatabaseError>{
@@ -585,30 +586,79 @@ impl Transaction{
 /// One session with explicit or automatic transactions. On statement
 /// failure an explicit transaction is aborted until ROLLBACK (DuckDB 2.0
 /// behavior). Dropping a connection discards its uncommitted snapshot.
-pub struct SqlConnection{shared:MvccDatabase,active:Option<Transaction>,random:RandomState}
+pub struct SqlConnection{
+    shared:MvccDatabase,active:Option<Transaction>,random:RandomState,
+    #[cfg(feature="arrow")]
+    registered_arrow:BTreeMap<String,Entry>,
+}
+// Expose connection-owned, read-only imported entries for the duration
+// of one SELECT only. They never enter MVCC indices or the WAL.
+#[cfg(feature="arrow")]
+fn with_registered_arrow<T>(view:&mut Database,registered:&BTreeMap<String,Entry>,
+    run:impl FnOnce(&mut Database)->Result<T,DatabaseError>)->Result<T,DatabaseError>{
+    if registered.is_empty(){return run(view);}
+    let mut entries=Vec::with_capacity(registered.len());
+    for (name,entry) in registered{
+        if view.catalog.contains_key(name){return Err(error(format!("registered Arrow name conflicts with catalog: {name}")));}
+        entries.push((name.clone(),copy_entry(entry)?));
+    }
+    for (name,entry) in entries{view.catalog.insert(name,entry);}
+    let result=run(view);
+    for name in registered.keys(){view.catalog.remove(name);}
+    result
+}
 impl SqlConnection{
+    /// Materialized session-local registration; not published or persisted.
+    /// The reader is consumed once and all rows validated before installation.
+    /// Registrations are independent of BEGIN/COMMIT/ROLLBACK.
+    #[cfg(feature="arrow")]
+    pub fn register_arrow<R:super::arrow::RecordBatchReader>(&mut self,name:&str,reader:R)->Result<usize,DatabaseError>{
+        let name=name.to_ascii_lowercase();
+        if !sql::catalog_identifier(&name){return Err(error("invalid Arrow registration name"));}
+        if self.registered_arrow.contains_key(&name){return Err(error("Arrow registration already exists"));}
+        if self.registered_arrow.len()>=256{return Err(error("Arrow registration limit"));}
+        let limits=if let Some(tx)=self.active.as_ref(){
+            if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
+            if tx.view.catalog.contains_key(&name){return Err(error("Arrow registration conflicts with catalog"));}
+            tx.view.limits
+        }else{
+            let tx=self.shared.start(self.random.clone())?;
+            if tx.view.catalog.contains_key(&name){return Err(error("Arrow registration conflicts with catalog"));}
+            tx.view.limits
+        };
+        let mut local=Database::new(limits);
+        let count=local.import_arrow("main",&name,reader,super::arrow::ImportMode::Create)?;
+        let entry=local.catalog.remove(&name).ok_or_else(||error("missing Arrow registration"))?;
+        self.registered_arrow.insert(name,entry);
+        Ok(count)
+    }
+    #[cfg(feature="arrow")]
+    pub fn unregister_arrow(&mut self,name:&str)->Result<(),DatabaseError>{
+        self.registered_arrow.remove(&name.to_ascii_lowercase()).map(|_|())
+            .ok_or_else(||error("unknown Arrow registration"))
+    }
     #[cfg(feature="arrow")]
     pub fn query_arrow(&mut self,query:&str)->Result<super::arrow::RecordBatch,DatabaseError>{
         if let Some(tx)=self.active.as_mut(){
             if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
-            let result=tx.view.query_arrow(query);
+            let result=with_registered_arrow(&mut tx.view,&self.registered_arrow,|view|view.query_arrow(query));
             if result.is_err(){tx.failed=true;}
             result
         }else{
             let mut tx=self.shared.start(self.random.clone())?;
-            tx.view.query_arrow(query)
+            with_registered_arrow(&mut tx.view,&self.registered_arrow,|view|view.query_arrow(query))
         }
     }
     #[cfg(feature="arrow")]
     pub fn arrow_table(&mut self,schema:&str,table:&str)->Result<super::arrow::OwnedArrowTableReader,DatabaseError>{
         if let Some(tx)=self.active.as_mut(){
             if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
-            let result=tx.view.owned_arrow_table(schema,table);
+            let result=with_registered_arrow(&mut tx.view,&self.registered_arrow,|view|view.owned_arrow_table(schema,table));
             if result.is_err(){tx.failed=true;}
             result
         }else{
-            let tx=self.shared.start(self.random.clone())?;
-            tx.view.owned_arrow_table(schema,table)
+            let mut tx=self.shared.start(self.random.clone())?;
+            with_registered_arrow(&mut tx.view,&self.registered_arrow,|view|view.owned_arrow_table(schema,table))
         }
     }
     #[cfg(feature="arrow")]
@@ -726,7 +776,18 @@ impl SqlConnection{
                         Err(error("transaction already active"))
                     }else{
                         let write=!matches!(&other,Statement::Select(_));
-                        tx.apply_result(other,text,typed).and_then(|result|{
+                        #[cfg(feature="arrow")]
+                        let applied=if !write&&!self.registered_arrow.is_empty(){
+                            with_registered_arrow(&mut tx.view,&self.registered_arrow,|view|{
+                                if typed{
+                                    let Statement::Select(source)=other else{return Err(error("expected SELECT"));};
+                                    view.select_typed(source)
+                                }else{view.execute_statement(other).map(|result|(Vec::new(),result))}
+                            })
+                        }else{tx.apply_result(other,text,typed)};
+                        #[cfg(not(feature="arrow"))]
+                        let applied=tx.apply_result(other,text,typed);
+                        applied.and_then(|result|{
                             if write{self.shared.reserve(tx)?;}
                             Ok(result)
                         })
@@ -743,6 +804,16 @@ impl SqlConnection{
                 Statement::Commit|Statement::Rollback=>Err(error("no active transaction")),
                 other=>{
                     let write=!matches!(&other,Statement::Select(_));
+                    #[cfg(feature="arrow")]
+                    let result=if !write&&!self.registered_arrow.is_empty(){
+                        with_registered_arrow(&mut tx.view,&self.registered_arrow,|view|{
+                            if typed{
+                                let Statement::Select(source)=other else{return Err(error("expected SELECT"));};
+                                view.select_typed(source)
+                            }else{view.execute_statement(other).map(|result|(Vec::new(),result))}
+                        })?
+                    }else{tx.apply_result(other,text,typed)?};
+                    #[cfg(not(feature="arrow"))]
                     let result=tx.apply_result(other,text,typed)?;
                     if write{self.shared.reserve(&tx)?;}
                     self.shared.publish(&mut tx)?;Ok(result)
@@ -1413,6 +1484,22 @@ mod arrow_mvcc_tests{
     }
     fn reader(v:i64)->impl RecordBatchReader{
         let b=batch(v);let schema=b.schema();RecordBatchIterator::new(vec![Ok(b)],schema)
+    }
+    #[test]
+    fn arrow_registration_is_session_local_read_only_and_survives_rollback(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        assert_eq!(a.register_arrow("input",reader(7)).unwrap(),1);
+        assert!(b.execute("SELECT x FROM input").is_err());
+        assert_eq!(a.query_arrow("SELECT x FROM input").unwrap().num_rows(),1);
+        let ResultSet::Rows{rows,..}=a.execute("SELECT x FROM input").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(7)]]);
+        assert!(a.execute("INSERT INTO input VALUES (8)").is_err());
+        a.begin().unwrap();
+        assert_eq!(a.query_arrow("SELECT x FROM input").unwrap().num_rows(),1);
+        a.rollback().unwrap();
+        assert_eq!(a.arrow_table("main","input").unwrap().count(),1);
+        a.unregister_arrow("input").unwrap();
+        assert!(a.execute("SELECT x FROM input").is_err());
     }
     #[test]
     fn arrow_import_respects_snapshot_and_concurrent_appends(){
