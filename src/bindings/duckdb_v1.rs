@@ -1913,12 +1913,10 @@ impl DuckAppender{
     }
     fn load_columns(&mut self)->Result<(),String>{
         let c=connection(self.connection).map_err(|(_,s)|s)?;
-        let name=crate::sql::object_sql(&crate::sql::object_key(&self.schema,&self.table));
-        let (types,result)=c.lock().map_err(|_|"appender connection poisoned")?
-            .execute_typed(&format!("SELECT * FROM {name} LIMIT 0")).map_err(|e|format!("{e:?}"))?;
-        let ResultSet::Rows{columns,..}=result else{return Err("appender target has no columns".into());};
-        if columns.len()!=types.len()||columns.is_empty(){return Err("appender target metadata mismatch".into());}
-        self.columns=columns.into_iter().zip(types).collect();Ok(())
+        let columns=c.lock().map_err(|_|"appender connection poisoned")?
+            .native_table_description(&self.schema,&self.table).map_err(|e|format!("{e:?}"))?;
+        if columns.is_empty(){return Err("appender target metadata mismatch".into());}
+        self.columns=columns.into_iter().map(|(name,ty,_)|(name,ty)).collect();Ok(())
     }
     fn value_bytes(value:&Option<Value>)->usize{
         match value{
@@ -2152,6 +2150,170 @@ mod c_appender_tests{
             assert_eq!(duckdb_query(conn,b"SELECT COUNT(*) AS n FROM t\0".as_ptr().cast(),&mut r),0);
             assert_eq!(duckdb_value_int64(&mut r,0,0),2);
             duckdb_destroy_result(&mut r);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
+        }
+    }
+}
+
+// Pending execution owns a copy of the prepared template and bindings.
+// Execution is cooperative at the native statement boundary; a single
+// work unit currently materializes the result.
+enum PendingExecution{
+    Waiting(u64,crate::database::PreparedSql,Vec<crate::database::ParameterValue>),
+    Ready(Option<(Arc<ResultSet>,Arc<Vec<T>>)>),
+    Failed(CString),
+    Taken,
+}
+pub struct DuckPending{state:PendingExecution}
+impl DuckPending{
+    fn status(&self)->u32{
+        match &self.state{PendingExecution::Waiting(..)=>1,PendingExecution::Ready(Some(_))=>0,_=>2}
+    }
+    fn execute_task(&mut self)->u32{
+        if !matches!(&self.state,PendingExecution::Waiting(..)){return self.status();}
+        let PendingExecution::Waiting(id,template,values)=std::mem::replace(&mut self.state,PendingExecution::Taken)else{unreachable!()};
+        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->Outcome<(Arc<ResultSet>,Arc<Vec<T>>)>{
+            let conn=connection(id)?;let mut c=conn.lock().map_err(|_|poisoned())?;
+            let (types,result)=c.execute_prepared_typed(&template,&values).map_err(db_fault)?;
+            Ok((Arc::new(result),Arc::new(types)))
+        }));
+        self.state=match result{
+            Ok(Ok(v))=>PendingExecution::Ready(Some(v)),
+            Ok(Err((_,e)))=>PendingExecution::Failed(cstring(&e)),
+            Err(_)=>PendingExecution::Failed(cstring("native pending operation panicked")),
+        };
+        self.status()
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_pending_prepared(p:*mut DuckHandle,out:*mut *mut DuckPending)->u32{
+    if output(out).is_err(){return 1;}unsafe{*out=ptr::null_mut();}
+    let result=unsafe{handle_id(p,2)}.ok_or_else(invalid).and_then(prepared::pending_snapshot);
+    let state=match result{Ok((id,template,values))=>PendingExecution::Waiting(id,template,values),Err((_,e))=>PendingExecution::Failed(cstring(&e))};
+    let status=u32::from(matches!(&state,PendingExecution::Failed(_)));
+    unsafe{*out=Box::into_raw(Box::new(DuckPending{state}));}status
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_destroy_pending(p:*mut *mut DuckPending){
+    if output(p).is_err(){return;}let raw=unsafe{ptr::replace(p,ptr::null_mut())};if !raw.is_null(){drop(unsafe{Box::from_raw(raw)});}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_pending_error(p:*mut DuckPending)->*const c_char{
+    match unsafe{p.as_ref()}.map(|p|&p.state){Some(PendingExecution::Failed(e))=>e.as_ptr(),_=>ptr::null()}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_pending_execute_check_state(p:*mut DuckPending)->u32{
+    unsafe{p.as_ref()}.map_or(2,DuckPending::status)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_pending_execute_task(p:*mut DuckPending)->u32{
+    unsafe{p.as_mut()}.map_or(2,DuckPending::execute_task)
+}
+#[no_mangle]pub extern "C" fn duckdb_pending_execution_is_finished(state:u32)->bool{matches!(state,0|2)}
+#[no_mangle]pub unsafe extern "C" fn duckdb_execute_pending(p:*mut DuckPending,out:*mut DuckResult)->u32{
+    if !out.is_null()&&output(out).is_err(){return 1;}
+    if !out.is_null(){unsafe{out.write(DuckResult::default());}}
+    let Some(p)=(unsafe{p.as_mut()})else{return query_failure(out,cstring("invalid pending query"));};
+    p.execute_task();
+    match &mut p.state{
+        PendingExecution::Ready(result)=>{
+            let Some((rows,types))=result.take()else{return query_failure(out,cstring("pending result already consumed"));};
+            let names=match rows.as_ref(){ResultSet::Rows{columns,..}=>columns.iter().map(|s|cstring(s)).collect(),_=>Vec::new()};
+            publish_result(out,OwnedResult{rows:Some(rows),types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new()})
+        }
+        PendingExecution::Failed(e)=>query_failure(out,e.clone()),
+        _=>query_failure(out,cstring("pending query is not ready")),
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_bind_parameter_index(p:*mut DuckHandle,out:*mut u64,name:*const c_char)->u32{
+    if output(out).is_err(){return 1;}unsafe{*out=0;}
+    let Some(id)=(unsafe{handle_id(p,2)})else{return 1;};
+    let Ok(bytes)=(unsafe{c_input(name,MAX_SQL)})else{return 1;};
+    let Ok(name)=std::str::from_utf8(bytes)else{return 1;};
+    match prepared::parameter_index(id,name){Ok(index)=>{unsafe{*out=index as u64;}0},Err(_)=>1}
+}
+
+// Snapshot table descriptors have an independent lifetime.
+pub struct DuckTableDescription{columns:Vec<(String,T,bool)>,error:Option<CString>}
+#[no_mangle]pub unsafe extern "C" fn duckdb_table_description_create(conn:*mut DuckHandle,schema:*const c_char,table:*const c_char,out:*mut *mut DuckTableDescription)->u32{
+    unsafe{duckdb_table_description_create_ext(conn,ptr::null(),schema,table,out)}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_table_description_create_ext(conn:*mut DuckHandle,catalog:*const c_char,schema:*const c_char,table:*const c_char,out:*mut *mut DuckTableDescription)->u32{
+    if output(out).is_err(){return 1;}unsafe{*out=ptr::null_mut();}
+    let mut description=DuckTableDescription{columns:Vec::new(),error:None};
+    let result=(||->Result<Vec<(String,T,bool)>,String>{
+        let id=unsafe{handle_id(conn,1)}.ok_or("invalid connection")?;
+        let catalog=unsafe{catalog_name(catalog,Some("main"))}?;
+        if catalog!="main"&&catalog!="memory"{return Err("attached catalogs not supported".into());}
+        let schema=unsafe{catalog_name(schema,Some("main"))}?;
+        let table=unsafe{catalog_name(table,None)}?;
+        let c=connection(id).map_err(|(_,s)|s)?;
+        let c=c.lock().map_err(|_|"connection poisoned")?;
+        c.native_table_description(&schema,&table).map_err(|e|format!("{e:?}"))
+    })();
+    match result{Ok(columns)=>description.columns=columns,Err(e)=>description.error=Some(cstring(&e))}
+    let status=u32::from(description.error.is_some());
+    unsafe{*out=Box::into_raw(Box::new(description));}status
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_table_description_destroy(p:*mut *mut DuckTableDescription){
+    if output(p).is_err(){return;}let v=unsafe{ptr::replace(p,ptr::null_mut())};if !v.is_null(){drop(unsafe{Box::from_raw(v)});}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_table_description_error(p:*mut DuckTableDescription)->*const c_char{
+    unsafe{p.as_ref()}.and_then(|d|d.error.as_ref()).map_or(ptr::null(),|e|e.as_ptr())
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_table_description_get_column_count(p:*mut DuckTableDescription)->u64{
+    unsafe{p.as_ref()}.map_or(0,|d|d.columns.len() as u64)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_table_description_get_column_type(p:*mut DuckTableDescription,index:u64)->*mut DuckHandle{
+    logical_handle(unsafe{p.as_ref()}.and_then(|d|d.columns.get(usize::try_from(index).ok()?)).map(|(_,ty,_)|*ty))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_table_description_get_column_name(p:*mut DuckTableDescription,index:u64)->*mut c_char{
+    unsafe{p.as_ref()}.and_then(|d|d.columns.get(usize::try_from(index).ok()?))
+        .map_or(ptr::null_mut(),|(name,_,_)|allocated(name.as_bytes(),true).cast())
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_column_has_default(p:*mut DuckTableDescription,index:u64,out:*mut bool)->u32{
+    if output(out).is_err(){return 1;}unsafe{*out=false;}
+    let Some((_,_,has))=unsafe{p.as_ref()}.and_then(|d|d.columns.get(usize::try_from(index).ok()?))else{return 1;};
+    unsafe{*out=*has;}0
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_valid_utf8_check(s:*const c_char,len:u64)->*mut DuckErrorData{
+    let error=match usize::try_from(len){
+        Ok(0)=>None,
+        Ok(n) if !s.is_null()&&n<=isize::MAX as usize=>std::str::from_utf8(unsafe{std::slice::from_raw_parts(s.cast::<u8>(),n)}).err().map(|e|cstring(&e.to_string())),
+        _=>Some(cstring("invalid UTF-8 input buffer")),
+    };
+    Box::into_raw(Box::new(DuckErrorData{kind:if error.is_some(){17}else{0},message:error}))
+}
+
+#[cfg(test)]
+mod c_pending_catalog_tests{
+    use super::*;
+    #[test]fn pending_owns_parameter_snapshot(){
+        unsafe{
+            let(mut db,mut conn,mut stmt)=(ptr::null_mut(),ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);assert_eq!(duckdb_connect(db,&mut conn),0);
+            assert_eq!(duckdb_prepare(conn,b"SELECT $x AS v\0".as_ptr().cast(),&mut stmt),0);
+            let mut index=0;assert_eq!(duckdb_bind_parameter_index(stmt,&mut index,b"x\0".as_ptr().cast()),0);
+            assert_eq!(index,1);assert_eq!(duckdb_bind_int64(stmt,index,17),0);
+            let mut pending=ptr::null_mut();assert_eq!(duckdb_pending_prepared(stmt,&mut pending),0);
+            assert_eq!(duckdb_bind_int64(stmt,index,99),0);duckdb_destroy_prepare(&mut stmt);
+            assert_eq!(duckdb_pending_execute_check_state(pending),1);
+            assert_eq!(duckdb_pending_execute_task(pending),0);
+            let mut result=DuckResult::default();assert_eq!(duckdb_execute_pending(pending,&mut result),0);
+            assert_eq!(duckdb_value_int64(&mut result,0,0),17);
+            duckdb_destroy_result(&mut result);duckdb_destroy_pending(&mut pending);
+            duckdb_disconnect(&mut conn);duckdb_close(&mut db);
+        }
+    }
+    #[test]fn descriptor_lifetime_and_defaults(){
+        unsafe{
+            let(mut db,mut conn)=(ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);assert_eq!(duckdb_connect(db,&mut conn),0);
+            let mut result=DuckResult::default();
+            assert_eq!(duckdb_query(conn,b"CREATE TABLE t(id INTEGER DEFAULT 42, v VARCHAR)\0".as_ptr().cast(),&mut result),0);
+            duckdb_destroy_result(&mut result);
+            let mut d=ptr::null_mut();
+            assert_eq!(duckdb_table_description_create(conn,ptr::null(),b"t\0".as_ptr().cast(),&mut d),0);
+            duckdb_disconnect(&mut conn);duckdb_close(&mut db);
+            assert_eq!(duckdb_table_description_get_column_count(d),2);
+            let mut has=false;assert_eq!(duckdb_column_has_default(d,0,&mut has),0);assert!(has);
+            assert_eq!(duckdb_column_has_default(d,1,&mut has),0);assert!(!has);
+            let name=duckdb_table_description_get_column_name(d,0);assert_eq!(CStr::from_ptr(name).to_bytes(),b"id");duckdb_free(name.cast());
+            duckdb_table_description_destroy(&mut d);assert!(d.is_null());
         }
     }
 }
