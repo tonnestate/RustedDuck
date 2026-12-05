@@ -468,6 +468,15 @@ fn batch_from_rows(schema:SchemaRef,types:&[LogicalType],rows:&[Vec<Value>])->Re
     RecordBatch::try_new(schema,columns)
 }
 
+/// Export an already-executed typed row result without re-running SQL.
+/// The caller controls the unread row offset; empty results retain schema.
+pub fn result_to_arrow(types:&[LogicalType],result:&ResultSet,offset:usize)->Result<RecordBatch,DatabaseError>{
+    let ResultSet::Rows{columns,rows}=result else{return Err(error("Arrow result requires rows"));};
+    let remaining=rows.get(offset..).ok_or_else(||error("Arrow result offset out of bounds"))?;
+    let schema=arrow_schema(columns,types,&vec![true;types.len()]).map_err(arrow_error)?;
+    batch_from_rows(schema,types,remaining).map_err(arrow_error)
+}
+
 /// One native storage block per Arrow batch. Views borrow the catalog,
 /// so no SQL mutation can occur while a reader is live.
 // The only zero-copy lane admitted here is native Flat BIGINT: signed
