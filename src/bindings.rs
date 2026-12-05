@@ -43,6 +43,8 @@ mod prepared;
 mod metadata;
 mod catalog;
 mod extension;
+pub mod duckdb_v1;
+pub mod duckdb_v1_layout;
 pub use prepared::*;
 pub use metadata::*;
 pub use catalog::*;
