@@ -344,7 +344,36 @@ impl PreparedSql{
                 *budget-=1;
                 let mut locals=outer.clone();
                 for cte in &q.ctes{
-                    let schema=if cte.recursive{None}else{
+                    let schema=if cte.recursive{
+                        // The native anchor determines candidate types.
+                        // UNION ALL exposes raw candidates to the next
+                        // round; UNION and recurring.name expose finalized
+                        // payload types. Infer one schema pass, not rounds.
+                        let charge=1+cte.source.items.len()+cte.source.set_ops.len();
+                        if *budget<charge{None}else{
+                            *budget-=charge;
+                            let saved=evidence.to_vec();
+                            let inferred=(||{
+                                match crate::database::metadata_recursive_parts(cte,aliases)?{
+                                    None=>select(&cte.source,table,aliases,&locals,depth+1,budget,marker,evidence)
+                                        .and_then(|c|named_schema(c,cte.columns.as_deref())),
+                                    Some((anchor,op,term))=>{
+                                        let anchor=named_schema(select(&anchor,table,aliases,&locals,depth+1,budget,marker,evidence)?,
+                                            cte.columns.as_deref())?;
+                                        let result=crate::database::metadata_recursive_schema(cte,&anchor)?;
+                                        let mut round=locals.clone();
+                                        round.insert(cte.name.clone(),Some(if op.all{anchor.clone()}else{result.clone()}));
+                                        round.insert(super::recurring_name(&cte.name),Some(result.clone()));
+                                        let candidate=select(&term,table,aliases,&round,depth+1,budget,marker,evidence)?;
+                                        if !crate::database::metadata_recursive_compatible(&anchor,&candidate){return None;}
+                                        Some(result)
+                                    }
+                                }
+                            })();
+                            if inferred.is_none(){evidence.copy_from_slice(&saved);}
+                            inferred
+                        }
+                    }else{
                         select(&cte.source,table,aliases,&locals,depth+1,budget,marker,evidence)
                             .and_then(|c|named_schema(c,cte.columns.as_deref()))
                     };
@@ -607,12 +636,32 @@ mod tests{
         assert_eq!(infer("WITH q AS (SELECT MIN(v) AS x FROM u) SELECT x FROM q WHERE x=?"),vec![Some(T::Date)]);
         assert_eq!(infer("WITH q AS (SELECT COUNT(missing) AS x FROM t) SELECT x FROM q WHERE x=?"),vec![None]);
         assert_eq!(infer("SELECT d.id FROM (SELECT id,id FROM t) AS d WHERE d.id=?"),vec![None]);
-        assert_eq!(infer("WITH RECURSIVE t(id) AS (SELECT id FROM u UNION ALL SELECT id FROM t) SELECT id FROM t WHERE id=?"),vec![None]);
+        assert_eq!(infer("WITH RECURSIVE t(id) AS (SELECT id FROM u UNION ALL SELECT id FROM t) SELECT id FROM t WHERE id=?"),vec![Some(T::Integer)]);
         assert_eq!(infer("SELECT d.k FROM (SELECT id FROM t) AS d(k,k) WHERE d.k=?"),vec![None]);
         assert_eq!(infer("INSERT INTO t(s,id) WITH q AS (SELECT id FROM u WHERE v=?) SELECT ?,id FROM q"),
             vec![Some(T::Date),Some(T::Varchar)]);
         assert_eq!(infer("MERGE INTO t USING (SELECT id,v FROM u WHERE v=?) AS src ON t.id=src.id AND src.v=? WHEN MATCHED THEN UPDATE SET s=?"),
             vec![Some(T::Date),Some(T::Date),Some(T::Varchar)]);
+    }
+    #[test]
+    fn recursive_parameter_domains_use_anchor_and_finalized_payload_types(){
+        use LogicalType as T;
+        let table=|name:&str|match name{
+            "seed"=>Some(vec![("k".into(),T::BigInt),("v".into(),T::Integer)]),
+            "r"=>Some(vec![("k".into(),T::Varchar),("v".into(),T::Date)]),
+            _=>None,
+        };
+        let infer=|sql|PreparedSql::new(sql).unwrap().infer_parameter_types(&BTreeMap::new(),table);
+        assert_eq!(infer("WITH RECURSIVE r(k,v) AS (SELECT k,v FROM seed WHERE k=? UNION ALL SELECT k,v FROM r WHERE v<?) SELECT k FROM r WHERE k=?"),
+            vec![Some(T::BigInt),Some(T::Integer),Some(T::BigInt)]);
+        assert_eq!(infer("WITH RECURSIVE r(k,v) USING KEY(k,SUM(v)) AS (SELECT * FROM seed UNION ALL SELECT k,v FROM r WHERE v<?) SELECT v FROM r WHERE v=?"),
+            vec![Some(T::Integer),Some(T::HugeInt)]);
+        assert_eq!(infer("WITH RECURSIVE r(k,v) USING KEY(k,SUM(v)) AS (SELECT * FROM seed UNION ALL SELECT f.k,f.v FROM r f JOIN recurring.r a ON f.k=a.k WHERE a.v<?) SELECT v FROM r WHERE v=?"),
+            vec![Some(T::HugeInt),Some(T::HugeInt)]);
+        assert_eq!(infer("WITH RECURSIVE r(k,v) AS (SELECT * FROM seed UNION ALL SELECT k,CAST(v AS BIGINT) FROM r WHERE v=?) SELECT v FROM r WHERE v=?"),
+            vec![None,None]);
+        assert_eq!(infer("WITH RECURSIVE r(k,v) USING KEY(missing) AS (SELECT * FROM seed UNION SELECT * FROM r) SELECT k FROM r WHERE k=?"),vec![None]);
+        assert_eq!(infer("WITH RECURSIVE r AS (SELECT * FROM seed) SELECT v FROM r WHERE v=?"),vec![Some(T::Integer)]);
     }
     #[test]
     fn inferred_cte_domains_match_materialized_native_schema(){
