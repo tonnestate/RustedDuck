@@ -1446,4 +1446,93 @@ mod tests{
         assert!(db.query_sql("SELECT x FROM t ORDER BY x").is_err());
     }
 
+
+    #[test]
+    fn persistent_result_memo_reuses_exact_partials_after_reopen_and_sql_change(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let rows=(0..crate::query::BLOCK_ROWS*2+1).map(|i|format!("({i},{i})"))
+            .collect::<Vec<_>>().join(",");
+        let insert=format!("INSERT INTO t VALUES {rows}");
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE t(id BIGINT, x BIGINT)"),
+            UnifiedCommand::Sql(&insert)
+        ]).unwrap();
+        let sql="SELECT COUNT(x),SUM(x),MIN(x),MAX(x),AVG(x) FROM t";
+        let expected=db.read_sql().unwrap().execute(sql).unwrap();
+        let (actual,cold)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,expected);
+        assert!(cold.incremental&&cold.executed_blocks==3);
+        assert!(db.result_memo_persisted().unwrap());
+        let path=t.0.join("result.memo");let old=fs::read(&path).unwrap();
+        drop(db);
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert!(db.result_memo_persisted().unwrap());
+        let (actual,warm)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,expected);assert_eq!(warm.reused_blocks,3);assert_eq!(warm.executed_blocks,0);
+        let update=format!("UPDATE t SET x = NULL WHERE id = {}",crate::query::BLOCK_ROWS);
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql(&update)]).unwrap();
+        assert!(db.result_memo_persisted().unwrap());
+        drop(db);
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert_eq!(db.revision().unwrap(),second.revision);
+        let expected=db.read_sql().unwrap().execute(sql).unwrap();
+        let (actual,partial)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,expected);assert_eq!(partial.reused_blocks,2);assert_eq!(partial.executed_blocks,1);
+        let valid=fs::read(&path).unwrap();drop(db);
+        // Crash before sidecar rebinding: the old SQL binding is rejected.
+        fs::write(&path,&old).unwrap();
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert!(!db.result_memo_persisted().unwrap());
+        let (actual,cold)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,expected);assert_eq!(cold.reused_blocks,0);assert_eq!(cold.executed_blocks,3);
+        drop(db);
+        let mut corrupt=valid;let last=corrupt.len()-1;corrupt[last]^=1;
+        fs::write(&path,&corrupt).unwrap();
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert!(!db.result_memo_persisted().unwrap());
+        assert_eq!(db.query_incremental_sql(sql).unwrap().0,expected);
+        assert!(db.result_memo_persisted().unwrap());
+        drop(db);
+        let mut tighter=l;tighter.sql.max_result_rows=1;
+        let db=UnifiedDatabase::open(&t.0,tighter).unwrap();
+        assert!(!db.result_memo_persisted().unwrap());
+        let (actual,cold)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,expected);assert_eq!(cold.reused_blocks,0);
+    }
+
+    #[test]
+    fn persistent_result_memo_failure_is_advisory_and_rollback_preserves_file(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE t(x BIGINT)"),
+            UnifiedCommand::Sql("INSERT INTO t VALUES (1),(NULL),(3)")
+        ]).unwrap();
+        let sql="SELECT SUM(x) FROM t";
+        let expected=db.query_sql(sql).unwrap();let path=t.0.join("result.memo");
+        let before=fs::read(&path).unwrap();
+        assert!(db.execute(first.revision,&[
+            UnifiedCommand::Sql("UPDATE t SET x = 9"),
+            UnifiedCommand::CaptureSql{sql,branch:"main",expected:CommitId(0)},
+            UnifiedCommand::Sql("INSERT INTO absent VALUES (1)")
+        ]).is_err());
+        assert_eq!(fs::read(&path).unwrap(),before);
+        assert_eq!(db.query_sql(sql).unwrap(),expected);
+        assert_eq!(fs::read(&path).unwrap(),before);
+        fs::remove_file(&path).unwrap();fs::create_dir(&path).unwrap();
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql("UPDATE t SET x = 2")]).unwrap();
+        assert_eq!(db.revision().unwrap(),second.revision);
+        assert!(!db.result_memo_persisted().unwrap());
+        let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,db.read_sql().unwrap().execute(sql).unwrap());
+        assert!(stats.incremental);assert!(!db.result_memo_persisted().unwrap());
+        drop(db);
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert!(!db.result_memo_persisted().unwrap());
+        let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,db.read_sql().unwrap().execute(sql).unwrap());
+        assert_eq!(stats.reused_blocks,0);
+    }
+
 }
