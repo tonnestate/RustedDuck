@@ -1225,6 +1225,52 @@ impl VersionStore{
                     stats.hits,stats.misses,stats.evictions,stats.skipped,stats.entries,stats.bytes))?;
                 Ok(w.out)
             }
+            "materialize_graph"=>{
+                f.allow(&["op","branch","expected","graph"])?;
+                if max<512{return Err(MemoryJsonError::Limit("materialization response reservation"));}
+                if limits.max_edits<3{return Err(MemoryJsonError::Limit("materialization edits"));}
+                let l=graph_limits(limits);
+                let graph=graph_request(f.required("graph")?,input,l)?;
+                let receipt=self.materialize_graph(f.text("branch")?,f.id("expected")?,&graph,l)?;
+                let a=&receipt.artifact;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&a.at.0.to_string())?;
+                w.raw(",\"status\":")?;w.string(match receipt.status{
+                    MaterializationStatus::Computed=>"computed",
+                    MaterializationStatus::ReusedAfterEvaluation=>"reused_after_evaluation",
+                })?;
+                w.raw(",\"recipe_digest\":")?;w.hex(&a.recipe_digest)?;
+                w.raw(",\"result\":")?;w.revision(&a.result)?;
+                w.raw(",\"value_bytes\":")?;w.raw(&a.payload.len().to_string())?;
+                w.raw("}")?;Ok(w.out)
+            }
+            "lookup_materialized_graph"=>{
+                f.allow(&["op","at","graph","include_payload"])?;
+                let l=graph_limits(limits);
+                let graph=graph_request(f.required("graph")?,input,l)?;
+                let include=match f.optional("include_payload"){
+                    None=>false,
+                    Some(n) if matches!(&n.kind,Kind::Bool)=>n.raw(input)=="true",
+                    _=>return Err(MemoryJsonError::Invalid("include_payload boolean")),
+                };
+                let at=f.id("at")?;
+                let found=self.lookup_materialized_graph(at,&graph,l)?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                if let Some(a)=found{
+                    w.raw(",\"found\":true,\"assurance\":\"freshness_only\"")?;
+                    w.raw(",\"recipe_digest\":")?;w.hex(&a.recipe_digest)?;
+                    w.raw(",\"result\":")?;w.revision(&a.result)?;
+                    w.raw(",\"value_bytes\":")?;w.raw(&a.payload.len().to_string())?;
+                    if include{
+                        if a.payload.len()>limits.context.max_transfer_bytes{
+                            return Err(MemoryJsonError::Limit("materialized transfer bytes"));
+                        }
+                        w.raw(",\"content\":")?;w.payload(&a.result.digest,&a.payload)?;
+                    }
+                }else{w.raw(",\"found\":false")?;}
+                w.raw("}")?;Ok(w.out)
+            }
             "reason_graph_store"=>{
                 f.allow(&["op","branch","expected","graph","output","message"])?;
                 let l=graph_limits(limits);
@@ -1659,6 +1705,31 @@ mod cognitive_protocol_tests{
         assert!(reply.contains(r#""disposition":"root""#));
         let tight=request.replace(r#""expanded_payload_bytes":"4""#,r#""expanded_payload_bytes":"3""#);
         assert!(s.execute_memory_json(&tight,MemoryJsonLimits::default()).is_err());
+        assert_eq!(s.commit_count(),2);
+    }
+}
+
+#[cfg(test)]
+mod materialized_protocol_tests{
+    use super::*;
+    #[test]
+    fn persistent_graph_transport_reserves_ack_and_reads_without_execution(){
+        let mut s=VersionStore::new();
+        let graph=r#"{"nodes":[{"type":"integer","value":"6"},{"type":"integer","value":"7"},{"type":"apply","operation":"integer_multiply","operands":["0","1"]}],"outputs":["2"]}"#;
+        let req=format!(r#"{{"op":"materialize_graph","branch":"main","expected":"0","graph":{graph}}}"#);
+        let tight=MemoryJsonLimits{max_response_bytes:511,..MemoryJsonLimits::default()};
+        assert!(matches!(s.execute_memory_json(&req,tight),Err(MemoryJsonError::Limit(_))));
+        assert_eq!(s.commit_count(),1);
+        let limits=MemoryJsonLimits::default();
+        assert!(s.execute_memory_json(&req,limits).unwrap().contains(r#""status":"computed""#));
+        let query=format!(r#"{{"op":"lookup_materialized_graph","at":"1","graph":{graph}}}"#);
+        let before=s.graph_cache_stats().unwrap();
+        let read=s.execute_memory_json(&query,limits).unwrap();
+        assert!(read.contains(r#""assurance":"freshness_only""#));
+        assert!(!read.contains(r#""content":"#));
+        assert_eq!(s.graph_cache_stats().unwrap(),before);
+        let again=req.replace(r#""expected":"0""#,r#""expected":"1""#);
+        assert!(s.execute_memory_json(&again,limits).unwrap().contains(r#""status":"reused_after_evaluation""#));
         assert_eq!(s.commit_count(),2);
     }
 }
