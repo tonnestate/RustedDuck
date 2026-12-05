@@ -97,7 +97,10 @@ pub(super) fn metadata(d:&[u8])->R<(i16,usize,i16)>{
 }
 fn signed_text(s:&str)->R<i128>{s.parse::<i128>().map_err(|_|overflow())}
 fn unsigned_text(s:&str)->R<u128>{s.parse::<u128>().map_err(|_|overflow())}
-fn default_c(d:&[u8])->R<i16>{Ok(match metadata(d)?.0{-5=>-25,4=>-16,5=>-15,-6=>-26,-7=>-7,7=>7,8=>8,-4=>-2,_=>1})}
+fn default_c(d:&[u8])->R<i16>{Ok(match d.first().copied().ok_or_else(invalid)?{
+    0=>-25,1=>-26,2=>-15,3=>-16,4=>-28,5=>-17,6=>-18,8=>-27,
+    7=>-7,12=>7,13=>8,26=>-2,_=>1,
+})}
 fn numeric<T:Copy>(v:T)->Vec<u8>{unsafe{std::slice::from_raw_parts((&v as *const T).cast::<u8>(),std::mem::size_of::<T>()).to_vec()}}
 fn fixed_output(kind:u32,b:&[u8],ty:i16)->R<Vec<u8>>{
     let s=scalar(kind,b)?;
@@ -182,13 +185,17 @@ pub(super) unsafe fn parameter(b:Binding)->R<(u32,Vec<u8>)>{
     let ty=if b.ty==99{match b.sql{-5=>-25,4=>-16,5=>-15,-6=>-26,-7=>-7,7=>7,8=>8,_=>1}}else{b.ty};
     let result=match ty{
         1|-8=>{
+            // A positive BufferLength bounds even an SQL_NTS scan.
+            // When no indicator exists the declared buffer is treated
+            // as NUL-terminated, never scanned beyond its byte extent.
             let len=if b.indicator==0{-3}else{n};
             if len>=0&&(len as usize)>1_048_576{return Err(fault("HY001","parameter length limit"));}
-            if len>=0&&b.cap>0&&len>b.cap{return Err(fault("HY090","parameter length exceeds bound buffer"));}
-            let s=if ty==1{String::from_utf8(unsafe{input(b.data as *const u8,len,1_048_576)}?).map_err(|_|invalid())?}
+            if len>=0&&len>b.cap{return Err(fault("HY090","parameter length exceeds bound buffer"));}
+            let bound=if b.cap>0{(b.cap as usize).min(1_048_576)}else{0};
+            let s=if ty==1{String::from_utf8(unsafe{input(b.data as *const u8,len,bound)}?).map_err(|_|invalid())?}
                 else{
-                    if len>=0&&len%2!=0{return Err(fault("HY090","odd UTF-16 byte length"));}
-                    String::from_utf16(&unsafe{input(b.data as *const u16,if len== -3{-3}else{len/2},524288)}?).map_err(|_|invalid())?
+                    if b.cap%2!=0||(len>=0&&len%2!=0){return Err(fault("HY090","odd UTF-16 byte length"));}
+                    String::from_utf16(&unsafe{input(b.data as *const u16,if len== -3{-3}else{len/2},bound/2)}?).map_err(|_|invalid())?
                 };
             return from_text(s,b);
         }

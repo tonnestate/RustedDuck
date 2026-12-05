@@ -357,10 +357,11 @@ pub unsafe extern "system" fn SQLGetDiagFieldW(kind:i16,h:H,record:i16,field:i16
     if !matches!(field,4|6){return unsafe{SQLGetDiagField(kind,h,record,field,out,cap,len)};}
     let d=match diagnostic(kind,h){Ok((_,v))=>v,Err(r)=>return r};
     let Some(d)=d.filter(|_|record==1)else{return NO_DATA;};
-    let b=if field==4{d.state}else{&d.message}.encode_utf16().collect::<Vec<_>>();
+    if cap<0{return ERROR;}
+    let b=(if field==4{d.state}else{d.message.as_str()}).encode_utf16().collect::<Vec<_>>();
     unsafe{put(len,len16(b.len()*2));out_text(&b,out as *mut u16,(cap as isize)/2).unwrap_or(ERROR)}
 }
-const FUNCTIONS:&[u16]=&[4,7,8,9,11,12,13,16,18,19,20,41,43,44,45,61,63,72,1001,1003,1005,1006,1007,1010,1011,1012,1014,1016,1019,1020,1021];
+const FUNCTIONS:&[u16]=&[1,2,3,4,6,7,8,9,11,12,13,14,15,16,18,19,20,23,41,43,44,45,61,63,72,1001,1003,1005,1006,1007,1010,1011,1012,1014,1016,1019,1020,1021];
 #[no_mangle]
 pub unsafe extern "system" fn SQLGetFunctions(h:H,id:u16,out:*mut u16)->Ret{
     call(h,DBC,|_|{
@@ -428,4 +429,138 @@ mod tests{
         assert_eq!(SQLFreeHandle(DBC,conn),SUCCESS);assert_eq!(SQLFreeHandle(ENV,env),SUCCESS);
         assert_eq!(SQLFetch(st),INVALID);
     }}
+}
+
+
+// Native logical metadata, not inferred from the first non-NULL row.
+fn native_type_name(d:&[u8])->R<String>{
+    let tag=*d.first().ok_or_else(||fault("HY000","empty type descriptor"))?;
+    let name=match tag{
+        0=>"BIGINT",1=>"TINYINT",2=>"SMALLINT",3=>"INTEGER",4=>"UTINYINT",5=>"USMALLINT",6=>"UINTEGER",
+        7=>"BOOLEAN",8=>"UBIGINT",9=>"HUGEINT",10=>"UHUGEINT",11=>"VARCHAR",12=>"FLOAT",13=>"DOUBLE",
+        14=>"DECIMAL",15=>"DATE",16=>"TIME",17=>"TIMESTAMP",18=>"INTERVAL",19=>"TIMESTAMP_S",20=>"TIMESTAMP_MS",
+        21=>"TIMESTAMP_NS",22=>"TIMESTAMPTZ",23=>"TIMETZ",24=>"UUID",26=>"BLOB",27|28=>"BIGINT",
+        29|30=>"VARCHAR",31|32=>"BOOLEAN",33|34=>"FLOAT",35|36=>"DOUBLE",37|38=>"DECIMAL",39=>"BITSTRING",
+        40=>"MAP",41|42=>"UBIGINT",43=>"NESTED",_=>return Err(fault("HY000","unknown native type")),
+    };
+    let mut name=name.to_owned();
+    if matches!(tag,14|37|38){
+        if d.len()<3{return Err(fault("HY000","invalid decimal type descriptor"));}
+        name.push_str(&format!("({},{})",d[1],d[2]));
+    }
+    if matches!(tag,27|29|31|33|35|37|41){name.push_str("[]");}
+    if matches!(tag,28|30|32|34|36|38|42){
+        let at=if tag==38{3}else{1};
+        let n=u32::from_le_bytes(d.get(at..at+4).ok_or_else(||fault("HY000","invalid array descriptor"))?.try_into().map_err(|_|fault("HY000","invalid array descriptor"))?);
+        name.push_str(&format!("[{n}]"));
+    }
+    Ok(name)
+}
+enum Attribute{Text(String),Number(isize)}
+fn column_attribute(s:&mut State,col:u16,field:u16)->R<Attribute>{
+    use Attribute::*;
+    let r=stmt(s)?.rows()?;
+    if field==0||field==1001{return Ok(Number(r.columns as isize));}
+    let d=wire::desc(r,col)?;
+    let (ty,size,scale)=wire::metadata(&d)?;
+    Ok(match field{
+        1|18|1011=>Text(String::from_utf8(variable(|p,n,out|unsafe{rd_column_name(r.id,col as usize-1,p,n,out)})?)
+            .map_err(|_|fault("HY000","invalid UTF-8 column name"))?),
+        2|1002=>Number(ty as isize),
+        3|4|6|1003|1005=>Number(size as isize),
+        5|1006=>Number(scale as isize),
+        7|1008=>Number(2),
+        8=>Number(isize::from(matches!(d[0],4|5|6|8|10))),
+        9|10|11|13=>Number(0),
+        12=>Number(isize::from(d[0]==11)),
+        14=>Text(native_type_name(&d)?),
+        // Origin metadata is not available in the core binder.
+        15|16|17|22|23=>Text(String::new()),
+        1013=>Number(match d[0]{1|4|7=>1,2|5=>2,3|6|12|15=>4,0|8|13|16|17|19|20|21|22|23=>8,9|10|24=>16,_=>0}),
+        _=>return Err(unsupported("column attribute")),
+    })
+}
+unsafe fn col_attr(h:H,col:u16,field:u16,out:H,cap:i16,len:*mut i16,num:*mut isize,w:bool)->Ret{
+    call(h,STMT,|s|match column_attribute(s,col,field)?{
+        Attribute::Number(n)=>{unsafe{put(num,n);put(len,0);}Ok(SUCCESS)},
+        Attribute::Text(t)=>{
+            if cap<0{return Err(fault("HY090","negative attribute buffer"));}
+            if w{let b=t.encode_utf16().collect::<Vec<_>>();unsafe{put(len,len16(b.len()*2));out_text(&b,out.cast::<u16>(),cap as isize/2)}}
+            else{unsafe{put(len,len16(t.len()));out_text(t.as_bytes(),out.cast::<u8>(),cap as isize)}}
+        }
+    })
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLColAttribute(h:H,col:u16,field:u16,out:H,cap:i16,len:*mut i16,num:*mut isize)->Ret{
+    unsafe{col_attr(h,col,field,out,cap,len,num,false)}
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLColAttributeW(h:H,col:u16,field:u16,out:H,cap:i16,len:*mut i16,num:*mut isize)->Ret{
+    unsafe{col_attr(h,col,field,out,cap,len,num,true)}
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLColAttributeA(h:H,col:i16,field:i16,out:H,cap:i16,len:*mut i16,num:*mut isize)->Ret{
+    unsafe{col_attr(h,col as u16,field as u16,out,cap,len,num,false)}
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLColAttributes(h:H,col:u16,field:u16,out:H,cap:i16,len:*mut i16,num:*mut isize)->Ret{
+    unsafe{SQLColAttribute(h,col,field,out,cap,len,num)}
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLColAttributesW(h:H,col:u16,field:u16,out:H,cap:i16,len:*mut i16,num:*mut isize)->Ret{
+    unsafe{SQLColAttributeW(h,col,field,out,cap,len,num)}
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLColAttributesA(h:H,col:u16,field:u16,out:H,cap:i16,len:*mut i16,num:*mut isize)->Ret{
+    unsafe{SQLColAttribute(h,col,field,out,cap,len,num)}
+}
+
+// Driver managers can look up the explicit ANSI names or unadorned
+// symbols. Each alias forwards to the identical implementation.
+#[no_mangle]
+pub unsafe extern "system" fn SQLDriverConnectA(h:H,w:H,p:*const u8,n:i16,out:*mut u8,cap:i16,len:*mut i16,m:u16)->Ret{unsafe{SQLDriverConnect(h,w,p,n,out,cap,len,m)}}
+#[no_mangle]
+pub unsafe extern "system" fn SQLConnectA(h:H,p:*const u8,n:i16,u:*const u8,un:i16,pwd:*const u8,pn:i16)->Ret{unsafe{SQLConnect(h,p,n,u,un,pwd,pn)}}
+#[no_mangle]
+pub unsafe extern "system" fn SQLExecDirectA(h:H,p:*const u8,n:i32)->Ret{unsafe{SQLExecDirect(h,p,n)}}
+#[no_mangle]
+pub unsafe extern "system" fn SQLPrepareA(h:H,p:*const u8,n:i32)->Ret{unsafe{SQLPrepare(h,p,n)}}
+#[no_mangle]
+pub unsafe extern "system" fn SQLDescribeColA(h:H,col:u16,name:*mut u8,cap:i16,len:*mut i16,ty:*mut i16,size:*mut usize,scale:*mut i16,nullable:*mut i16)->Ret{
+    unsafe{SQLDescribeCol(h,col,name,cap,len,ty,size,scale,nullable)}
+}
+#[no_mangle]
+pub extern "system" fn SQLSetConnectAttrA(h:H,a:i32,v:H,n:i32)->Ret{SQLSetConnectAttr(h,a,v,n)}
+#[no_mangle]
+pub unsafe extern "system" fn SQLGetConnectAttrA(h:H,a:i32,v:H,n:i32,l:*mut i32)->Ret{unsafe{SQLGetConnectAttr(h,a,v,n,l)}}
+#[no_mangle]
+pub unsafe extern "system" fn SQLGetInfoA(h:H,a:u16,out:H,cap:i16,len:*mut i16)->Ret{unsafe{SQLGetInfo(h,a,out,cap,len)}}
+#[no_mangle]
+pub unsafe extern "system" fn SQLGetDiagRecA(kind:i16,h:H,r:i16,s:*mut u8,e:*mut i32,m:*mut u8,cap:i16,len:*mut i16)->Ret{
+    unsafe{SQLGetDiagRec(kind,h,r,s,e,m,cap,len)}
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLGetDiagFieldA(kind:i16,h:H,r:i16,f:i16,out:H,cap:i16,len:*mut i16)->Ret{
+    unsafe{SQLGetDiagField(kind,h,r,f,out,cap,len)}
+}
+#[no_mangle]
+pub unsafe extern "system" fn SQLGetStmtAttrA(h:H,a:i32,v:H,n:i32,l:*mut i32)->Ret{unsafe{SQLGetStmtAttr(h,a,v,n,l)}}
+#[no_mangle]
+pub extern "system" fn SQLSetStmtAttrA(h:H,a:i32,v:H,n:i32)->Ret{SQLSetStmtAttr(h,a,v,n)}
+
+// Legacy handle aliases used by some ODBC driver managers. These do
+// not claim full ODBC 2 semantics or descriptor compatibility.
+#[no_mangle]
+pub unsafe extern "system" fn SQLAllocEnv(out:*mut H)->Ret{unsafe{SQLAllocHandle(ENV,std::ptr::null_mut(),out)}}
+#[no_mangle]
+pub unsafe extern "system" fn SQLAllocConnect(h:H,out:*mut H)->Ret{unsafe{SQLAllocHandle(DBC,h,out)}}
+#[no_mangle]
+pub unsafe extern "system" fn SQLAllocStmt(h:H,out:*mut H)->Ret{unsafe{SQLAllocHandle(STMT,h,out)}}
+#[no_mangle]
+pub extern "system" fn SQLFreeEnv(h:H)->Ret{SQLFreeHandle(ENV,h)}
+#[no_mangle]
+pub extern "system" fn SQLFreeConnect(h:H)->Ret{SQLFreeHandle(DBC,h)}
+#[no_mangle]
+pub extern "system" fn SQLTransact(env:H,dbc:H,completion:u16)->Ret{
+    if !dbc.is_null(){SQLEndTran(DBC,dbc,completion as i16)}else{SQLEndTran(ENV,env,completion as i16)}
 }

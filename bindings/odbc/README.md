@@ -56,8 +56,8 @@ Current explicit limits: 4096 driver handles; one row per fetch;
 no rowsets, parameter arrays, data-at-execution, output parameters,
 SQL_C_NUMERIC/date/time struct conversions, cancellation, scrollable
 or updatable cursors, descriptor handles, SQLColumns/SQLTables/
-SQLGetTypeInfo catalog APIs, complete SQLGetInfo, SQLColAttribute,
-ODBC 2 legacy aliases, Windows registration or driver packaging.
+SQLGetTypeInfo catalog APIs, complete SQLGetInfo, full ODBC 2 compatibility, Windows registration
+or driver packaging.
 Only one final result per SQL batch is exposed. SQLPrepare metadata
 is available after execution, not before. SQLDescribeCol reports
 unknown nullability and no guessed VARCHAR maximum. Unsupported
@@ -69,3 +69,25 @@ Rust test fixtures cover connection strings, exact conversion and
 handle/prepare/execute/fetch/truncation lifecycle. They have not been
 compiled or executed. Driver-manager interoperability and binary
 loading must still be verified; no built library is included.
+
+
+The driver also exports the standard ANSI A aliases, basic ODBC 2
+handle lifecycle aliases, and SQLColAttribute/SQLColAttributes
+(including W variants) for declared column type names, numeric
+metadata, labels and conservative origin information.
+String parameter scans are bounded by the application's declared
+BufferLength, including SQL_NTS. A positive buffer extent is
+required for nonempty character inputs.
+
+## Driver-manager integration fixture (Unix)
+
+After compiling the library and registering it in unixODBC, run:
+
+    cargo run --release --example driver_manager_smoke
+
+The example uses the installed driver manager (libodbc) rather than
+calling driver exports directly. It tests loading, prepare/bind,
+typed execution, fetch, diagnostics, and handle closure. Supply an
+optional connection string as the first argument. It assumes an empty
+database, uses no external network, and is not executed automatically.
+Development verification of this fixture is still pending.

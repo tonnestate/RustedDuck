@@ -39,7 +39,6 @@ fn variable(mut f:impl FnMut(*mut u8,usize,*mut usize)->i32)->R<Vec<u8>>{
     if n!=b.len(){return Err(fault("HY000","immutable result changed length"));}
     Ok(b)
 }
-#[derive(Clone)]
 struct Owner(u64);
 impl Drop for Owner{fn drop(&mut self){let _=rd_database_close(self.0);}}
 static OWNERS:OnceLock<Mutex<BTreeMap<PathBuf,Weak<Owner>>>>=OnceLock::new();
@@ -105,7 +104,7 @@ impl Statement{
     }
     fn prepare(&mut self,sql:&str)->R<()>{
         self.result=None;self.clear_prepared();
-        let p=self.with_conn(|c|handle(|out|unsafe{rd_prepare(c.id().unwrap_or(0),sql.as_ptr(),sql.len(),out)}))?;
+        let p=self.with_conn(|c|{let h=c.id()?;handle(|out|unsafe{rd_prepare(h,sql.as_ptr(),sql.len(),out)})})?;
         self.prepared=Some(p);Ok(())
     }
     fn direct(&mut self,sql:&str)->R<()>{
