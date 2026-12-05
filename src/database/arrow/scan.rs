@@ -123,7 +123,9 @@ impl Iterator for PushdownReader{
                 let end=mask.iter().rposition(|&v|v).expect("first true")+1;
                 if mask[first..end].iter().all(|&v|v){return Ok(batch.slice(first,end-first));}
             }else{return Ok(batch.slice(0,0));}
-            arrow_select::filter::filter_record_batch(&batch,&BooleanArray::from(mask))
+            // A sparse codec without an Arrow filter kernel can still
+            // use the authoritative native residual over every row.
+            Ok(arrow_select::filter::filter_record_batch(&batch,&BooleanArray::from(mask)).unwrap_or(batch))
         });
         if result.is_err(){self.failed=true;}
         Some(result)
@@ -209,7 +211,7 @@ fn has_subquery(c:&Condition)->bool{
 pub struct ArrowSqlScan{
     reader:Option<Box<dyn RecordBatchReader+Send>>,
     input:SchemaRef,output:SchemaRef,types:Vec<T>,columns:Vec<String>,
-    query:Select,table:String,limits:Limits,
+    query:Select,table:String,limits:Limits,output_indices:Vec<usize>,
     pending:Option<RecordBatch>,at:usize,skip:usize,remaining:Option<usize>,
     batches:usize,failed:bool,
 }
@@ -218,11 +220,11 @@ impl ArrowSqlScan{
         ->Result<Option<Self>,DatabaseError>{
         if relation_name(q)!=Some(table)||q.filter.as_ref().is_some_and(has_subquery){return Ok(None);}
         let alias=&q.relations[0].alias;
-        let mut needed=BTreeSet::new();
+        let mut needed=BTreeSet::new();let mut outputs=Vec::new();
         for item in &q.items{
             match item{
-                Item::Star=>needed.extend(0..schema.fields().len()),
-                Item::Column(n)=>{needed.insert(bind_name(n,schema.as_ref(),alias)?);}
+                Item::Star=>{needed.extend(0..schema.fields().len());outputs.extend(0..schema.fields().len());}
+                Item::Column(n)=>{let i=bind_name(n,schema.as_ref(),alias)?;needed.insert(i);outputs.push(i);}
                 _=>return Ok(None),
             }
         }
@@ -230,6 +232,7 @@ impl ArrowSqlScan{
         if needed.is_empty(){return Ok(None);}
         let request=ArrowScanRequest{projection:needed.into_iter().collect(),predicate};
         let input=project_schema(schema.as_ref(),&request.projection);
+        let output_indices=outputs.into_iter().map(|i|request.projection.binary_search(&i).expect("projected output")).collect::<Vec<_>>();
         let mut query=q.clone();query.limit=None;query.offset=0;
         // Bind before opening the source, including empty and LIMIT 0
         // queries. The native binder controls all result names and types.
@@ -238,16 +241,17 @@ impl ArrowSqlScan{
         let (types,result)=db.select_typed(query.clone())?;
         let ResultSet::Rows{columns,..}=result else{return Err(error("Arrow scan requires rows"));};
         let output=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
+        if output_indices.len()!=types.len(){return Ok(None);}
         let reader=if q.limit==Some(0){None}else{
             if source.schema().as_ref()!=schema.as_ref(){return Err(error("Arrow scan source schema changed"));}
             let reader=source.scan(&request).map_err(arrow_error)?;
             if reader.schema().as_ref()!=input.as_ref(){return Err(error("Arrow scan projection schema mismatch"));}
             Some(reader)
         };
-        Ok(Some(Self{reader,input,output,types,columns,query,table:table.into(),limits,pending:None,at:0,
+        Ok(Some(Self{reader,input,output,types,columns,query,table:table.into(),limits,output_indices,pending:None,at:0,
             skip:q.offset,remaining:q.limit,batches:0,failed:false}))
     }
-    fn next_rows_inner(&mut self)->Result<Option<Vec<Vec<Value>>>,DatabaseError>{
+    fn next_rows_inner(&mut self,export:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         loop{
             if self.remaining==Some(0){self.reader=None;self.pending=None;return Ok(None);}
             if self.pending.as_ref().map_or(true,|b|self.at==b.num_rows()){
@@ -269,20 +273,41 @@ impl ArrowSqlScan{
             let len=chunk.min(batch.num_rows()-self.at);
             let block=batch.slice(self.at,len);self.at+=len;
             let mut db=Database::new(self.limits);
-            db.import_arrow("main",&self.table,RecordBatchIterator::new(vec![Ok(block)],self.input.clone()),ImportMode::Create)?;
+            db.import_arrow("main",&self.table,RecordBatchIterator::new(vec![Ok(block.clone())],self.input.clone()),ImportMode::Create)?;
             let (types,result)=db.select_typed(self.query.clone())?;
             let ResultSet::Rows{columns,mut rows}=result else{return Err(error("Arrow scan requires rows"));};
             if types!=self.types||columns!=self.columns{return Err(error("Arrow scan result schema changed"));}
+            let all=rows.len()==block.num_rows();
             let skip=self.skip.min(rows.len());self.skip-=skip;
             if skip!=0{rows.drain(..skip);}
             if let Some(left)=self.remaining.as_mut(){rows.truncate(*left);*left-=rows.len();}
             if rows.is_empty(){continue;}
-            return Ok(Some(rows));
+            // The residual proved that every row survives. Reuse
+            // original Arrow buffers for a contiguous output slice when
+            // native logical normalization leaves physical values intact.
+            let shared=if export&&all{self.shared_output(&block,skip,rows.len())}else{None};
+            return Ok(Some((rows,shared)));
         }
+    }
+    fn shared_output(&self,block:&RecordBatch,start:usize,len:usize)->Option<RecordBatch>{
+        let mut arrays=Vec::with_capacity(self.types.len());
+        for (i,&j) in self.output_indices.iter().enumerate(){
+            let a=block.column(j);
+            if a.data_type()!=self.output.field(i).data_type(){return None;}
+            // Nested and special codecs can normalize payloads. Share
+            // only the exact scalar domains whose logical values are
+            // known to match the producer after native validation.
+            if !matches!(self.types[i],T::TinyInt|T::SmallInt|T::Integer|T::BigInt|T::UTinyInt|T::USmallInt|T::UInteger|T::UBigInt|
+                T::Boolean|T::Date|T::Time|T::Timestamp|T::TimestampS|T::TimestampMs|T::TimestampNs|T::TimestampTz|T::Varchar|T::Blob|T::Decimal(_)){
+                return None;
+            }
+            arrays.push(a.slice(start,len));
+        }
+        RecordBatch::try_new(self.output.clone(),arrays).ok()
     }
     pub(in crate::database) fn collect_sql(mut self)->Result<(Vec<T>,ResultSet),DatabaseError>{
         let mut rows=Vec::new();
-        while let Some(batch)=self.next_rows_inner()?{
+        while let Some((batch,_))=self.next_rows_inner(false)?{
             if rows.len().saturating_add(batch.len())>self.limits.max_result_rows{return Err(error("result row limit"));}
             rows.extend(batch);
         }
@@ -293,8 +318,9 @@ impl Iterator for ArrowSqlScan{
     type Item=Result<RecordBatch,ArrowError>;
     fn next(&mut self)->Option<Self::Item>{
         if self.failed{return None;}
-        let result=match self.next_rows_inner(){
-            Ok(Some(rows))=>batch_from_rows(self.output.clone(),&self.types,&rows),
+        let result=match self.next_rows_inner(true){
+            Ok(Some((_,Some(batch))))=>Ok(batch),
+            Ok(Some((rows,None)))=>batch_from_rows(self.output.clone(),&self.types,&rows),
             Ok(None)=>return None,Err(e)=>Err(db_error(e)),
         };
         if result.is_err(){self.failed=true;self.reader=None;self.pending=None;}
