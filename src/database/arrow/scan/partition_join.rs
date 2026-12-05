@@ -388,3 +388,42 @@ impl PartitionJoinPlan{
         }
     }
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn replay_tiles_match_native_for_range_disjunction_null_safe_and_outer_joins(){
+        let types=[vec![T::BigInt,T::BigInt],vec![T::BigInt,T::BigInt]];
+        let schemas=[arrow_schema(&["k".into(),"x".into()],&types[0],&[true,true]).unwrap(),
+            arrow_schema(&["k".into(),"y".into()],&types[1],&[true,true]).unwrap()];
+        let row=|k:Option<i128>,v:i128|vec![k.map_or(Value::Null,Value::Integer),Value::Integer(v)];
+        let left=vec![row(Some(1),10),row(Some(1),20),row(None,30),row(Some(3),40),row(Some(5),50)];
+        let right=vec![row(Some(1),5),row(None,6),row(Some(1),7),row(Some(2),8),row(Some(7),9)];
+        let limits=Limits::default();
+        for (text,exists) in [
+            ("SELECT a.x,b.y FROM rd_arrow_join_left a JOIN rd_arrow_join_right b ON a.k<b.k",false),
+            ("SELECT a.x,b.y FROM rd_arrow_join_left a LEFT JOIN rd_arrow_join_right b ON a.k=b.k AND a.x>b.y",false),
+            ("SELECT a.x,b.y FROM rd_arrow_join_left a RIGHT JOIN rd_arrow_join_right b ON a.k=b.k OR a.k<b.k",false),
+            ("SELECT a.x,b.y FROM rd_arrow_join_left a FULL JOIN rd_arrow_join_right b ON a.k IS NOT DISTINCT FROM b.k WHERE a.x IS NULL OR b.y IS NULL",false),
+            ("SELECT a.x FROM rd_arrow_join_left a SEMI JOIN rd_arrow_join_right b ON a.k<b.k",true),
+            ("SELECT a.x FROM rd_arrow_join_left a ANTI JOIN rd_arrow_join_right b ON a.k=b.k OR a.k>b.k",true),
+        ]{
+            let sql::Statement::Select(q)=sql::parse_with_types(text,&std::collections::BTreeMap::new()).unwrap()else{panic!("select");};
+            let columns=if exists{vec!["x".into()]}else{vec!["x".into(),"y".into()]};
+            let output_types=vec![T::BigInt;columns.len()];
+            let kernel=Kernel{schemas:&schemas,types:&types,query:&q,columns:&columns,output_types:&output_types,limits};
+            let mut expected=kernel.run(q.clone(),&left,&right).unwrap();
+            let mut l=spill::TileStore::new(schemas[0].clone(),types[0].clone(),2);
+            let mut r=spill::TileStore::new(schemas[1].clone(),types[1].clone(),2);
+            for row in &left{l.push(row.clone()).unwrap();}for row in &right{r.push(row.clone()).unwrap();}
+            assert!(l.tiles()>1&&r.tiles()>1);
+            let mut bucket=HeavyBucket::new(l,r);let mut got=Vec::new();
+            while let Some(rows)=bucket.next(&kernel).unwrap(){got.extend(rows);}
+            let keys=(0..columns.len()).map(|i|(i,false,true)).collect::<Vec<_>>();
+            expected.sort_unstable_by(|a,b|crate::database::compare_rows(a,b,&keys));
+            got.sort_unstable_by(|a,b|crate::database::compare_rows(a,b,&keys));
+            assert_eq!(got,expected,"{text}");
+        }
+    }
+}
