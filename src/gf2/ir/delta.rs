@@ -572,18 +572,25 @@ impl DeltaPlan{
         self.apply_mode(edits,budget,true)
     }
 
-    fn evaluate_dirty(&self,i:usize,changes:&[Edge],journal:&mut impl StateJournal,
-        m:&mut Meter)->Result<bool,Gf2Error>
+    fn dirty_state(&self,i:usize,changes:&[Edge],journal:&impl StateJournal,
+        m:&mut Meter)->Result<State,Gf2Error>
     {
         m.node()?;
         m.edges(changes.len())?;
         let old=self.slots[i].state;
-        let next=match &self.slots[i].op{
-            Op::Sum(_)=>self.sum_delta(old.value,changes,journal,m)?,
+        match &self.slots[i].op{
+            Op::Sum(_)=>self.sum_delta(old.value,changes,journal,m),
             Op::Product(edges)=>self.product_delta(old.product.ok_or(Gf2Error::NonIntegral)?,
-                edges,changes,journal,m)?,
-            _=>return Err(Gf2Error::NonIntegral),
-        };
+                edges,changes,journal,m),
+            _=>Err(Gf2Error::NonIntegral),
+        }
+    }
+
+    fn evaluate_dirty(&self,i:usize,changes:&[Edge],journal:&mut impl StateJournal,
+        m:&mut Meter)->Result<bool,Gf2Error>
+    {
+        let old=self.slots[i].state;
+        let next=self.dirty_state(i,changes,journal,m)?;
         // Preserve hidden product metadata even at a visible cutoff.
         if next!=old{journal.put(i,next)?;}
         if next.value!=old.value{
@@ -682,6 +689,263 @@ impl DeltaPlan{
             }
         }
         Ok((m.stats,inline_steps))
+    }
+}
+
+
+/// Opt-in frontier scheduling for a coupled arithmetic DAG. Logical
+/// payload limits exclude allocator overhead, the immutable graph and
+/// thread stacks. The scheduler's states allowance counts parallel
+/// operator visits cumulatively across all waves of one transaction.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct FrontierPolicy{
+    pub execution:crate::gf2::parallel::ParallelBudget,
+    pub minimum_jobs:usize,
+    pub minimum_estimated_work:u128,
+    pub max_parallel_rounds:usize,
+    /// Limit both the extracted ready batch and returned worker states.
+    pub max_frontier_jobs:usize,
+    /// Number of pending grouped-edge notifications.
+    pub max_pending_edges:usize,
+    /// Number of replacement states retained until final commit.
+    pub max_journal_entries:usize,
+}
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct FrontierStats{
+    pub update:UpdateStats,
+    pub parallel_rounds:usize,
+    pub serial_rounds:usize,
+    pub parallel_nodes:usize,
+    pub peak_workers:usize,
+    pub peak_scratch_words:usize,
+    pub peak_frontier_jobs:usize,
+    pub peak_pending_edges:usize,
+    pub peak_journal_entries:usize,
+}
+
+type FrontierQueue=BTreeMap<(usize,usize),Vec<Edge>>;
+
+/// A prepared level schedule owns its exact original DeltaPlan.
+/// No polynomial rewrite or approximate dependency analysis occurs.
+/// Levels are computed once; each changed batch traverses only
+/// notifications caused by changed values. Every edge goes from a
+/// strictly lower level to a higher level. This remains true even
+/// when original topological IDs interleave independent branches.
+pub struct FrontierDeltaPlan{
+    plan:DeltaPlan,
+    levels:Vec<usize>,
+    level_count:usize,
+}
+
+fn frontier_merge(m:&mut Meter,s:UpdateStats)->Result<(),Gf2Error>{
+    // Only the coordinator writes the transaction meter. Each worker
+    // has a separately reserved local allowance.
+    macro_rules! merge{
+        ($($field:ident),*)=>{$(
+            m.stats.$field=m.stats.$field.checked_add(s.$field)
+                .ok_or(Gf2Error::StateBudget)?;
+        )*};
+    }
+    merge!(changed_inputs,visited_nodes,changed_nodes,cutoff_nodes,edges,arithmetic,
+        delta_products,rebuilt_products);
+    if m.stats.visited_nodes>m.budget.nodes||m.stats.edges>m.budget.edges
+        ||m.stats.arithmetic>m.budget.arithmetic{return Err(Gf2Error::StateBudget);}
+    Ok(())
+}
+
+impl DeltaPlan{
+    /// Consume the original plan and prepare its reusable schedule.
+    /// No state is recomputed. The caller should keep the original
+    /// plan if it cannot afford the supplied preparation allowance.
+    pub fn into_frontier(self,budget:PlanBudget)->Result<FrontierDeltaPlan,Gf2Error>{
+        if self.node_count()>budget.nodes||self.edge_count()>budget.edges{
+            return Err(Gf2Error::StateBudget);
+        }
+        let mut levels:Vec<usize>=Vec::with_capacity(self.node_count());
+        let mut level_count=0usize;
+        for (i,s) in self.slots.iter().enumerate(){
+            let mut level=0usize;
+            if let Op::Sum(c)|Op::Product(c)=&s.op{
+                for e in c{
+                    if e.slot>=i||e.multiplicity==0{return Err(Gf2Error::NonIntegral);}
+                    let next=levels[e.slot].checked_add(1).ok_or(Gf2Error::StateBudget)?;
+                    level=level.max(next);
+                }
+            }
+            level_count=level_count.max(level.checked_add(1).ok_or(Gf2Error::StateBudget)?);
+            levels.push(level);
+        }
+        Ok(FrontierDeltaPlan{plan:self,levels,level_count})
+    }
+}
+
+impl FrontierDeltaPlan{
+    pub fn plan(&self)->&DeltaPlan{&self.plan}
+    pub fn into_inner(self)->DeltaPlan{self.plan}
+    pub fn level_count(&self)->usize{self.level_count}
+    pub fn value(&self,id:NodeId)->Option<u128>{self.plan.value(id)}
+
+    fn notify(&self,i:usize,dirty:&mut FrontierQueue,pending:&mut usize,
+        m:&mut Meter,stats:&mut FrontierStats,policy:FrontierPolicy)->Result<(),Gf2Error>
+    {
+        let parents=&self.plan.slots[i].parents;
+        let n=pending.checked_add(parents.len()).ok_or(Gf2Error::StateBudget)?;
+        if n>policy.max_pending_edges{return Err(Gf2Error::StateBudget);}
+        m.edges(parents.len())?;
+        for p in parents{
+            if self.levels[p.slot]<=self.levels[i]{return Err(Gf2Error::NonIntegral);}
+            dirty.entry((self.levels[p.slot],p.slot)).or_default()
+                .push(Edge{slot:i,multiplicity:p.multiplicity});
+        }
+        *pending=n;
+        stats.peak_pending_edges=stats.peak_pending_edges.max(n);
+        Ok(())
+    }
+
+    fn record(journal:&mut BTreeMap<usize,State>,i:usize,state:State,
+        stats:&mut FrontierStats,policy:FrontierPolicy)->Result<(),Gf2Error>
+    {
+        if !journal.contains_key(&i)&&journal.len()>=policy.max_journal_entries{
+            return Err(Gf2Error::StateBudget);
+        }
+        journal.insert(i,state);
+        stats.peak_journal_entries=stats.peak_journal_entries.max(journal.len());
+        Ok(())
+    }
+
+    /// The arithmetic transfer itself allocates no graph-sized scratch.
+    /// Reserve a conservative fixed logical payload for its local
+    /// state/meter and returned scalar. Input journals and ready-edge
+    /// vectors are shared read-only and capped separately.
+    fn admit(&self,ready:&[(usize,Vec<Edge>)],m:&Meter,stats:&FrontierStats,
+        policy:FrontierPolicy)->Option<(Vec<crate::gf2::parallel::Job>,Vec<UpdateBudget>)>
+    {
+        use crate::gf2::parallel::Job;
+        if policy.execution.workers<2||ready.len()<policy.minimum_jobs.max(2)
+            ||stats.parallel_rounds>=policy.max_parallel_rounds
+            ||ready.len()>policy.execution.states.saturating_sub(stats.parallel_nodes)
+            ||ready.len()>m.budget.nodes.saturating_sub(m.stats.visited_nodes){
+            return None;
+        }
+        let scratch=std::mem::size_of::<(State,Meter,UpdateStats,Edge)>()
+            .checked_add(7)?/8;
+        if scratch>policy.execution.scratch_words{return None;}
+        let mut jobs=Vec::with_capacity(ready.len());
+        let mut bounds=Vec::with_capacity(ready.len());
+        let mut edges=0usize;
+        let mut arithmetic=0usize;
+        for (i,changes) in ready{
+            let s=&self.plan.slots[*i];
+            let (work,local_edges)=match &s.op{
+                Op::Sum(_)=>(changes.len().checked_mul(3)?,changes.len()),
+                // Incoming changes, optional planning scans and one
+                // rebuild total at most four full incoming edge scans.
+                // Old/new powers and a recovery rebuild are bounded
+                // by three binary powers per grouped operand.
+                Op::Product(c)=>(c.len().checked_mul(6*usize::BITS as usize+16)?,
+                    c.len().checked_mul(4)?),
+                _=>return None,
+            };
+            edges=edges.checked_add(local_edges)?.checked_add(s.parents.len())?;
+            arithmetic=arithmetic.checked_add(work)?;
+            if edges>m.budget.edges.saturating_sub(m.stats.edges)
+                ||arithmetic>m.budget.arithmetic.saturating_sub(m.stats.arithmetic){
+                return None;
+            }
+            bounds.push(UpdateBudget{nodes:1,edges:local_edges,arithmetic:work});
+            jobs.push(Job{states:1,scratch_words:scratch,estimated_cost:work as u128});
+        }
+        if (arithmetic as u128)<policy.minimum_estimated_work{return None;}
+        Some((jobs,bounds))
+    }
+
+    /// Apply one atomic batch. Every wave reads the preceding journal
+    /// immutably, so all same-level operators can execute independently.
+    /// A wave is split into bounded chunks; new notifications always
+    /// target a higher level and cannot overtake remaining ready nodes.
+    /// Resource declines select serial execution before spawning.
+    /// Worker errors or budget exhaustion publish no states at all.
+    /// Arithmetic order across independent branches may differ from
+    /// the original ID-ordered executor, including budget exhaustion.
+    pub fn apply(&mut self,edits:&[(NodeId,u128)],budget:UpdateBudget,
+        policy:FrontierPolicy)->Result<FrontierStats,Gf2Error>
+    {
+        if policy.max_frontier_jobs==0{return Err(Gf2Error::InvalidShape);}
+        if edits.len()>budget.nodes{return Err(Gf2Error::StateBudget);}
+        let mut m=Meter{budget,stats:UpdateStats::default()};
+        let mut stats=FrontierStats::default();
+        let mut journal=BTreeMap::<usize,State>::new();
+        let mut dirty=FrontierQueue::new();
+        let mut pending=0usize;
+        let mut seen=BTreeSet::new();
+        for &(id,value) in edits{
+            let i=*self.plan.index.get(&id).ok_or(Gf2Error::InvalidShape)?;
+            if !matches!(&self.plan.slots[i].op,Op::Input)||!seen.insert(i){
+                return Err(Gf2Error::InvalidShape);
+            }
+            m.node()?;
+            if self.plan.slots[i].state.value==value{continue;}
+            Self::record(&mut journal,i,State::scalar(value),&mut stats,policy)?;
+            m.stats.changed_inputs+=1;
+            m.stats.changed_nodes+=1;
+            self.notify(i,&mut dirty,&mut pending,&mut m,&mut stats,policy)?;
+        }
+        while let Some((&(level,_),_))=dirty.first_key_value(){
+            let mut ready=Vec::new();
+            while ready.len()<policy.max_frontier_jobs
+                &&dirty.first_key_value().is_some_and(|(&(l,_),_)|l==level)
+            {
+                let ((_,i),changes)=dirty.pop_first().ok_or(Gf2Error::NonIntegral)?;
+                pending=pending.checked_sub(changes.len()).ok_or(Gf2Error::NonIntegral)?;
+                ready.push((i,changes));
+            }
+            stats.peak_frontier_jobs=stats.peak_frontier_jobs.max(ready.len());
+            if let Some((jobs,bounds))=self.admit(&ready,&m,&stats,policy){
+                // Scoped workers never mutate the original plan or
+                // journal. No per-worker copy of the graph is made.
+                let execution=crate::gf2::parallel::ParallelBudget{
+                    states:policy.execution.states-stats.parallel_nodes,..policy.execution};
+                let (results,scheduled)=crate::gf2::parallel::execute(&jobs,execution,|j|{
+                    let (i,changes)=&ready[j];
+                    let mut worker=Meter{budget:bounds[j],stats:UpdateStats::default()};
+                    let state=self.plan.dirty_state(*i,changes,&journal,&mut worker)?;
+                    Ok((state,worker.stats))
+                })?;
+                stats.parallel_rounds+=1;
+                stats.parallel_nodes=stats.parallel_nodes.checked_add(scheduled.jobs)
+                    .ok_or(Gf2Error::StateBudget)?;
+                stats.peak_workers=stats.peak_workers.max(scheduled.workers);
+                stats.peak_scratch_words=stats.peak_scratch_words.max(scheduled.peak_scratch_words);
+                for ((i,_),(state,work)) in ready.into_iter().zip(results){
+                    frontier_merge(&mut m,work)?;
+                    self.publish_local(i,state,&mut journal,&mut dirty,&mut pending,&mut m,&mut stats,policy)?;
+                }
+            }else{
+                stats.serial_rounds+=1;
+                for (i,changes) in ready{
+                    let state=self.plan.dirty_state(i,&changes,&journal,&mut m)?;
+                    self.publish_local(i,state,&mut journal,&mut dirty,&mut pending,&mut m,&mut stats,policy)?;
+                }
+            }
+        }
+        if pending!=0{return Err(Gf2Error::NonIntegral);}
+        for (i,state) in journal{self.plan.slots[i].state=state;}
+        stats.update=m.stats;
+        Ok(stats)
+    }
+
+    fn publish_local(&self,i:usize,state:State,journal:&mut BTreeMap<usize,State>,
+        dirty:&mut FrontierQueue,pending:&mut usize,m:&mut Meter,stats:&mut FrontierStats,
+        policy:FrontierPolicy)->Result<(),Gf2Error>
+    {
+        let old=self.plan.slots[i].state;
+        if state!=old{Self::record(journal,i,state,stats,policy)?;}
+        if state.value!=old.value{
+            m.stats.changed_nodes+=1;
+            self.notify(i,dirty,pending,m,stats,policy)?;
+        }else{m.stats.cutoff_nodes+=1;}
+        Ok(())
     }
 }
 
@@ -1133,5 +1397,116 @@ mod tests{
         assert!(w.entries.is_empty());assert_eq!(p.value(NodeId(3)),Some(25));
         p.apply_with_workspace(&[(NodeId(0),8)],update(),&mut w).unwrap();
         assert_eq!(p.value(NodeId(3)),Some(121));
+    }
+
+    fn frontier_policy()->FrontierPolicy{
+        FrontierPolicy{execution:crate::gf2::parallel::ParallelBudget{
+            workers:4,states:10000,scratch_words:10000},
+            minimum_jobs:2,minimum_estimated_work:0,max_parallel_rounds:100,
+            max_frontier_jobs:128,max_pending_edges:10000,max_journal_entries:10000}
+    }
+
+    #[test]
+    fn frontier_parallelizes_coupled_diamond_and_preserves_every_state(){
+        let spec=vec![
+            (Op::Input,2),(Op::Input,3),
+            (Op::Sum(vec![edge(0,1),edge(1,1)]),0),
+            (Op::Product(vec![edge(0,1),edge(1,1)]),0),
+            (Op::Product(vec![edge(2,2)]),0),
+            (Op::Sum(vec![edge(3,2)]),0),
+            (Op::Sum(vec![edge(4,1),edge(5,1)]),0),
+        ];
+        let mut serial=explicit_graph(spec.clone(),vec![6]);
+        let mut p=explicit_graph(spec,vec![6]).into_frontier(plan()).unwrap();
+        assert_eq!(p.level_count(),4);
+        for i in 0..32u128{
+            let edits=[(NodeId(0),i%7),(NodeId(1),(i*3)%11)];
+            serial.apply(&edits,update()).unwrap();
+            let stats=p.apply(&edits,update(),frontier_policy()).unwrap();
+            if i==0{assert_eq!(stats.parallel_rounds,2);assert_eq!(stats.parallel_nodes,4);}
+            for (a,b) in p.plan().slots.iter().zip(&serial.slots){assert_eq!(a.state,b.state);}
+            assert_eq!(p.value(NodeId(6)),serial.value(NodeId(6)));
+        }
+    }
+
+    #[test]
+    fn bounded_chunks_cannot_overtake_remaining_same_level_predecessors(){
+        let spec=vec![
+            (Op::Input,2),
+            (Op::Sum(vec![edge(0,2)]),0),
+            (Op::Sum(vec![edge(0,3)]),0),
+            (Op::Sum(vec![edge(0,4)]),0),
+            (Op::Sum(vec![edge(1,1),edge(2,1),edge(3,1)]),0),
+        ];
+        let mut p=explicit_graph(spec,vec![4]).into_frontier(plan()).unwrap();
+        let stats=p.apply(&[(NodeId(0),7)],update(),FrontierPolicy{
+            max_frontier_jobs:2,..frontier_policy()}).unwrap();
+        assert_eq!(p.value(NodeId(4)),Some(63));
+        assert_eq!(stats.parallel_rounds,1);
+        assert_eq!(stats.serial_rounds,2);
+        assert_eq!(stats.peak_frontier_jobs,2);
+    }
+
+    #[test]
+    fn frontier_worker_error_or_memory_limit_preserves_all_original_states(){
+        let spec=vec![
+            (Op::Input,2),(Op::Input,3),
+            (Op::Product(vec![edge(0,2)]),0),
+            (Op::Product(vec![edge(1,2)]),0),
+            (Op::Sum(vec![edge(2,1),edge(3,1)]),0),
+        ];
+        let mut p=explicit_graph(spec,vec![4]).into_frontier(plan()).unwrap();
+        let old:Vec<_>=p.plan().slots.iter().map(|s|s.state).collect();
+        assert_eq!(p.apply(&[(NodeId(0),u128::MAX),(NodeId(1),5)],update(),
+            frontier_policy()),Err(Gf2Error::Overflow));
+        let edits=[(NodeId(0),4),(NodeId(1),5)];
+        for policy in [FrontierPolicy{max_pending_edges:1,..frontier_policy()},
+            FrontierPolicy{max_journal_entries:2,..frontier_policy()}]{
+            assert_eq!(p.apply(&edits,update(),policy),Err(Gf2Error::StateBudget));
+            assert_eq!(p.plan().slots.iter().map(|s|s.state).collect::<Vec<_>>(),old);
+        }
+        p.apply(&edits,update(),frontier_policy()).unwrap();
+        assert_eq!(p.value(NodeId(4)),Some(41));
+    }
+
+    #[test]
+    fn frontier_resource_decline_uses_serial_and_keeps_zero_metadata(){
+        let spec=vec![
+            (Op::Input,0),(Op::Input,3),
+            (Op::Product(vec![edge(0,1),edge(1,1)]),0),
+            (Op::Sum(vec![edge(1,2)]),0),
+            (Op::Sum(vec![edge(2,1),edge(3,1)]),0),
+        ];
+        let mut p=explicit_graph(spec,vec![4]).into_frontier(plan()).unwrap();
+        let policy=FrontierPolicy{execution:crate::gf2::parallel::ParallelBudget{
+            workers:4,states:0,scratch_words:0},..frontier_policy()};
+        let stats=p.apply(&[(NodeId(1),5)],update(),policy).unwrap();
+        assert_eq!(stats.parallel_rounds,0);
+        assert_eq!(p.plan().slots[2].state.product.unwrap().nonzero,Some(5));
+        assert_eq!(p.value(NodeId(4)),Some(10));
+        p.apply(&[(NodeId(0),2)],update(),policy).unwrap();
+        assert_eq!(p.value(NodeId(4)),Some(20));
+        let mut original=p.into_inner();
+        original.apply(&[(NodeId(1),4)],update()).unwrap();
+        assert_eq!(original.value(NodeId(4)),Some(16));
+    }
+
+    #[test]
+    fn frontier_parallel_allowance_is_cumulative_across_levels(){
+        let spec=vec![
+            (Op::Input,2),
+            (Op::Sum(vec![edge(0,2)]),0),
+            (Op::Sum(vec![edge(0,3)]),0),
+            (Op::Product(vec![edge(1,2)]),0),
+            (Op::Product(vec![edge(2,2)]),0),
+            (Op::Sum(vec![edge(3,1),edge(4,1)]),0),
+        ];
+        let mut p=explicit_graph(spec,vec![5]).into_frontier(plan()).unwrap();
+        let policy=FrontierPolicy{execution:crate::gf2::parallel::ParallelBudget{
+            workers:4,states:2,scratch_words:10000},..frontier_policy()};
+        let stats=p.apply(&[(NodeId(0),4)],update(),policy).unwrap();
+        assert_eq!(stats.parallel_nodes,2);
+        assert_eq!(stats.parallel_rounds,1);assert_eq!(stats.serial_rounds,2);
+        assert_eq!(p.value(NodeId(5)),Some(208));
     }
 }
