@@ -1,26 +1,78 @@
-//! Shared SQL snapshot isolation. Connections own private catalog views;
-//! only snapshot acquisition and commit publication take the coordinator lock.
-//! DML uses table-version conflict detection with a safe literal-append rebase.
-//! Schema changes are conservatively exclusive. The native SQL evaluator,
-//! constraints and durable page format remain the sole execution/storage path.
+//! SQL MVCC with snapshot-local catalogs and stable process-local row
+//! identities. The native column executor owns values, constraints, and
+//! copy-on-write blocks. A commit merges only the transaction's writes;
+//! row deltas never re-evaluate their original predicates on newer data.
 use super::{cache_limit,error,Database,DatabaseError,DurableDatabase,Entry,Limits,RandomState,ResultSet};
-use crate::sql::{self,Statement,ConflictAction};
-use std::collections::BTreeMap;
+use crate::sql::{self,Statement,ConflictAction,Condition,Input,InsertCell,ReturnItem};
+use std::collections::{BTreeMap,BTreeSet};
 use std::path::Path;
-use std::sync::{Arc,Mutex,MutexGuard};
+use std::sync::{Arc,Mutex,MutexGuard,atomic::{AtomicU64,Ordering}};
 
+fn copy_entry(e:&Entry)->Result<Entry,DatabaseError>{
+    Ok(Entry{names:e.names.clone(),types:e.types.clone(),rows:e.rows,
+        dictionary:e.dictionary.clone(),defaults:e.defaults.clone(),not_null:e.not_null.clone(),
+        checks:e.checks.clone(),keys:e.keys.clone(),foreign:e.foreign.clone(),
+        table:e.table.query_view(cache_limit())?})
+}
 fn snapshot(db:&Database)->Result<Database,DatabaseError>{
     let mut catalog=BTreeMap::new();
-    for (name,e) in &db.catalog{
-        catalog.insert(name.clone(),Entry{
-            names:e.names.clone(),types:e.types.clone(),rows:e.rows,
-            dictionary:e.dictionary.clone(),defaults:e.defaults.clone(),
-            not_null:e.not_null.clone(),checks:e.checks.clone(),keys:e.keys.clone(),
-            foreign:e.foreign.clone(),table:e.table.query_view(cache_limit())?,
-        });
-    }
+    for (name,e) in &db.catalog{catalog.insert(name.clone(),copy_entry(e)?);}
     Ok(Database{catalog,type_aliases:db.type_aliases.clone(),limits:db.limits,
         transaction:None,random_state:RandomState::default()})
+}
+
+// A stable identity is independent of page/column layout and of SQL
+// keys (including NULLs and duplicate rows). PENDING is private to the
+// candidate and must never enter a published generation.
+const PENDING:u64=u64::MAX;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct RowStamp{id:u64,version:u64}
+type RowIndex=Arc<Vec<RowStamp>>;
+type Indices=BTreeMap<String,RowIndex>;
+fn allocate(ids:&AtomicU64,n:usize,version:u64)->Result<Vec<RowStamp>,DatabaseError>{
+    let count=u64::try_from(n).map_err(|_|error("SQL row identity overflow"))?;
+    let first=ids.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|x|x.checked_add(count))
+        .map_err(|_|error("SQL row identity overflow"))?;
+    Ok((first..first+count).map(|id|RowStamp{id,version}).collect())
+}
+fn fresh_indices(db:&Database,ids:&AtomicU64,version:u64)->Result<Indices,DatabaseError>{
+    db.catalog.iter().map(|(name,e)|Ok((name.clone(),Arc::new(allocate(ids,e.rows,version)?)))).collect()
+}
+fn verify_indices(db:&Database,indices:&Indices)->Result<(),DatabaseError>{
+    if db.catalog.len()!=indices.len()||db.catalog.iter().any(|(name,e)|
+        indices.get(name).map_or(true,|rows|rows.len()!=e.rows)){
+        return Err(error("SQL row identity/catalog mismatch"));
+    }
+    Ok(())
+}
+fn finish_index(rows:&mut RowIndex,revision:u64){
+    if rows.iter().any(|r|r.version==PENDING){
+        for row in Arc::make_mut(rows){if row.version==PENDING{row.version=revision;}}
+    }
+}
+fn apply_trace(rows:&mut RowIndex,trace:super::mutation::MutationTrace)
+    ->Result<Vec<u64>,DatabaseError>{
+    let mut touched=BTreeSet::new();
+    let mut ids=Vec::with_capacity(trace.selected.len());
+    for pos in trace.selected{
+        let row=rows.get(pos).ok_or_else(||error("invalid SQL row selection"))?;
+        if !touched.insert(pos){return Err(error("duplicate SQL row selection"));}
+        ids.push(row.id);
+    }
+    let mut next=Vec::with_capacity(trace.order.len());
+    for pos in trace.order{
+        let mut row=*rows.get(pos).ok_or_else(||error("invalid SQL row permutation"))?;
+        if touched.contains(&pos){row.version=PENDING;}
+        next.push(row);
+    }
+    *rows=Arc::new(next);
+    Ok(ids)
+}
+fn copy_cells(rows:&[Vec<InsertCell>])->Vec<Vec<InsertCell>>{
+    rows.iter().map(|row|row.iter().map(|cell|match cell{
+        InsertCell::Default=>InsertCell::Default,
+        InsertCell::Value(v)=>InsertCell::Value(v.clone()),
+    }).collect()).collect()
 }
 
 enum Backend{Memory(Database),Durable(DurableDatabase)}
@@ -34,24 +86,27 @@ impl Backend{
     }
 }
 struct State{
-    backend:Backend,
-    revision:u64,
-    schema_revision:u64,
-    tables:BTreeMap<String,u64>,
+    backend:Backend,revision:u64,schema_revision:u64,
+    tables:BTreeMap<String,u64>,indices:Indices,
 }
 
-/// Clone the database handle to share one coordinator. Open a persistent
-/// path only once, just as required by DurableDatabase's exclusive-owner
-/// contract. Each connect() creates an independent SQL session.
+/// Clone this handle to share one coordinator. A persistent path must
+/// have exactly one owning handle (the existing DurableDatabase contract).
+/// Each connect() creates a separate transaction and SQL random state.
 #[derive(Clone)]
-pub struct MvccDatabase{state:Arc<Mutex<State>>}
+pub struct MvccDatabase{state:Arc<Mutex<State>>,ids:Arc<AtomicU64>}
 impl MvccDatabase{
-    pub fn new(limits:Limits)->Self{Self::from_backend(Backend::Memory(Database::new(limits)))}
-    pub fn open(path:impl AsRef<Path>,limits:Limits)->Result<Self,DatabaseError>{
-        Ok(Self::from_backend(Backend::Durable(DurableDatabase::open(path,limits)?)))
+    pub fn new(limits:Limits)->Self{
+        Self::from_backend(Backend::Memory(Database::new(limits))).expect("empty in-memory database")
     }
-    fn from_backend(backend:Backend)->Self{
-        Self{state:Arc::new(Mutex::new(State{backend,revision:0,schema_revision:0,tables:BTreeMap::new()}))}
+    pub fn open(path:impl AsRef<Path>,limits:Limits)->Result<Self,DatabaseError>{
+        Self::from_backend(Backend::Durable(DurableDatabase::open(path,limits)?))
+    }
+    fn from_backend(backend:Backend)->Result<Self,DatabaseError>{
+        let ids=Arc::new(AtomicU64::new(1));
+        let indices=fresh_indices(backend.committed()?,&ids,0)?;
+        Ok(Self{ids,state:Arc::new(Mutex::new(State{backend,revision:0,schema_revision:0,
+            tables:BTreeMap::new(),indices}))})
     }
     fn lock(&self)->Result<MutexGuard<'_,State>,DatabaseError>{
         self.state.lock().map_err(|_|error("SQL MVCC coordinator poisoned"))
@@ -64,13 +119,14 @@ impl MvccDatabase{
         let state=self.lock()?;state.backend.committed()?;Ok(state.revision)
     }
     fn start(&self,random:RandomState)->Result<Transaction,DatabaseError>{
-        let (base,mut view)={
+        let (base,mut view,indices)={
             let state=self.lock()?;
-            (state.revision,snapshot(state.backend.committed()?)?)
+            (state.revision,snapshot(state.backend.committed()?)?,state.indices.clone())
         };
         view.random_state=random;
         view.begin()?;
-        Ok(Transaction{base,view,writes:BTreeMap::new(),append_log:Vec::new(),ddl:false,failed:false})
+        Ok(Transaction{base,view,indices,ids:self.ids.clone(),writes:BTreeMap::new(),
+            edits:Vec::new(),ddl:false,failed:false})
     }
     fn publish(&self,tx:&mut Transaction)->Result<(),DatabaseError>{
         let mut state=self.lock()?;
@@ -79,89 +135,193 @@ impl MvccDatabase{
         if state.schema_revision>tx.base || (tx.ddl&&state.revision!=tx.base){
             return Err(error("transaction conflict: catalog changed"));
         }
-        let next=state.revision.checked_add(1).ok_or_else(||error("SQL MVCC revision overflow"))?;
-        let candidate=if tx.ddl{snapshot(&tx.view)?}else{
-            // A transaction replaces only the tables it wrote. Read-only
-            // tables must never overwrite a newer committed version.
+        let next=state.revision.checked_add(1).filter(|n|*n!=PENDING)
+            .ok_or_else(||error("SQL MVCC revision overflow"))?;
+        let (candidate,indices)=if tx.ddl{
+            let db=snapshot(&tx.view)?;
+            let indices=fresh_indices(&db,&self.ids,next)?;
+            (db,indices)
+        }else{
             let mut merged=snapshot(state.backend.committed()?)?;
-            let mut rebase=std::collections::BTreeSet::new();
+            let mut indices=state.indices.clone();
+            let mut rebase=BTreeSet::new();
             for (name,kind) in &tx.writes{
                 let changed=state.tables.get(name).copied().unwrap_or(0)>tx.base;
                 if changed{
-                    if *kind!=WriteKind::Append{
+                    if *kind!=WriteKind::Delta{
                         return Err(error(format!("transaction conflict: table {name} changed")));
                     }
                     rebase.insert(name.clone());
                 }else{
-                    // Clone the exact transaction result including dictionary
-                    // codes and immutable blocks; never rerun a query.
                     let e=tx.view.catalog.get(name).ok_or_else(||error("missing transaction table"))?;
-                    merged.catalog.insert(name.clone(),Entry{
-                        names:e.names.clone(),types:e.types.clone(),rows:e.rows,
-                        dictionary:e.dictionary.clone(),defaults:e.defaults.clone(),
-                        not_null:e.not_null.clone(),checks:e.checks.clone(),keys:e.keys.clone(),
-                        foreign:e.foreign.clone(),table:e.table.query_view(cache_limit())?,
-                    });
+                    merged.catalog.insert(name.clone(),copy_entry(e)?);
+                    let rows=if *kind==WriteKind::Replace{
+                        // Untracked DML cannot preserve identity safely.
+                        // Reset identities so all stale row writers conflict.
+                        Arc::new(allocate(&self.ids,e.rows,next)?)
+                    }else{
+                        tx.indices.get(name).ok_or_else(||error("missing transaction row index"))?.clone()
+                    };
+                    indices.insert(name.clone(),rows);
                 }
             }
-            // Only literal INSERT with ConflictAction::Error is replayable:
-            // no query, upsert, volatile expression or RETURNING is repeated.
-            // Apply in original order; native constraints reject collisions.
-            for (name,text) in &tx.append_log{
-                if rebase.contains(name){merged.execute(text)?;}
+            // Rebase exact row IDs and materialized INSERT values, in
+            // statement order. Never rerun a SELECT or a WHERE predicate.
+            for edit in &tx.edits{
+                if rebase.contains(edit.table()){edit.rebase(&mut merged,&mut indices,tx.base)?;}
             }
-            // Concurrent writes to distinct tables can still invalidate a
-            // foreign key. Check the combined catalog before publication.
+            for name in tx.writes.keys(){
+                finish_index(indices.get_mut(name).ok_or_else(||error("missing commit row index"))?,next);
+            }
+            // Combined constraints are checked after all staged tables
+            // have been merged, before any generation becomes visible.
             super::foreign::validate_catalog(&merged.catalog)?;
-            merged
+            (merged,indices)
         };
-        // Durable publication completes before any new snapshot is admitted.
-        // On an uncertain storage failure the backend is poisoned.
+        verify_indices(&candidate,&indices)?;
+        // Durable data and its manifest must be published before the
+        // new in-process generation/row identities become observable.
         state.backend.publish(candidate)?;
         if tx.ddl{state.schema_revision=next;state.tables.clear();}
         else{for name in tx.writes.keys(){state.tables.insert(name.clone(),next);}}
-        state.revision=next;
+        state.indices=indices;state.revision=next;
         Ok(())
     }
 }
 impl Default for MvccDatabase{fn default()->Self{Self::new(Limits::default())}}
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum WriteKind{Append,Replace}
-enum Effect{Read,Ddl,Write(String,WriteKind)}
-fn effect(stmt:&Statement)->Effect{
-    match stmt{
-        Statement::Select(_)=>Effect::Read,
-        Statement::Insert(name,_,_,ConflictAction::Error)=>Effect::Write(name.clone(),WriteKind::Append),
-        Statement::Insert(name,..)|Statement::InsertSelect(name,..)|
-        Statement::Update(name,..)|Statement::Delete(name,..)=>Effect::Write(name.clone(),WriteKind::Replace),
-        Statement::Returning(inner,_)=>match effect(inner){
-            Effect::Write(name,_)=>Effect::Write(name,WriteKind::Replace),other=>other,
-        },
-        Statement::ConditionalDdl(inner)=>effect(inner),
-        _=>Effect::Ddl,
+enum WriteKind{Delta,Replace}
+enum Edit{
+    Append{table:String,columns:Option<Vec<String>>,rows:Vec<Vec<InsertCell>>,ids:Vec<RowStamp>},
+    Rows{table:String,ids:Vec<u64>,assignments:Option<Vec<(String,Option<Input>)>>},
+}
+impl Edit{
+    fn table(&self)->&str{match self{Self::Append{table,..}|Self::Rows{table,..}=>table}}
+    fn rebase(&self,db:&mut Database,indices:&mut Indices,base:u64)->Result<(),DatabaseError>{
+        let name=self.table();
+        let index=indices.get_mut(name).ok_or_else(||error("missing rebased row index"))?;
+        match self{
+            Self::Append{table,columns,rows,ids}=>{
+                let before=db.catalog.get(name).ok_or_else(||error("missing rebased table"))?.rows;
+                // All values were fixed by the original statement,
+                // including INSERT SELECT; native dictionary encoding
+                // and uniqueness checks run against the combined table.
+                db.execute_statement_inner(Statement::Insert(table.clone(),columns.clone(),
+                    copy_cells(rows),ConflictAction::Error),None)?;
+                let after=db.catalog.get(name).ok_or_else(||error("missing rebased table"))?.rows;
+                if after.checked_sub(before)!=Some(ids.len()){return Err(error("rebased INSERT row count mismatch"));}
+                Arc::make_mut(index).extend_from_slice(ids);
+            }
+            Self::Rows{table,ids,assignments}=>{
+                let wanted=ids.iter().copied().collect::<BTreeSet<_>>();
+                let mut positions=Vec::with_capacity(ids.len());
+                for (pos,row) in index.iter().enumerate(){
+                    if wanted.contains(&row.id){
+                        if row.version>base&&row.version!=PENDING{
+                            return Err(error(format!("transaction conflict: row in {table} changed")));
+                        }
+                        positions.push(pos);
+                    }
+                }
+                if positions.len()!=ids.len(){
+                    return Err(error(format!("transaction conflict: row in {table} deleted or replaced")));
+                }
+                let (_,trace)=db.mutate_tracked(table,assignments.clone(),None,None,Some(&positions))?;
+                let actual=apply_trace(index,trace)?.into_iter().collect::<BTreeSet<_>>();
+                if actual!=wanted{return Err(error("rebased mutation row identity mismatch"));}
+            }
+        }
+        if db.catalog.get(name).map_or(true,|e|e.rows!=index.len()){
+            return Err(error("rebased row index mismatch"));
+        }
+        Ok(())
     }
 }
 struct Transaction{
-    base:u64,view:Database,writes:BTreeMap<String,WriteKind>,
-    append_log:Vec<(String,String)>,ddl:bool,failed:bool,
+    base:u64,view:Database,indices:Indices,ids:Arc<AtomicU64>,
+    writes:BTreeMap<String,WriteKind>,edits:Vec<Edit>,ddl:bool,failed:bool,
 }
 impl Transaction{
-    fn apply(&mut self,stmt:Statement,text:&str)->Result<ResultSet,DatabaseError>{
-        let Some(stmt)=self.view.resolve_conditional_ddl(stmt)? else{return Ok(ResultSet::Affected(0));};
-        let change=effect(&stmt);
-        let result=self.view.execute_statement(stmt)?;
-        match change{
-            Effect::Read=>{},
-            Effect::Ddl=>self.ddl=true,
-            Effect::Write(name,kind)=>{
-                if kind==WriteKind::Append{self.append_log.push((name.clone(),text.to_owned()));}
-                self.writes.entry(name).and_modify(|old|{
-                    if kind==WriteKind::Replace{*old=kind;}
-                }).or_insert(kind);
-            }
+    fn untracked(&self,name:&str)->bool{self.ddl||self.writes.get(name)==Some(&WriteKind::Replace)}
+    fn replace(&mut self,name:String){self.writes.insert(name,WriteKind::Replace);}
+    fn track_rows(&mut self,name:String,assignments:Option<Vec<(String,Option<Input>)>>,
+        condition:Option<Condition>,returning:Option<Vec<ReturnItem>>)->Result<ResultSet,DatabaseError>{
+        if self.untracked(&name){
+            let stmt=match assignments{Some(a)=>Statement::Update(name.clone(),a,condition),
+                None=>Statement::Delete(name.clone(),condition)};
+            let result=self.view.execute_with_returning(stmt,returning)?;
+            if !self.ddl{self.replace(name);}
+            return Ok(result);
+        }
+        let (result,trace)=self.view.mutate_tracked(&name,assignments.clone(),condition.as_ref(),returning,None)?;
+        // The native mutation path already validated CHECK, NOT NULL,
+        // primary and unique keys. A failed FK check aborts this private
+        // transaction; no catalog from it can be published.
+        super::foreign::validate_catalog(&self.view.catalog)?;
+        let index=self.indices.get_mut(&name).ok_or_else(||error("missing transaction row index"))?;
+        let ids=apply_trace(index,trace)?;
+        if self.view.catalog.get(&name).map_or(true,|e|e.rows!=index.len()){
+            return Err(error("transaction row index mismatch"));
+        }
+        if !ids.is_empty(){
+            self.edits.push(Edit::Rows{table:name.clone(),ids,assignments});
+            self.writes.insert(name,WriteKind::Delta);
         }
         Ok(result)
+    }
+    fn track_append(&mut self,name:String,columns:Option<Vec<String>>,rows:Vec<Vec<InsertCell>>,
+        returning:Option<Vec<ReturnItem>>)->Result<ResultSet,DatabaseError>{
+        if self.untracked(&name){
+            let result=self.view.execute_with_returning(
+                Statement::Insert(name.clone(),columns,rows,ConflictAction::Error),returning)?;
+            if !self.ddl{self.replace(name);}
+            return Ok(result);
+        }
+        let before=self.view.catalog.get(&name).ok_or_else(||error("unknown table"))?.rows;
+        let result=self.view.execute_with_returning(Statement::Insert(name.clone(),columns.clone(),
+            copy_cells(&rows),ConflictAction::Error),returning)?;
+        let after=self.view.catalog.get(&name).ok_or_else(||error("missing appended table"))?.rows;
+        let n=after.checked_sub(before).ok_or_else(||error("append row count decreased"))?;
+        if n!=rows.len(){return Err(error("literal append row count mismatch"));}
+        let index=self.indices.get_mut(&name).ok_or_else(||error("missing transaction row index"))?;
+        if index.len()!=before{return Err(error("append row index mismatch"));}
+        if n!=0{
+            let ids=allocate(&self.ids,n,PENDING)?;
+            Arc::make_mut(index).extend_from_slice(&ids);
+            self.edits.push(Edit::Append{table:name.clone(),columns,rows,ids});
+            self.writes.insert(name,WriteKind::Delta);
+        }
+        Ok(result)
+    }
+    fn apply(&mut self,stmt:Statement,_text:&str)->Result<ResultSet,DatabaseError>{
+        let Some(stmt)=self.view.resolve_conditional_ddl(stmt)? else{return Ok(ResultSet::Affected(0));};
+        let (stmt,returning)=match stmt{
+            Statement::Returning(inner,items)=>(*inner,Some(items)),other=>(other,None),
+        };
+        // Query-derived inserts are evaluated exactly once against the
+        // transaction's pinned snapshot. Persist the lowered values.
+        let stmt=match stmt{
+            Statement::InsertSelect(name,columns,by_name,source,ConflictAction::Error)=>
+                self.view.prepare_insert_select(name,columns,by_name,source,ConflictAction::Error)?,
+            other=>other,
+        };
+        match stmt{
+            Statement::Update(name,assignments,condition)=>self.track_rows(name,Some(assignments),condition,returning),
+            Statement::Delete(name,condition)=>self.track_rows(name,None,condition,returning),
+            Statement::Insert(name,columns,rows,ConflictAction::Error)=>self.track_append(name,columns,rows,returning),
+            other=>{
+                let name=match &other{
+                    Statement::Insert(name,..)|Statement::InsertSelect(name,..)=>Some(name.clone()),
+                    _=>None,
+                };
+                let read=matches!(&other,Statement::Select(_));
+                let result=self.view.execute_with_returning(other,returning)?;
+                if let Some(name)=name{if !self.ddl{self.replace(name);}}
+                else if !read{self.ddl=true;}
+                Ok(result)
+            }
+        }
     }
 }
 
@@ -338,6 +498,84 @@ mod tests{
         {
             let db=MvccDatabase::open(&path,Limits::default()).unwrap();
             assert_eq!(count(&mut db.connect(),"t"),2);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disjoint_rows_without_primary_key_and_no_phantom_mutation(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t (x BIGINT, y BIGINT)").unwrap();
+        a.execute("INSERT INTO t VALUES (1,0),(2,0),(2,0)").unwrap();
+        a.begin().unwrap();b.begin().unwrap();
+        a.execute("UPDATE t SET y=1 WHERE x=1").unwrap();
+        b.execute("UPDATE t SET y=2 WHERE x=2").unwrap();
+        a.commit().unwrap();b.commit().unwrap();
+        assert_eq!(rows(&mut a,"SELECT x,y FROM t ORDER BY x,y"),
+            vec![vec![Value::Integer(1),Value::Integer(1)],
+                 vec![Value::Integer(2),Value::Integer(2)],
+                 vec![Value::Integer(2),Value::Integer(2)]]);
+        a.begin().unwrap();a.execute("UPDATE t SET y=9").unwrap();
+        b.execute("INSERT INTO t VALUES (3,0)").unwrap();a.commit().unwrap();
+        assert_eq!(rows(&mut b,"SELECT y FROM t WHERE x=3"),vec![vec![Value::Integer(0)]]);
+    }
+    #[test]
+    fn delete_identity_and_same_transaction_append_update(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        a.execute("INSERT INTO t VALUES (1),(2)").unwrap();
+        a.begin().unwrap();b.begin().unwrap();
+        a.execute("DELETE FROM t WHERE x=1").unwrap();
+        b.execute("UPDATE t SET x=3 WHERE x=2").unwrap();
+        b.execute("INSERT INTO t VALUES (4)").unwrap();
+        b.execute("UPDATE t SET x=5 WHERE x=4").unwrap();
+        a.commit().unwrap();b.commit().unwrap();
+        assert_eq!(rows(&mut b,"SELECT x FROM t ORDER BY x"),
+            vec![vec![Value::Integer(3)],vec![Value::Integer(5)]]);
+        a.begin().unwrap();b.begin().unwrap();
+        a.execute("DELETE FROM t WHERE x=3").unwrap();
+        b.execute("UPDATE t SET x=7 WHERE x=3").unwrap();
+        a.commit().unwrap();assert!(b.commit().is_err());b.rollback().unwrap();
+    }
+    #[test]
+    fn materialized_insert_select_is_not_replayed_as_query(){
+        let db=MvccDatabase::default();let mut a=db.connect();let mut b=db.connect();
+        a.execute("CREATE TABLE t (x BIGINT)").unwrap();
+        a.execute("CREATE TABLE s (x BIGINT)").unwrap();
+        a.execute("INSERT INTO s VALUES (1)").unwrap();
+        a.begin().unwrap();
+        a.execute("INSERT INTO t SELECT x FROM s").unwrap();
+        b.execute("INSERT INTO t VALUES (2)").unwrap();
+        b.execute("UPDATE s SET x=9").unwrap();
+        a.commit().unwrap();
+        assert_eq!(rows(&mut b,"SELECT x FROM t ORDER BY x"),
+            vec![vec![Value::Integer(1)],vec![Value::Integer(2)]]);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn row_identity_survives_disk_page_reordering(){
+        let root=std::env::temp_dir().join(format!("rd-sql-mvcc-reorder-{}-{}",std::process::id(),
+            super::super::wall_clock_micros().unwrap()));
+        std::fs::create_dir(&root).unwrap();let path=root.join("test.rdb");
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();
+            let mut a=db.connect();let mut b=db.connect();
+            a.execute("CREATE TABLE t (x BIGINT, y BIGINT)").unwrap();
+            a.execute("INSERT INTO t VALUES (1,0)").unwrap();
+            a.execute("INSERT INTO t VALUES (2,0)").unwrap();
+            a.begin().unwrap();b.begin().unwrap();
+            a.execute("UPDATE t SET y=10 WHERE x=1").unwrap();
+            b.execute("UPDATE t SET y=20 WHERE x=2").unwrap();
+            a.commit().unwrap();b.commit().unwrap();
+            assert_eq!(rows(&mut a,"SELECT x,y FROM t ORDER BY x"),
+                vec![vec![Value::Integer(1),Value::Integer(10)],
+                     vec![Value::Integer(2),Value::Integer(20)]]);
+        }
+        {
+            let db=MvccDatabase::open(&path,Limits::default()).unwrap();
+            assert_eq!(rows(&mut db.connect(),"SELECT x,y FROM t ORDER BY x"),
+                vec![vec![Value::Integer(1),Value::Integer(10)],
+                     vec![Value::Integer(2),Value::Integer(20)]]);
         }
         std::fs::remove_dir_all(root).unwrap();
     }

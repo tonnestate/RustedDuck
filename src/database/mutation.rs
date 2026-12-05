@@ -68,9 +68,36 @@ fn selected(mask:Option<&TruthMask>,i:usize)->bool{
     mask.map_or(true,|m|m.true_words()[i/64]&(1u64<<(i%64))!=0)
 }
 
+/// Trace is expressed in the input table's logical physical row order.
+/// The output permutation follows retained disk pages, then resident
+/// blocks, exactly as Table::with_base publishes them.
+#[derive(Default)]
+pub(super) struct MutationTrace{
+    pub(super) selected:Vec<usize>,
+    pub(super) order:Vec<usize>,
+}
 impl Database {
     pub(super) fn mutate(&mut self,table:&str,assignments:Option<Vec<(String,Option<Input>)>>,
         condition:Option<&Condition>,returning:Option<Vec<crate::sql::ReturnItem>>)->Result<ResultSet,DatabaseError>
+    {
+        self.mutate_inner(table,assignments,condition,returning,None,None)
+    }
+    pub(super) fn mutate_tracked(&mut self,table:&str,assignments:Option<Vec<(String,Option<Input>)>>,
+        condition:Option<&Condition>,returning:Option<Vec<crate::sql::ReturnItem>>,
+        positions:Option<&[usize]>)->Result<(ResultSet,MutationTrace),DatabaseError>
+    {
+        let rows=self.catalog.get(table).ok_or_else(||error("unknown table"))?.rows;
+        if positions.is_some_and(|p|condition.is_some()||
+            p.windows(2).any(|w|w[0]>=w[1])||p.last().is_some_and(|n|*n>=rows)){
+            return Err(error("invalid explicit mutation row positions"));
+        }
+        let mut trace=MutationTrace::default();
+        let result=self.mutate_inner(table,assignments,condition,returning,positions,Some(&mut trace))?;
+        Ok((result,trace))
+    }
+    fn mutate_inner(&mut self,table:&str,assignments:Option<Vec<(String,Option<Input>)>>,
+        condition:Option<&Condition>,returning:Option<Vec<crate::sql::ReturnItem>>,
+        positions:Option<&[usize]>,mut trace:Option<&mut MutationTrace>)->Result<ResultSet,DatabaseError>
     {
         let entry=self.catalog.get_mut(table).ok_or_else(||error("unknown table"))?;
         let mut output=super::returning::Output::bind(entry,table,returning,self.limits.max_result_rows)?;
@@ -105,10 +132,15 @@ impl Database {
         let mut affected=0usize;
         let mut changed=false;
         let mut scratch=Vec::new();
+        let mut offset=0usize;
+        let mut trace_disk=Vec::new();let mut trace_resident=Vec::new();
         for id in 0..entry.table.block_count() {
             if let (Some(p),Some((summary,rows)))=(program.as_ref(),
                 entry.table.disk_blocks().and_then(|b|b.summary(id).zip(b.page_rows(id)))){
                 if !p.may_match(summary,rows,&mut scratch){
+                    let end=offset.checked_add(rows).ok_or(QueryError::Overflow)?;
+                    if trace.is_some(){trace_disk.extend(offset..end);}
+                    offset=end;
                     kept.push(id);
                     for (dst,s) in ranges.iter_mut().zip(summary){
                         if let Some((lo,hi))=s.range{
@@ -122,9 +154,16 @@ impl Database {
             let source=entry.table.block_at(id)?;
             let mut block=clone_block(&source)?;
             let n=block.row_count();
+            let start=offset;offset=offset.checked_add(n).ok_or(QueryError::Overflow)?;
             let mask=program.as_ref().map(|p|p.evaluate(&mut block))
                 .transpose().map_err(QueryError::from)?;
-            let hits=mask.as_ref().map_or(n,|m|m.true_count());
+            let is_selected=|i:usize|positions.map_or_else(
+                ||selected(mask.as_deref(),i),|p|p.binary_search(&(start+i)).is_ok());
+            let hits=positions.map_or_else(||mask.as_ref().map_or(n,|m|m.true_count()),
+                |p|p.partition_point(|&x|x<offset)-p.partition_point(|&x|x<start));
+            if let Some(t)=trace.as_deref_mut(){
+                if hits!=0{t.selected.extend((0..n).filter(|&i|is_selected(i)).map(|i|start+i));}
+            }
             if hits!=0&&violates_not_null{return Err(error("NOT NULL constraint violation"));}
             affected=affected.checked_add(hits).ok_or(QueryError::Overflow)?;
             // The mask is already available. Return old deleted fields
@@ -132,7 +171,7 @@ impl Database {
             if output.active()&&hits!=0{
                 output.reserve_rows(hits)?;
                 for row in 0..n{
-                    if selected(mask.as_deref(),row){
+                    if is_selected(row){
                         output.push(&dictionary,|i|updates.get(&i).copied()
                             .unwrap_or_else(||block.column(i).expect("bound column").get(row)))?;
                     }
@@ -142,9 +181,13 @@ impl Database {
             // do not require a replacement page.
             let alters=hits!=0 && (deleting || updates.iter().any(|(&c,&value)|{
                 let col=block.column(c).expect("bound column");
-                (0..n).any(|i|selected(mask.as_deref(),i)&&col.get(i)!=value)
+                (0..n).any(|i|is_selected(i)&&col.get(i)!=value)
             }));
             if !alters {
+                if trace.is_some(){
+                    if id<disk_count{trace_disk.extend(start..offset);}
+                    else{trace_resident.extend(start..offset);}
+                }
                 if id<disk_count {
                     kept.push(id);
                     for (c,range) in ranges.iter_mut().enumerate(){
@@ -159,12 +202,14 @@ impl Database {
             if deleting {
                 if hits==n {continue;}
                 // Complement only TRUE; both FALSE and UNKNOWN survive.
-                let keep:Vec<usize>=(0..n).filter(|&i|!selected(mask.as_deref(),i)).collect();
+                let keep:Vec<usize>=(0..n).filter(|&i|!is_selected(i)).collect();
+                if trace.is_some(){trace_resident.extend(keep.iter().map(|&i|start+i));}
                 let columns=(0..width).map(|i|block.column(i).expect("bound column").take(&keep))
                     .collect::<Result<Vec<_>,_>>().map_err(QueryError::from)?;
                 resident.push(PredicateBlock::from_columns(keep.len(),columns,cache_limit())
                     .map_err(QueryError::from)?);
             }else{
+                if trace.is_some(){trace_resident.extend(start..offset);}
                 let mut columns=Vec::with_capacity(width);
                 for i in 0..width {
                     let source=block.column(i).expect("bound column");
@@ -172,7 +217,7 @@ impl Database {
                         None=>source.clone(),
                         Some(&value) if hits==n=>Column::constant(value,n),
                         Some(&value)=>crate::representation::choose((0..n).map(|r|
-                            if selected(mask.as_deref(),r){value}else{source.get(r)}).collect()),
+                            if is_selected(r){value}else{source.get(r)}).collect()),
                     };
                     columns.push(column);
                 }
@@ -203,6 +248,13 @@ impl Database {
                 }
             }
             entry.table=next;entry.rows=rows;entry.dictionary=dictionary;
+        }
+        if let Some(t)=trace{
+            trace_disk.extend(trace_resident);
+            if trace_disk.len()!=entry.rows||t.selected.len()!=affected{
+                return Err(error("mutation row trace mismatch"));
+            }
+            t.order=trace_disk;
         }
         Ok(output.finish(affected))
     }
