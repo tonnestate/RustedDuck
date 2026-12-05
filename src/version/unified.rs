@@ -206,6 +206,45 @@ fn charge(total:&mut usize,n:usize,max:usize,label:&'static str)->Result<()>{
     if next>max{return Err(UnifiedError::Limit(label));}
     *total=next;Ok(())
 }
+/// Metadata accounting over complete generation pairs. A hard-linked
+/// file is counted once by device/inode. These are logical file lengths,
+/// not allocated disk blocks, filesystem quotas or process memory.
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct UnifiedStorageStats{
+    pub complete_generations:usize,
+    pub obsolete_generations:usize,
+    pub referenced_bytes:u64,
+    pub unique_file_bytes:u64,
+    pub active_file_bytes:u64,
+    pub obsolete_only_file_bytes:u64,
+    pub shared_file_bytes:u64,
+}
+fn complete_generation(entry:&fs::DirEntry)->Result<Option<PathBuf>>{
+    if !entry.file_type()?.is_dir(){return Ok(None);}
+    let name=entry.file_name();
+    let Some(name)=name.to_str().and_then(|n|n.strip_prefix("gen-"))else{return Ok(None);};
+    if name.len()!=32||!name.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f')){return Ok(None);}
+    let path=entry.path();
+    let mut files=BTreeSet::new();
+    for child in fs::read_dir(&path)?{
+        let child=child?;
+        if !child.file_type()?.is_file(){return Ok(None);}
+        let name=child.file_name();
+        if name!=std::ffi::OsStr::new("sql.rdb")&&name!=std::ffi::OsStr::new("knowledge.mvc"){
+            return Ok(None);
+        }
+        files.insert(name);
+    }
+    if files!=BTreeSet::from([std::ffi::OsString::from("sql.rdb"),std::ffi::OsString::from("knowledge.mvc")]){
+        return Ok(None);
+    }
+    Ok(Some(path))
+}
+fn add_bytes(total:&mut u64,n:u64)->Result<()>{
+    *total=total.checked_add(n).ok_or(UnifiedError::Limit("storage accounting bytes"))?;
+    Ok(())
+}
+
 impl UnifiedDatabase{
     /// Open an existing pair or initialize an otherwise empty dedicated
     /// directory. A missing HEAD next to existing generations fails closed.
@@ -235,6 +274,14 @@ impl UnifiedDatabase{
     pub fn read_pair(&self)->Result<(Database,VersionStore)>{
         self.revision()?;
         load_pair(&self.root,self.head,self.limits)
+    }
+    /// Load only the requested domain. The other domain is not decoded.
+    /// Use read_pair when both files must be validated together.
+    pub fn read_sql(&self)->Result<Database>{
+        self.revision()?;load_sql(&self.root,self.head,self.limits)
+    }
+    pub fn read_knowledge(&self)->Result<VersionStore>{
+        self.revision()?;load_knowledge(&self.root,self.head,self.limits)
     }
     pub fn query_sql(&self,statement:&str)->Result<ResultSet>{
         self.revision()?;
@@ -304,26 +351,57 @@ impl UnifiedDatabase{
             Err(e)=>Err(e),
         }
     }
+    /// Inspect logical storage use without opening or decoding payloads.
+    /// The caller bounds directory entries, including unrelated artifacts.
+    pub fn storage_stats(&self,max_entries:usize)->Result<UnifiedStorageStats>{
+        use std::os::unix::fs::MetadataExt;
+        self.revision()?;
+        let active=directory(&self.root,&self.head.revision.generation);
+        // device/inode -> (length, number of references, active reference)
+        let mut files=BTreeMap::<(u64,u64),(u64,usize,bool)>::new();
+        let mut stats=UnifiedStorageStats::default();
+        let mut found_active=false;
+        for (i,entry) in fs::read_dir(&self.root)?.enumerate(){
+            if i>=max_entries{return Err(UnifiedError::Limit("generation directory entries"));}
+            let Some(path)=complete_generation(&entry?)?else{continue;};
+            let is_active=path==active;
+            found_active|=is_active;
+            stats.complete_generations+=1;
+            if !is_active{stats.obsolete_generations+=1;}
+            for file in ["sql.rdb","knowledge.mvc"]{
+                let m=fs::symlink_metadata(path.join(file))?;
+                if !m.is_file(){return Err(UnifiedError::Invalid("generation file changed"));}
+                let e=files.entry((m.dev(),m.ino())).or_insert((m.len(),0,false));
+                if e.0!=m.len(){return Err(UnifiedError::Invalid("shared file length changed"));}
+                e.1+=1;e.2|=is_active;
+                add_bytes(&mut stats.referenced_bytes,m.len())?;
+            }
+        }
+        if !found_active{return Err(UnifiedError::Invalid("incomplete active generation"));}
+        for (_, (bytes,refs,active)) in files{
+            add_bytes(&mut stats.unique_file_bytes,bytes)?;
+            if active{add_bytes(&mut stats.active_file_bytes,bytes)?;}
+            else{add_bytes(&mut stats.obsolete_only_file_bytes,bytes)?;}
+            if refs>1{add_bytes(&mut stats.shared_file_bytes,bytes)?;}
+        }
+        Ok(stats)
+    }
     /// Explicitly reclaim complete, non-active generation pairs. Unknown
     /// files, malformed directory names and partial crash artifacts are
     /// preserved for operator inspection. No implicit cleanup on commit.
     pub fn prune_obsolete(&self)->Result<usize>{
         self.revision()?;
+        // Never prune another generation if the active pair fails its
+        // integrity check. Do not recover from obsolete files by guessing.
         let active=directory(&self.root,&self.head.revision.generation);
+        if hash_file(&active.join("sql.rdb"),self.limits.max_sql_file_bytes)?!=(self.head.sql_bytes,self.head.sql_digest)||
+            hash_file(&active.join("knowledge.mvc"),self.limits.archive.max_file_bytes as u64)?!=(self.head.archive_bytes,self.head.archive_digest){
+            return Err(UnifiedError::Invalid("active generation digest mismatch"));
+        }
         let mut removed=0usize;
         for entry in fs::read_dir(&self.root)?{
-            let entry=entry?;let path=entry.path();
-            if path==active||!entry.file_type()?.is_dir(){continue;}
-            let name=entry.file_name();
-            let Some(name)=name.to_str().and_then(|n|n.strip_prefix("gen-"))else{continue;};
-            if name.len()!=32||!name.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f')){continue;}
-            let mut files=BTreeSet::new();let mut safe=true;
-            for child in fs::read_dir(&path)?{
-                let child=child?;
-                if !child.file_type()?.is_file(){safe=false;break;}
-                files.insert(child.file_name());
-            }
-            if !safe||files!=BTreeSet::from([std::ffi::OsString::from("sql.rdb"),std::ffi::OsString::from("knowledge.mvc")]){continue;}
+            let Some(path)=complete_generation(&entry?)?else{continue;};
+            if path==active{continue;}
             fs::remove_dir_all(&path)?;removed+=1;
         }
         if removed>0{File::open(&self.root)?.sync_all()?;}
@@ -416,7 +494,21 @@ mod tests{
         assert_eq!((mvc1.dev(),mvc1.ino()),(mvc2.dev(),mvc2.ino()));
         let read=db.execute(next.revision,&[UnifiedCommand::Knowledge(r#"{"op":"head","branch":"main"}"#)]).unwrap();
         assert_eq!(read.revision,next.revision);assert_eq!(read.writes,UnifiedWriteStats::default());
+        let before=db.storage_stats(16).unwrap();
+        assert_eq!(before.complete_generations,3);
+        assert_eq!(before.obsolete_generations,2);
+        assert!(before.referenced_bytes>before.unique_file_bytes);
+        assert_eq!(before.active_file_bytes,fs::metadata(third.join("sql.rdb")).unwrap().len()+mvc2.len());
+        assert_eq!(before.unique_file_bytes,before.active_file_bytes+before.obsolete_only_file_bytes);
+        assert!(matches!(db.storage_stats(0),Err(UnifiedError::Limit(_))));
+        let detached=db.read_sql().unwrap();
         assert_eq!(db.prune_obsolete().unwrap(),2);
+        drop(detached);
+        let after=db.storage_stats(16).unwrap();
+        assert_eq!(after.complete_generations,1);
+        assert_eq!(after.unique_file_bytes,before.active_file_bytes);
+        assert_eq!(after.referenced_bytes,after.unique_file_bytes);
+        assert_eq!(after.shared_file_bytes,0);
         drop(db);
         let db=UnifiedDatabase::open(&t.0,l).unwrap();
         assert_eq!(fact(&db.read_pair().unwrap().1),Some(b"evidence".as_slice()));
@@ -432,6 +524,7 @@ mod tests{
         assert!(matches!(db.execute(zero,&[UnifiedCommand::Knowledge(PUT)]),Err(UnifiedError::Invalid(_))));
         assert_eq!(db.revision().unwrap(),zero);
         assert_eq!(read_head(&t.0).unwrap().revision,zero);
+        assert!(db.prune_obsolete().is_err());
     }
 
 }
