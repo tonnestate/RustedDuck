@@ -1101,7 +1101,7 @@ impl VersionStore{
         })?;
         let f=Fields::parse(&node)?;
         let op=f.text("op")?;
-        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store"|"replica_import"|"merge_gf2"|"refresh_graphs"|"refresh_demanded_graphs"|"work_state_write"|"pin_external_refs")&&limits.max_response_bytes<128{
+        if matches!(op,"remember"|"branch"|"merge"|"reason_store"|"reason_graph_store"|"replica_import"|"merge_gf2"|"refresh_graphs"|"refresh_demanded_graphs"|"work_state_write"|"pin_external_refs"|"register_external_provider"|"track_git_ref"|"record_tracked_git")&&limits.max_response_bytes<128{
             return Err(MemoryJsonError::Limit("mutation response reservation"));
         }
         let max=limits.max_response_bytes;
@@ -1536,6 +1536,50 @@ impl VersionStore{
                 let at=f.id("at")?;
                 let response=acknowledgement(at,max)?;
                 self.create_branch(f.text("name")?,at)?;Ok(response)
+            }
+            "register_external_provider"|"track_git_ref"|"record_tracked_git"=>{
+                let branch=f.text("branch")?;let expected=f.id("expected")?;
+                if limits.max_edits<1{return Err(MemoryJsonError::Limit("external registry edits"));}
+                let cap=limits.context.max_logical_payload_bytes.min(limits.context.max_key_bytes);
+                let id=match op{
+                    "register_external_provider"=>{
+                        f.allow(&["op","branch","expected","storage","identity"])?;
+                        let identity=ExternalIdentity::parse(f.text("identity")?).ok_or(MemoryJsonError::Invalid("external identity"))?;
+                        self.register_external_provider(branch,expected,f.text("storage")?,ExternalProviderSpec{identity},cap)
+                    }
+                    "track_git_ref"=>{
+                        f.allow(&["op","branch","expected","name","storage","git_ref"])?;
+                        let tracking=GitTracking::new(f.text("storage")?,f.text("git_ref")?).map_err(external_error)?;
+                        self.track_git_ref(branch,expected,f.text("name")?,tracking,cap)
+                    }
+                    _=>{
+                        f.allow(&["op","branch","expected","name","oid"])?;
+                        self.record_tracked_git(branch,expected,f.text("name")?,f.text("oid")?,cap)
+                    }
+                }.map_err(external_error)?;
+                acknowledgement(id,max)
+            }
+            "external_provider"|"git_tracking"=>{
+                let at=f.id("at")?;
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                if op=="external_provider"{
+                    f.allow(&["op","at","storage"])?;
+                    w.raw(",\"provider\":")?;
+                    if let Some(spec)=self.external_provider(at,f.text("storage")?).map_err(external_error)?{
+                        w.raw("{\"storage\":")?;w.string(f.text("storage")?)?;
+                        w.raw(",\"identity\":")?;w.string(spec.identity.as_str())?;w.raw("}")?;
+                    }else{w.raw("null")?;}
+                }else{
+                    f.allow(&["op","at","name"])?;
+                    w.raw(",\"tracking\":")?;
+                    if let Some(track)=self.git_tracking(at,f.text("name")?).map_err(external_error)?{
+                        w.raw("{\"name\":")?;w.string(f.text("name")?)?;
+                        w.raw(",\"storage\":")?;w.string(track.storage())?;
+                        w.raw(",\"git_ref\":")?;w.string(track.git_ref())?;w.raw("}")?;
+                    }else{w.raw("null")?;}
+                }
+                w.raw("}")?;Ok(w.out)
             }
             "pin_external_refs"=>{
                 f.allow(&["op","branch","expected","message","entries"])?;

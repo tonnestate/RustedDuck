@@ -19,6 +19,8 @@ mod persistence;
 mod replica;
 mod external_ref;
 mod external_provider;
+mod external_registry;
+pub use external_registry::{ExternalProviderSpec,GitTracking,external_provider_key,git_tracking_key};
 pub use external_provider::{ExternalProvider,ExternalProviders,ExternalVerification,ExternalVerifyError,LocalBlobProvider,LocalGitProvider};
 pub use external_ref::{ExternalReference,ExternalIdentity,ExternalObjectKind,ExternalReferenceError,external_reference_key,external_reference_name};
 mod semantic_merge;

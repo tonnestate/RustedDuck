@@ -60,6 +60,24 @@ impl ExternalProviders{
     }
 }
 impl VersionStore{
+    /// Build a metadata-only publication request for a verified local Git
+    /// observation. Caller must publish against the same branch head.
+    pub fn prepare_tracked_git_sync(&self,branch:&str,expected:&str,name:&str,provider_id:&str,
+        provider:&LocalGitProvider,max_bytes:u64)->Result<String>{
+        // These bounded identifier rules also make JSON interpolation safe.
+        external_reference_key(branch)?;external_reference_key(name)?;
+        external_provider_key(provider_id)?;
+        if expected.is_empty()||(expected.len()>1&&expected.starts_with('0'))||
+            !expected.bytes().all(|b|b.is_ascii_digit()){
+            return Err(ExternalReferenceError::Invalid("commit id").into());
+        }
+        let at=CommitId(expected.parse().map_err(|_|ExternalReferenceError::Invalid("commit id"))?);
+        self.check_head(branch,at).map_err(ExternalReferenceError::from)?;
+        let (tracking,identity)=self.tracked_git_identity(at,name)?;
+        if tracking.storage()!=provider_id{return Err(ExternalVerifyError::WrongIdentity);}
+        let pin=provider.resolve_commit_ref(provider_id,identity,tracking.git_ref(),max_bytes)?;
+        Ok(format!(r#"{{"op":"record_tracked_git","branch":"{branch}","expected":"{expected}","name":"{name}","oid":"{}"}}"#,pin.oid()))
+    }
     /// Decimal local commit ID for CLI callers. Not a Git object ID.
     pub fn verify_external_ref_at_id(&self,id:&str,name:&str,providers:&ExternalProviders,max_bytes:u64)
         ->Result<ExternalVerification>{
@@ -140,7 +158,7 @@ impl LocalGitProvider{
         if !git_dir.is_dir(){return Err(ExternalVerifyError::WrongKind);}
         Ok(Self{git_dir})
     }
-    fn command(&self)->Command{
+    fn base_command(&self)->Command{
         let mut cmd=Command::new("git");
         for (key,_) in std::env::vars_os(){
             if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_"){cmd.env_remove(key);}
@@ -149,10 +167,37 @@ impl LocalGitProvider{
             .env("GIT_CONFIG_GLOBAL",if cfg!(windows){"NUL"}else{"/dev/null"})
             .env("GIT_TERMINAL_PROMPT","0")
             .arg("--no-replace-objects").arg("--git-dir").arg(&self.git_dir)
-            .args(["-c","protocol.allow=never","cat-file","--batch"])
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            .args(["-c","protocol.allow=never"]);
         cmd
     }
+    fn command(&self)->Command{
+        let mut cmd=self.base_command();
+        cmd.args(["cat-file","--batch"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd
+    }
+    /// Resolve exactly one configured branch/ref; verify the returned
+    /// immutable commit independently. Never fetch, checkout or mutate.
+    pub fn resolve_commit_ref(&self,storage:&str,identity:ExternalIdentity,git_ref:&str,max_bytes:u64)
+        ->Result<ExternalReference>{
+        external_registry::validate_git_tracking_ref(git_ref)?;
+        if identity==ExternalIdentity::BlobSha256{return Err(ExternalVerifyError::WrongIdentity);}
+        let mut child=self.base_command().args(["show-ref","--verify","--hash","--",git_ref])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let mut bytes=Vec::new();
+        let read=child.stdout.take().ok_or(ExternalVerifyError::GitFailed)
+            .and_then(|stdout|stdout.take(129).read_to_end(&mut bytes).map_err(ExternalVerifyError::Io));
+        if read.is_err()||bytes.len()>=129{
+            let _=child.kill();let _=child.wait();
+            read?;return Err(ExternalVerifyError::MalformedGitOutput);
+        }
+        if !child.wait()?.success(){return Err(ExternalVerifyError::GitFailed);}
+        if bytes.pop()!=Some(b'\n'){return Err(ExternalVerifyError::MalformedGitOutput);}
+        let oid=std::str::from_utf8(&bytes).map_err(|_|ExternalVerifyError::MalformedGitOutput)?;
+        let pin=ExternalReference::new(storage,identity,ExternalObjectKind::Commit,oid)?;
+        self.verify(&pin,max_bytes)?;
+        Ok(pin)
+    }
+
 }
 fn verify_git_stream(reader:&mut impl BufRead,reference:&ExternalReference,max_bytes:u64)
     ->Result<ExternalVerification>{
