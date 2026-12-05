@@ -17,6 +17,20 @@ impl Database{
         self.install_ctas(create,insert)?;
         Ok(())
     }
+    /// Attach detached projection tables to a private SQL catalog.
+    /// No implicit replacement of ordinary user tables is permitted.
+    pub(crate) fn attach_knowledge_projection(&mut self,projection:Database)->Result<(),DatabaseError>{
+        if self.in_transaction()||projection.in_transaction(){return Err(error("projection inside SQL transaction"));}
+        if self.catalog.len().checked_add(projection.catalog.len()).map_or(true,|n|n>self.limits.max_tables){
+            return Err(error("projection catalog limit"));
+        }
+        if projection.catalog.keys().any(|name|self.catalog.contains_key(name)){
+            return Err(error("knowledge projection table name collision"));
+        }
+        self.catalog.extend(projection.catalog);
+        Ok(())
+    }
+
     pub(crate) fn execute_snapshot_select(&mut self,statement:&str)->Result<ResultSet,DatabaseError>{
         let stmt=sql::parse_with_types(statement,&self.type_aliases).map_err(DatabaseError::Sql)?;
         match stmt{
