@@ -82,6 +82,18 @@ All identifiers and capacities here are illustrative. C0 and C1 are mandatory, b
 
 The receipt lists each supplied source revision and whether it is a root, dependency, deferred, or noise. Recover a folded source through `expand` with the same commit, key and digest. A changed revision is rejected, never silently replaced. The expanded budget counts payload bytes even when content is cached or shared by aliases; separate logical, transfer and metadata limits remain available. No tokenizer, model-quality guarantee or semantic summarization is provided. Profile calibration and overall prompt/token overhead belong to the caller.
 
+## Persistent computation
+
+Use `materialize_graph` with the current branch head and a single-output `ReasonGraph` to persist a deterministic computation under a content-addressed recipe key. Example for an empty store:
+
+```json
+{"op":"materialize_graph","branch":"main","expected":"0","graph":{"nodes":[{"type":"integer","value":"6"},{"type":"integer","value":"7"},{"type":"apply","operation":"integer_multiply","operands":["0","1"]}],"outputs":["2"]}}
+```
+
+The same graph with the same pinned input revisions produces the same artifact identity. The write returns metadata only. Existing materializations are compared against an evaluated result (using the bounded execution cache where possible) and do not create another commit.
+
+Use `lookup_materialized_graph` with the graph and selected commit for a fast read without arithmetic execution. Optional `include_payload: true` returns the stored bytes. The lookup checks exact recipe equality, dependency pins, provenance and freshness. Its assurance is explicitly `freshness_only`: a raw writer or untrusted import can forge a consistent-looking artifact. Use `materialize_graph` for arithmetic comparison or the existing `verify_graph` operation for independent cold replay before relying on untrusted results. Rebind the input revisions after changes; never silently use stale artifacts. Historical artifacts remain retrievable at their original snapshots.
+
 ## Error handling
 
 For `stale_head`, reread the head and reconcile the change before issuing another write. For `stale_revision`, recover current evidence rather than rewriting the original claim. For `review_required`, resolve missing or stale premises. Do not automatically retry `publication_uncertain`, `poisoned` or `storage_error`: close the process, reopen the store and inspect the committed state first.
