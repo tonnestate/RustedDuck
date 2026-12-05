@@ -16,6 +16,8 @@ use std::fmt::Write as _;
 mod delta;
 mod sql_delta;
 mod bridge;
+mod freshness;
+pub use freshness::{SqlObservationStatus,SqlAffectedObject,SqlFreshnessReport,SqlObservationCheck};
 use crate::version::transaction::Savepoint;
 
 const MAGIC:&[u8;8]=b"RDPAIR01";
