@@ -176,13 +176,11 @@ use the native typed aggregate accumulator and canonical interval
 equality; they are charged against group count and byte limits.
 COUNT(*) counts the selected row even if its carrier column is NULL.
 
-Unordered DISTINCT retains one canonical row key across all batches.
-ORDER BY with LIMIT retains at most OFFSET+LIMIT candidates using the
-native comparator and bounded heap; an unbounded sort retains rows
-only up to the configured factor and byte limits. GROUP BY aggregates
-consume the input before emitting bounded result batches. These are
-blocking stateful operators with streamed input, not a fully pipelined
-or disk-spilling query engine. All LIMIT/OFFSET processing is global.
+DISTINCT and GROUP BY use bounded hash-partitioned sorted runs. Global
+aggregates without grouping retain their incremental accumulator path.
+ORDER BY uses a bounded heap or external sorted runs. Stateful operators
+may consume all input before emitting output; this is not a fully
+pipelined planner. All LIMIT/OFFSET processing is global.
 
 Pushdown includes exact integer, text and Boolean predicates, with
 SQL three-valued logic. Safe top-level conjunctions may push only their
@@ -204,8 +202,9 @@ The explicit streaming planner composes UNION [ALL], INTERSECT [ALL]
 and EXCEPT [ALL] with native lossless schema alignment, including
 UNION [ALL] BY NAME, missing-column NULLs and deterministic scalar
 SELECT/VALUES operands. UNION ALL concatenates branches without a
-growing set state; other forms retain bounded canonical key sets or
-right-side multiplicities. Global ORDER BY, LIMIT and OFFSET apply
+growing set state; other forms partition both bags into temporary sorted
+runs and resolve exact membership and multiplicities per hash bucket.
+Global ORDER BY, LIMIT and OFFSET apply
 after the compound operator. A compound stream is bounded to 64 set
 nodes and 64 levels; CTE-scoped and other unsupported branch shapes
 remain on the general executor.
@@ -218,15 +217,36 @@ build occurrence and emits unmatched build rows only after all probe
 blocks are consumed; WHERE does not determine ON match membership.
 Self-joins use distinct internal relation keys. Join fanout controls
 the probe block size and remains subject to native resource limits.
-Build sources may be materialized; the implementation is not a
-partitioned external hash join. The join path currently reads complete
-probe schemas rather than pushing a join-specific projection.
+The native probe path also supports INNER/LEFT chains of up to sixteen
+relations with independent immutable build snapshots and admitted
+deterministic computed ON expressions. RIGHT/FULL stages inside a
+multiway chain are not yet partitioned.
+
+For two-relation equijoins with identical admitted logical key domains,
+large native build sides or repeatable external build providers use
+an external hash-partitioned path. Both inputs are streamed into
+independent bounded runs with a shared key hash; complete matching
+hash buckets are coalesced and evaluated by the native JOIN kernel.
+Exact key equality, residual ON/WHERE evaluation, duplicates and
+outer/semi/anti membership remain native. NULL equality keys are spread
+across buckets because they cannot match. This path requests only
+bound source columns, and pushes safe INNER WHERE conjuncts without
+removing the native residual. Unsupported key domains and comparison
+joins retain the bounded native snapshot path. A single heavy key
+still has explicit row/byte/fanout limits; multiway build spill is open.
 
 Unordered windows support ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK,
 CUME_DIST and admitted constant-offset LAG, including PARTITION BY.
 Partition counters and LAG buffers survive across source batches.
-An internal window ORDER BY, LEAD, explicit frames, FILTER, dynamic
-offset/default and IGNORE NULLS need additional execution machinery.
+Window calls with a common PARTITION BY domain can additionally use
+external repartitioning followed by the native complete-partition
+window kernel. This admits native ordered windows, LEAD, frames,
+supported FILTER/IGNORE NULLS and deterministic auxiliary arguments.
+QUALIFY runs after window evaluation on each complete partition.
+Projection pushdown retains window dependencies and a private
+source ordinal restores output order without exposing that ordinal.
+Different partition domains in the same query and very large
+individual partitions are not covered by this path.
 
 Global ORDER BY over admitted projected outputs uses bounded top-K
 for small limits, and switches to external sorted runs under memory
@@ -242,18 +262,31 @@ can leave temporary files for system cleanup.
 
 These additions cover the explicit Rust reader and the existing
 C, Python and Node streaming adapters without new dependencies.
-GROUP BY/DISTINCT/set hash states and join build snapshots do not
-yet spill. General multi-relation plans, ordered/framed windows,
-grouping sets, HAVING, DISTINCT ON, hidden sort keys, CTEs and subqueries
-remain outside the admitted streaming subset. Complete DuckDB ABI
-and language API compatibility is not established.
+DISTINCT, grouped aggregation and non-UNION-ALL bag operators use
+the same temporary sorter to partition exact logical keys. A hash
+only chooses a bucket; native equality distinguishes collisions.
+Source ordinals preserve first occurrences and per-group accumulator
+order, and the final output is sorted/sliced globally. Resource
+limits apply per sorter and per resident collision bucket; a single
+group's DISTINCT-aggregate support remains bounded in memory.
+Temporary input and output sorters can coexist, each with its own
+128-run and 1 GiB limit. JOIN buckets and complete window partitions
+have additional native row/work limits.
+
+General RIGHT/FULL multiway chains, heavy-key external JOINs,
+multiple distinct window partition domains, grouping sets, HAVING,
+DISTINCT ON, hidden sort keys, CTEs and subqueries remain outside
+the admitted streaming subset. Complete DuckDB ABI and language
+API compatibility is not established.
 
 Native differential regression fixtures cover duplicate and NULL bag
 multiplicities, BY NAME alignment, all six two-way join kinds,
 unmatched FULL JOIN occurrences, partitioned windows and scalar
-operands. A separate forced-spill test covers merging, exact COUNT
-value variants and temporary-file cleanup. Build and execution are
-not yet verified.
+operands. New forced-spill and differential fixtures cover multiway
+joins, external equijoin projection/filter requests, ordered/framed
+windows, QUALIFY, grouped and set hash states, collision buckets,
+exact COUNT value variants and temporary-file cleanup. Build and
+execution are not yet verified.
 
 ## Type scope
 
@@ -298,8 +331,10 @@ not retained by the native UTC domain.
 
 Untyped Arrow Null imports as nullable INTEGER; its original Null
 schema is not retained. Remaining gaps include other physical encodings
-and logical domains, streaming for remaining complex joins, compound scopes and ordered/framed windows,
-external spill for hash states and join builds, and repeatable one-shot sources,
+and logical domains, streaming for remaining complex joins, compound
+scopes and multiple window partition domains, external spill for
+individual heavy-key/group states and multiway build sides, and
+repeatable one-shot sources,
 full provider pushdown coverage and complete DuckDB registration semantics,
 DuckDB-specific Arrow C ABI and remaining language-binding parity,
 zero-copy support for additional physical types and native word-mask normalization,
