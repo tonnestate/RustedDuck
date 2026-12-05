@@ -79,6 +79,19 @@ impl PersistentResults{
     pub(super) fn persisted(&self,head:Head)->bool{
         !self.memo.is_empty()&&self.bound==Some(binding(head))
     }
+    /// Explicit purge of the derived cache. Do not treat an advisory
+    /// write failure as proof that an old file was removed.
+    pub(super) fn clear(&mut self,root:&Path)->io::Result<()>{
+        for name in [NAME,TEMP]{
+            match fs::remove_file(root.join(name)){
+                Ok(())=>{},
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+                Err(e)=>return Err(e),
+            }
+        }
+        *self=Self::default();
+        File::open(root)?.sync_all()
+    }
     pub(super) fn replace(&mut self,root:&Path,head:Head,l:Limits,next:PairedResultMemo){
         if self.persisted(head)&&self.memo.same_entries(&next){return;}
         self.memo=next;
