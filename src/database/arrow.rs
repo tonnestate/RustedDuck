@@ -203,6 +203,22 @@ fn array(t:LogicalType,values:&[Value])->Result<ArrayRef,ArrowError>{
         Blob=>{let mut b=arrow_array::builder::BinaryBuilder::new();for v in values{match v{
             Value::Null=>b.append_null(),Value::Blob(s)=>b.append_value(s.as_ref()),_=>return Err(mismatch())
         }}Arc::new(b.finish())}
+        TimeTz=>{
+            let mut b=arrow_array::builder::StringBuilder::new();
+            for v in values{match v{
+                Value::Null=>b.append_null(),
+                Value::TimeTz(n) if crate::temporal::decode_time_tz(*n).is_some()=>b.append_value(crate::temporal::format_time_tz(*n)),
+                _=>return Err(mismatch()),
+            }}
+            Arc::new(b.finish())
+        }
+        BitString=>{
+            let mut b=arrow_array::builder::BinaryBuilder::new();
+            for v in values{match v{
+                Value::Null=>b.append_null(),Value::BitString(n) if crate::bitstring::valid(n)=>b.append_value(n.as_ref()),_=>return Err(mismatch()),
+            }}
+            Arc::new(b.finish())
+        }
         Date=>val!(Date32Array,Value::Date(v)=>*v),
         Time=>Arc::new(Time64MicrosecondArray::from(nullable_values(values,|v|match v{
             Value::Time(n) if (0..crate::temporal::MICROS_PER_DAY).contains(n)=>Ok(*n),_=>Err(mismatch())
@@ -336,22 +352,6 @@ fn value(a:&dyn Array,t:LogicalType,i:usize)->Result<Value,ArrowError>{
         }
         Varchar=>Value::Text(match a.data_type(){DataType::LargeUtf8=>Arc::from(down::<LargeStringArray>(a)?.value(i)),DataType::Utf8View=>Arc::from(down::<StringViewArray>(a)?.value(i)),_=>Arc::from(down::<StringArray>(a)?.value(i))}),
         Blob=>Value::Blob(match a.data_type(){DataType::LargeBinary=>Arc::from(down::<LargeBinaryArray>(a)?.value(i)),DataType::BinaryView=>Arc::from(down::<BinaryViewArray>(a)?.value(i)),DataType::FixedSizeBinary(_)=>Arc::from(down::<FixedSizeBinaryArray>(a)?.value(i)),_=>Arc::from(down::<BinaryArray>(a)?.value(i))}),
-        TimeTz=>{
-            let mut b=arrow_array::builder::StringBuilder::new();
-            for v in values{match v{
-                Value::Null=>b.append_null(),
-                Value::TimeTz(n) if crate::temporal::decode_time_tz(*n).is_some()=>b.append_value(crate::temporal::format_time_tz(*n)),
-                _=>return Err(mismatch()),
-            }}
-            Arc::new(b.finish())
-        }
-        BitString=>{
-            let mut b=arrow_array::builder::BinaryBuilder::new();
-            for v in values{match v{
-                Value::Null=>b.append_null(),Value::BitString(n) if crate::bitstring::valid(n)=>b.append_value(n.as_ref()),_=>return Err(mismatch()),
-            }}
-            Arc::new(b.finish())
-        }
         TimeTz=>{
             let Value::Text(s)=value(a,Varchar,i)?else{return Err(mismatch());};
             Value::TimeTz(crate::temporal::parse_time_tz(&s).map_err(invalid)?)
@@ -546,10 +546,21 @@ fn export_block(schema:SchemaRef,entry:&Entry,block:&crate::predicate::Predicate
     let mut arrays:Vec<ArrayRef>=Vec::with_capacity(entry.types.len());
     let mut bytes=0usize;let mut payload=0usize;
     for (i,&ty) in entry.types.iter().enumerate(){
+        let column=block.column(wide::start(&entry.types,i));
+        let shared=column.and_then(|c|c.arrow_native(ty)).filter(|a|{
+            if a.data_type()!=schema.field(i).data_type(){return false;}
+            // Native SQL canonicalizes signed zero and NaN payloads.
+            // Reuse IEEE values only if their public representation agrees.
+            if let Some(f)=a.as_any().downcast_ref::<Float32Array>(){
+                return (0..f.len()).all(|i|f.is_null(i)||f.value(i).to_bits()==crate::numeric::float_from_key(crate::numeric::float_key(f.value(i))).to_bits());
+            }
+            if let Some(f)=a.as_any().downcast_ref::<Float64Array>(){
+                return (0..f.len()).all(|i|f.is_null(i)||f.value(i).to_bits()==crate::numeric::double_from_key(crate::numeric::double_key(f.value(i))).to_bits());
+            }
+            true
+        });
         #[cfg(target_endian="little")]
-        let shared=block.column(wide::start(&entry.types,i)).and_then(|c|shared_physical(c,ty));
-        #[cfg(not(target_endian="little"))]
-        let shared:Option<ArrayRef>=None;
+        let shared=shared.or_else(||column.and_then(|c|shared_physical(c,ty)));
         let a=if let Some(a)=shared{a}else{
             let item=sql::ReturnItem::Column(sql::Name{qualifier:None,column:entry.names[i].clone()},None);
             let mut out=super::returning::Output::bind(entry,"",Some(vec![item]),block.row_count()).map_err(db_error)?;
@@ -639,6 +650,10 @@ fn shared_import_blocks(batch:&RecordBatch,entry:&Entry,dictionary:&mut crate::t
                 columns.push(c);
             }else{
                 let a=batch.column(i);
+                if let Some(c)=Column::from_arrow_native(a.slice(start,len),ty).map_err(crate::query::QueryError::from)?{
+                    if required&&c.validity_words().is_some(){return Err(error("NOT NULL constraint violation"));}
+                    columns.push(c);continue;
+                }
                 let width=if ty.is_wide(){2}else{1};
                 let mut native=vec![Vec::with_capacity(len);width];
                 for row in start..start+len{
@@ -912,6 +927,28 @@ mod tests{
         assert!(rows(&mut db,"SELECT x FROM child").is_empty());
         db.import_arrow("main","child",RecordBatchIterator::new(vec![Ok(good)],schema),ImportMode::Append).unwrap();
         assert_eq!(rows(&mut db,"SELECT x FROM child"),vec![vec![Value::Integer(1)],vec![Value::Integer(2)]]);
+    }
+    #[test]
+    fn narrow_arrow_arrays_keep_values_and_ordered_native_coordinates(){
+        let mut db=Database::default();
+        let ints=Int32Array::from(vec![Some(-2),None,Some(9)]);
+        let unsigned=UInt64Array::from(vec![0,u64::MAX,1u64<<63]);
+        let floats=Float64Array::from(vec![-2.5,0.0,9.0]);
+        let bools=BooleanArray::from(vec![Some(true),None,Some(false)]);
+        let dates=Date32Array::from(vec![-1,0,9]);
+        let p=ints.values().as_ptr();let u=unsigned.values().as_ptr();let f=floats.values().as_ptr();
+        let d=dates.values().as_ptr();let b=bools.values().inner().as_ptr();
+        let schema=Arc::new(Schema::new(vec![Field::new("x",DataType::Int32,true),Field::new("u",DataType::UInt64,true),
+            Field::new("f",DataType::Float64,true),Field::new("b",DataType::Boolean,true),Field::new("d",DataType::Date32,true)]));
+        let batch=RecordBatch::try_new(schema.clone(),vec![Arc::new(ints),Arc::new(unsigned),Arc::new(floats),Arc::new(bools),Arc::new(dates)]).unwrap();
+        db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(batch)],schema),ImportMode::Create).unwrap();
+        let out=db.arrow_table("main","t").unwrap().next().unwrap().unwrap();
+        assert_eq!(down::<Int32Array>(out.column(0).as_ref()).unwrap().values().as_ptr(),p);
+        assert_eq!(down::<UInt64Array>(out.column(1).as_ref()).unwrap().values().as_ptr(),u);
+        assert_eq!(down::<Float64Array>(out.column(2).as_ref()).unwrap().values().as_ptr(),f);
+        assert_eq!(down::<BooleanArray>(out.column(3).as_ref()).unwrap().values().inner().as_ptr(),b);
+        assert_eq!(down::<Date32Array>(out.column(4).as_ref()).unwrap().values().as_ptr(),d);
+        assert_eq!(rows(&mut db,"SELECT x FROM t WHERE u>9223372036854775807 AND f>=0"),vec![vec![Value::Null],vec![Value::Integer(9)]]);
     }
     #[test]
     fn typed_query_keeps_empty_schema_and_nullable_values(){
