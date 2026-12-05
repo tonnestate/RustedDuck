@@ -1187,6 +1187,17 @@ impl ArrowSqlScan{
         }
         RecordBatch::try_new(self.output.clone(),arrays).map_err(arrow_error)
     }
+    /// Typed metadata and owned logical batches for native clients.
+    /// No Arrow encoding/decoding roundtrip is required. Do not mix
+    /// logical and RecordBatch iteration on one result cursor.
+    pub fn logical_schema(&self)->(&[String],&[T]){(&self.columns,&self.types)}
+    pub fn next_logical_batch(&mut self)->Result<Option<Vec<Vec<Value>>>,DatabaseError>{
+        if self.failed{return Ok(None);}
+        let result=self.next_rows_inner(false).map(|r|r.map(|(rows,_)|rows));
+        if result.is_err(){self.failed=true;self.reader=None;self.pending=None;self.compound=None;self.join=None;
+            self.partitioned=None;self.partition_join=None;self.aggregate=None;self.window=None;self.sorted=None;self.spill=None;}
+        result
+    }
     pub(in crate::database) fn collect_sql(mut self)->Result<(Vec<T>,ResultSet),DatabaseError>{
         let mut rows=Vec::new();
         while let Some((batch,_))=self.next_rows_inner(false)?{
