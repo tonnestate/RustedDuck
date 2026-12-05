@@ -660,6 +660,9 @@ pub(in crate::database) fn scalar_unit(q:&Select)->bool{
     q.set_ops.is_empty()&&q.ctes.is_empty()&&q.relations.len()==1&&q.relations[0].alias=="\0.scalar_unit"&&
     q.filter.is_none()&&!grouped(q)&&q.items.iter().all(|i|matches!(i,Item::Expression(e) if stream_scalar(e)))
 }
+pub(in crate::database) fn set_node_count(q:&Select)->usize{
+    q.set_ops.iter().fold(q.set_ops.len(),|n,(_,rhs)|n.saturating_add(set_node_count(rhs)))
+}
 pub(in crate::database) fn named_projection_valid(q:&Select)->bool{
     q.items.iter().zip(&q.aliases).all(|(item,a)|matches!(item,Item::Star|Item::Column(_))||a.is_some())&&
     q.set_ops.iter().all(|(_,rhs)|named_projection_valid(rhs))
@@ -702,7 +705,14 @@ impl ArrowSqlScan{
             }else{items.push(item.clone());aliases.push(alias.clone());}
         }
         query.items=items;query.aliases=aliases;query.distinct_args=vec![false;query.items.len()];
-        if swap{query.relations.swap(0,1);query.joins[0]=JoinType::Left;}
+        if swap{
+            query.relations.swap(0,1);query.joins[0]=JoinType::Left;
+            for (a,b) in &mut query.equalities{std::mem::swap(a,b);}
+            for (a,op,b) in &mut query.range_comparisons{
+                std::mem::swap(a,b);
+                *op=match *op{Compare::Lt=>Compare::Gt,Compare::Le=>Compare::Ge,Compare::Gt=>Compare::Lt,Compare::Ge=>Compare::Le,v=>v};
+            }
+        }
         query.relations[0].table=JOIN_PROBE.into();query.relations[1].table=JOIN_BUILD.into();
         query.main_tables.clear();query.order.clear();query.limit=None;query.offset=0;query.distinct=None;
         let full=if q.joins[0]==JoinType::Full{
@@ -830,6 +840,7 @@ impl ArrowSqlScan{
             distinct:q.distinct.as_ref().map(|_|std::collections::HashSet::new()),distinct_bytes:0,aggregate,window,scan_types,scan_columns,sort,sorted:None,sort_cap,spill:None}))
     }
     fn next_rows_inner(&mut self,export:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
+        if self.failed{return Ok(None);}
         if self.spill.is_some(){return self.next_spill();}
         if self.aggregate.is_some(){return self.next_aggregate();}
         if self.reader.is_none()&&self.sorted.is_some(){return self.next_group_output();}
@@ -946,12 +957,12 @@ impl ArrowSqlScan{
         if self.remaining==Some(0){self.reader=None;self.pending=None;self.compound=None;self.join=None;self.spill=None;return Ok(None);}
         if self.sorted.is_none(){
             let keys=self.sort.clone();
-            let make_spill=||spill::SpillBuilder::new(self.output.clone(),self.types.clone(),keys.clone(),self.limits.max_factor_rows.min(65_536));
+            let run_rows=self.limits.max_factor_rows.min(65_536);
             // Unbounded ORDER BY uses sorted runs. A small LIMIT keeps
             // the native top-K heap until memory pressure justifies a
             // spill. Discarded heap rows cannot re-enter the global
             // top K, because the worst retained key only improves.
-            let mut external=if self.remaining.is_none()||self.sort_cap>65_536{Some(make_spill())}else{None};
+            let mut external=if self.remaining.is_none()||self.sort_cap>65_536{Some(spill::SpillBuilder::new(self.output.clone(),self.types.clone(),keys.clone(),run_rows))}else{None};
             let mut heap=std::collections::BinaryHeap::<crate::database::RankedRow<'_>>::new();
             let mut bytes=0usize;
             let charge=|row:&[Value]|row.iter().map(row_charge).fold(64usize,usize::saturating_add);
