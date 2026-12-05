@@ -138,6 +138,29 @@ impl Database{
         }
     }
 
+    /// Evaluate a native SELECT on one detached, immutable input block.
+    /// Only the incremental planner may call this, after binding and
+    /// checking the restricted algebraic shape of the query.
+    fn paired_partial_select(&self,table:&str,id:Option<usize>,select:&Select)->Result<ResultSet,DatabaseError>{
+        let entry=self.catalog.get(table).ok_or_else(||error("partial table missing"))?;
+        let mut blocks=Vec::new();let mut rows=0;
+        if let Some(id)=id{
+            let block=entry.table.block_at(id)?;
+            rows=block.row_count();
+            let columns=(0..block.column_count()).map(|i|block.column(i).expect("bound column").clone()).collect();
+            blocks.push(crate::predicate::PredicateBlock::from_columns(rows,columns,cache_limit()).map_err(QueryError::from)?);
+        }
+        let mut db=Database::new(self.limits);
+        db.type_aliases=self.type_aliases.clone();
+        db.catalog.insert(table.to_owned(),Entry{
+            names:entry.names.clone(),types:entry.types.clone(),rows,
+            dictionary:entry.dictionary.clone(),defaults:entry.defaults.clone(),
+            not_null:entry.not_null.clone(),checks:entry.checks.clone(),keys:entry.keys.clone(),
+            foreign:entry.foreign.clone(),table:Table::new(entry.table.column_count(),blocks)?,
+        });
+        db.select(select.clone())
+    }
+
     pub(crate) fn execute_snapshot_select(&mut self,statement:&str)->Result<ResultSet,DatabaseError>{
         let stmt=sql::parse_with_types(statement,&self.type_aliases).map_err(DatabaseError::Sql)?;
         match stmt{
