@@ -694,7 +694,7 @@ mod difference_tests{
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum CalendarCall{MakeDate,MakeTime,MakeTimestamp,MakeTimestampMs,MakeTimestampNs,LastDay,Epoch,EpochMs,EpochUs,EpochNs,Julian,DayName,MonthName,DynamicPart,DynamicTrunc,DynamicDiff,DynamicSub,ToInterval(Part),ToTimestamp,NormalizedInterval,TimeBucket,MakeTimestampTz,TimezoneConvert}
+pub(crate) enum CalendarCall{MakeDate,MakeTime,MakeTimestamp,MakeTimestampMs,MakeTimestampNs,LastDay,Epoch,EpochMs,EpochUs,EpochNs,Julian,DayName,MonthName,DynamicPart,DynamicTrunc,DynamicDiff,DynamicSub,ToInterval(Part),ToTimestamp,NormalizedInterval,TimeBucket,MakeTimestampTz,TimezoneConvert,Age}
 impl CalendarCall{
     pub(crate) fn parse(s:&str)->Option<Self>{
         use CalendarCall::*;
@@ -710,7 +710,7 @@ impl CalendarCall{
             "to_seconds"=>ToInterval(Part::Second),"to_milliseconds"=>ToInterval(Part::Millisecond),
             "to_microseconds"=>ToInterval(Part::Microsecond),
             "to_timestamp"=>ToTimestamp,"normalized_interval"=>NormalizedInterval,"time_bucket"=>TimeBucket,"make_timestamptz"=>MakeTimestampTz,
-            "last_day"=>LastDay,"epoch"=>Epoch,"epoch_ms"=>EpochMs,"epoch_us"=>EpochUs,"epoch_ns"=>EpochNs,
+            "age"=>Age,"last_day"=>LastDay,"epoch"=>Epoch,"epoch_ms"=>EpochMs,"epoch_us"=>EpochUs,"epoch_ns"=>EpochNs,
             _=>return None,
         })
     }
@@ -727,11 +727,11 @@ impl CalendarCall{
                 Part::Week=>"to_weeks",Part::Day=>"to_days",Part::Hour=>"to_hours",Part::Minute=>"to_minutes",
                 Part::Second=>"to_seconds",Part::Millisecond=>"to_milliseconds",Part::Microsecond=>"to_microseconds",
                 _=>"unsupported_interval_unit",
-            },ToTimestamp=>"to_timestamp",NormalizedInterval=>"normalized_interval",TimeBucket=>"time_bucket",MakeTimestampTz=>"make_timestamptz",TimezoneConvert=>"timezone"}
+            },ToTimestamp=>"to_timestamp",NormalizedInterval=>"normalized_interval",TimeBucket=>"time_bucket",MakeTimestampTz=>"make_timestamptz",TimezoneConvert=>"timezone",Age=>"age"}
     }
     pub(crate) fn accepts_arity(self,n:usize)->bool{
         use CalendarCall::*;
-        match self{MakeDate|MakeTime|DynamicDiff|DynamicSub=>n==3,DynamicPart|DynamicTrunc=>n==2,TimeBucket=>n==2||n==3,TimezoneConvert=>n==2,MakeTimestampTz=>n==1||n==6||n==7,MakeTimestamp=>n==1||n==6,_=>n==1}
+        match self{MakeDate|MakeTime|DynamicDiff|DynamicSub=>n==3,DynamicPart|DynamicTrunc|Age=>n==2,TimeBucket=>n==2||n==3,TimezoneConvert=>n==2,MakeTimestampTz=>n==1||n==6||n==7,MakeTimestamp=>n==1||n==6,_=>n==1}
     }
     pub(crate) fn is_dynamic(self)->bool{matches!(self,Self::DynamicPart|Self::DynamicTrunc|Self::DynamicDiff|Self::DynamicSub)}
     pub(crate) fn is_constructor(self)->bool{matches!(self,Self::MakeDate|Self::MakeTime|Self::MakeTimestamp|Self::MakeTimestampMs|Self::MakeTimestampNs|Self::MakeTimestampTz)}
@@ -740,7 +740,7 @@ impl CalendarCall{
         use CalendarCall::*;
         match self{MakeDate|LastDay=>LogicalType::Date,MakeTime=>LogicalType::Time,MakeTimestamp|MakeTimestampMs=>LogicalType::Timestamp,
             MakeTimestampNs=>LogicalType::TimestampNs,DynamicTrunc=>LogicalType::Timestamp,Epoch|Julian=>LogicalType::Double,
-            ToTimestamp|MakeTimestampTz=>LogicalType::TimestampTz,TimeBucket|TimezoneConvert=>LogicalType::Timestamp,ToInterval(_)|NormalizedInterval=>LogicalType::Interval,
+            ToTimestamp|MakeTimestampTz=>LogicalType::TimestampTz,TimeBucket|TimezoneConvert=>LogicalType::Timestamp,ToInterval(_)|NormalizedInterval|Age=>LogicalType::Interval,
             DayName|MonthName=>LogicalType::Varchar,_=>LogicalType::BigInt}
     }
     pub(crate) fn construct(self,ints:&[i64],seconds:Option<f64>)->Result<i64,String>{
@@ -762,8 +762,28 @@ impl CalendarCall{
             _=>Err("invalid temporal constructor arguments".into()),
         }
     }
+    pub(crate) fn interval_epoch(self,v:Interval)->Result<i64,String>{
+        use CalendarCall::*;
+        if self==Epoch{
+            let years=i64::from(v.months)/12;
+            let days=365*years+30*(i64::from(v.months)%12)+i64::from(v.days);
+            let seconds=days*86_400+years*21_600;
+            return Ok(crate::numeric::double_key(seconds as f64+v.micros as f64/1_000_000.0));
+        }
+        let scale=if self==EpochMs{1000}else{1};
+        let month=i64::from(v.months).checked_mul(30*MICROS_PER_DAY/scale).ok_or("INTERVAL epoch overflow")?;
+        let day=i64::from(v.days).checked_mul(MICROS_PER_DAY/scale).ok_or("INTERVAL epoch overflow")?;
+        let value=(v.micros/scale).checked_add(month).and_then(|n|n.checked_add(day)).ok_or("INTERVAL epoch overflow")?;
+        match self{EpochMs|EpochUs=>Ok(value),EpochNs=>value.checked_mul(1000).ok_or("INTERVAL epoch overflow".into()),
+            _=>Err("unsupported INTERVAL epoch function".into())}
+    }
     pub(crate) fn unary(self,ty:LogicalType,v:i64)->Result<Option<i64>,String>{
         use CalendarCall::*;
+        if ty==LogicalType::TimeTz{
+            if !matches!(self,Epoch|EpochMs|EpochUs|EpochNs){return Err("unsupported TIMETZ function".into());}
+            let(local,_)=decode_time_tz(v).ok_or("invalid TIMETZ")?;
+            return self.unary(LogicalType::Time,local);
+        }
         let infinite=match ty{
             LogicalType::Date=>v==i64::from(i32::MIN)||v==i64::from(i32::MAX),
             LogicalType::Time=>false,
@@ -1331,5 +1351,52 @@ mod utc_timestamp_function_tests{
         assert_eq!(CalendarCall::MakeTimestampTz.construct(&[1970,1,1,0,0],Some(0.25)),Ok(250_000));
         assert!(require_utc_zone("Etc/UTC").is_ok());
         assert!(require_utc_zone("Europe/Berlin").is_err());
+    }
+}
+
+
+/// Symbolic calendar difference: borrow a negative time component into
+/// days, then borrow days using the earlier operand's calendar month.
+pub(crate) fn calendar_age(left:i64,right:i64)->Result<Option<Interval>,String>{
+    if [left,right].iter().any(|&v|v==i64::MIN||v==i64::MAX){return Ok(None);}
+    if left<right{
+        return calendar_age(right,left)?.map(|v|v.checked_neg().ok_or("AGE overflow".into())).transpose();
+    }
+    let(y1,m1,d1)=civil_parts(timestamp_to_date(left));
+    let(y2,m2,d2)=civil_parts(timestamp_to_date(right));
+    let mut months=(y1-y2)*12+m1-m2;
+    let mut days=d1-d2;
+    let micros=left.rem_euclid(MICROS_PER_DAY)-right.rem_euclid(MICROS_PER_DAY);
+    if micros<0{days-=1;}
+    while days<0{
+        days+=month_days(y2,m2);
+        months-=1;
+    }
+    Ok(Some(Interval{
+        months:i32::try_from(months).map_err(|_|"AGE month overflow")?,
+        days:i32::try_from(days).map_err(|_|"AGE day overflow")?,
+        micros:micros.rem_euclid(MICROS_PER_DAY),
+    }))
+}
+#[cfg(test)]
+mod age_and_interval_epoch_tests{
+    use super::*;
+    #[test]
+    fn symbolic_calendar_borrows_and_sign(){
+        let a=parse_timestamp("2024-02-29 12:00:00").unwrap();
+        let b=parse_timestamp("2024-01-31 13:00:00").unwrap();
+        let v=Interval{months:0,days:28,micros:23*3_600_000_000};
+        assert_eq!(calendar_age(a,b),Ok(Some(v)));
+        assert_eq!(calendar_age(b,a),Ok(v.checked_neg()));
+        assert_eq!(calendar_age(a,a),Ok(Some(Interval{months:0,days:0,micros:0})));
+        assert_eq!(calendar_age(i64::MAX,b),Ok(None));
+    }
+    #[test]
+    fn epoch_units_have_distinct_month_conventions(){
+        let v=Interval{months:12,days:0,micros:0};
+        assert_eq!(CalendarCall::Epoch.interval_epoch(v),Ok(crate::numeric::double_key(31_557_600.0)));
+        assert_eq!(CalendarCall::EpochUs.interval_epoch(v),Ok(31_104_000_000_000));
+        assert_eq!(CalendarCall::EpochMs.interval_epoch(Interval{months:0,days:1,micros:-1}),Ok(86_400_000));
+        assert!(CalendarCall::EpochNs.interval_epoch(Interval{months:i32::MAX,days:0,micros:0}).is_err());
     }
 }
