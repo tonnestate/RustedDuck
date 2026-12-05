@@ -140,7 +140,7 @@ pub(super) fn merge(name:&str,current:&Entry,current_index:&RowIndex,
                 kept.push(id);extend_ranges(&current.table,id,&mut ranges)?;
                 disk_index.extend_from_slice(&current_index[offset..end]);
             }else{
-                resident.push(copy_block(&current.table.block_at(id)?)?);
+                resident.push(copy_block(&*current.table.block_at(id)?)?);
                 resident_index.extend_from_slice(&current_index[offset..end]);
             }
             offset=end;continue;
