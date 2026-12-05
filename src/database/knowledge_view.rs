@@ -124,6 +124,19 @@ impl Database{
         Some((r.table.clone(),columns))
     }
 
+    /// Conservative mutation footprint used only for cache eviction.
+    /// No FOREIGN KEY catalog, query-derived mutation, type change,
+    /// rename, or unfamiliar statement may retain another table's pins.
+    pub(crate) fn paired_mutation_table(&self,statement:&str)->Option<String>{
+        if self.catalog.values().any(|entry|!entry.foreign.is_empty()){return None;}
+        let stmt=sql::parse_with_types(statement,&self.type_aliases).ok()?;
+        match stmt{
+            Statement::Insert(name,..)|Statement::Update(name,..)|Statement::Delete(name,..)=>Some(name),
+            Statement::Create(name,_,_,_,foreign) if foreign.is_empty()=>Some(name),
+            _=>None,
+        }
+    }
+
     pub(crate) fn execute_snapshot_select(&mut self,statement:&str)->Result<ResultSet,DatabaseError>{
         let stmt=sql::parse_with_types(statement,&self.type_aliases).map_err(DatabaseError::Sql)?;
         match stmt{
