@@ -6,6 +6,12 @@ use std::io::{self,BufRead,Write};
 fn main()->io::Result<()>{
     let mut args=std::env::args_os().skip(1);
     let first=args.next();
+    if first.as_deref()==Some(std::ffi::OsStr::new("--verify-external")){
+        #[cfg(unix)]
+        return verify_external_cli(args);
+        #[cfg(not(unix))]
+        return Err(io::Error::new(io::ErrorKind::Unsupported,"durable memory requires Unix"));
+    }
     if first.as_deref()==Some(std::ffi::OsStr::new("--memory")){
         let directory=args.next().map(PathBuf::from)
             .ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"usage: rustedduck --memory <directory>"))?;
@@ -25,6 +31,56 @@ fn main()->io::Result<()>{
         return Err(io::Error::new(io::ErrorKind::Unsupported,"unified storage requires Unix"));
     }
     sql_cli(first.into_iter().chain(args))
+}
+
+#[cfg(unix)]
+fn verify_external_cli(mut args:impl Iterator<Item=std::ffi::OsString>)->io::Result<()>{
+    use rustedduck::version::{DurableVersionStore,DurableVersionLimits,UnifiedDatabase,UnifiedLimits,
+        ExternalProviders,LocalBlobProvider,LocalGitProvider};
+    const USAGE:&str="usage: rustedduck --verify-external memory|unified DIRECTORY COMMIT NAME PROVIDER git|blob PATH MAX_BYTES";
+    fn next_text(args:&mut impl Iterator<Item=std::ffi::OsString>)->io::Result<String>{
+        args.next().and_then(|v|v.into_string().ok()).ok_or_else(||invalid_cli(USAGE))
+    }
+    let mode=next_text(&mut args)?;
+    let dir=args.next().map(PathBuf::from).ok_or_else(||invalid_cli(USAGE))?;
+    let at=next_text(&mut args)?;
+    // Reuse the existing strict commit-ID parsing via the historical query.
+    if at.is_empty() || (at.len()>1 && at.starts_with('0')) || !at.bytes().all(|b|b.is_ascii_digit()){
+        return Err(invalid_cli("invalid commit ID"));
+    }
+    let name=next_text(&mut args)?;
+    let provider=next_text(&mut args)?;
+    let kind=next_text(&mut args)?;
+    let path=args.next().map(PathBuf::from).ok_or_else(||invalid_cli(USAGE))?;
+    let max=next_text(&mut args)?.parse::<u64>().map_err(|_|invalid_cli("invalid byte limit"))?;
+    if args.next().is_some(){return Err(invalid_cli(USAGE));}
+    let mut registry=ExternalProviders::new();
+    let bound=match kind.as_str(){
+        "git"=>LocalGitProvider::new(path).and_then(|p|registry.register(&provider,p)),
+        "blob"=>LocalBlobProvider::new(path).and_then(|p|registry.register(&provider,p)),
+        _=>return Err(invalid_cli(USAGE)),
+    };
+    if let Err(e)=bound{
+        println!("{{\"ok\":false,\"error\":\"{}\"}}",e.code());
+        return Err(io::Error::other("external provider binding failed"));
+    }
+    let checked=match mode.as_str(){
+        "memory"=>{
+            let db=DurableVersionStore::open(dir,DurableVersionLimits::default()).map_err(|_|io::Error::other("memory store open failed"))?;
+            db.store().map_err(|_|io::Error::other("memory store read failed"))?
+                .verify_external_ref_at_id(&at,&name,&registry,max)
+        }
+        "unified"=>{
+            let db=UnifiedDatabase::open(dir,UnifiedLimits::default()).map_err(|_|io::Error::other("unified store open failed"))?;
+            db.read_knowledge().map_err(|_|io::Error::other("knowledge read failed"))?
+                .verify_external_ref_at_id(&at,&name,&registry,max)
+        }
+        _=>return Err(invalid_cli(USAGE)),
+    };
+    match checked{
+        Ok(r)=>{println!("{{\"ok\":true,\"status\":\"hash_match\",\"bytes\":{}}}",r.bytes);Ok(())}
+        Err(e)=>{println!("{{\"ok\":false,\"error\":\"{}\"}}",e.code());Err(io::Error::other("external verification failed"))}
+    }
 }
 
 #[derive(Clone)]
@@ -122,7 +178,8 @@ const SQL_USAGE: &str = "usage: rustedduck [database-file|:memory:] [options]\n\
     -header, -noheader  Toggle column names\n\
     -separator TEXT, -nullvalue TEXT\n\
     -version, -help\n\
-    --memory DIRECTORY | --unified DIRECTORY";
+    --memory DIRECTORY | --unified DIRECTORY\n\
+    --verify-external memory|unified DIRECTORY COMMIT NAME PROVIDER git|blob PATH MAX_BYTES";
 
 enum ShellAction {
     Command(String),

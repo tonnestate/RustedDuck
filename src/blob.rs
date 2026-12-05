@@ -386,13 +386,19 @@ fn md5(bytes:&[u8])->[u8;16]{
     for (p,v) in out.chunks_exact_mut(4).zip(h){p.copy_from_slice(&v.to_le_bytes());}
     out
 }
-fn sha1(bytes:&[u8])->[u8;20]{
-    let mut h=[0x67452301u32,0xefcdab89,0x98badcfe,0x10325476,0xc3d2e1f0];
-    hash_blocks(bytes,false,|block|{
+/// Incremental SHA-1 for legacy Git object identities and SQL SHA1.
+pub(crate) struct Sha1State{
+    h:[u32;5],tail:[u8;64],used:usize,len:u64,
+}
+impl Sha1State{
+    pub(crate) fn new()->Self{
+        Self{h:[0x67452301u32,0xefcdab89,0x98badcfe,0x10325476,0xc3d2e1f0],tail:[0;64],used:0,len:0}
+    }
+    fn compress(h:&mut [u32;5],block:&[u8]){
         let mut w=[0u32;80];
         for (v,p) in w.iter_mut().take(16).zip(block.chunks_exact(4)){*v=u32::from_be_bytes(p.try_into().expect("word"));}
         for i in 16..80{w[i]=(w[i-3]^w[i-8]^w[i-14]^w[i-16]).rotate_left(1);}
-        let [mut a,mut b,mut c,mut d,mut e]=h;
+        let [mut a,mut b,mut c,mut d,mut e]=*h;
         for (i,&word) in w.iter().enumerate(){
             let (f,k)=match i/20{
                 0=>((b&c)|(!b&d),0x5a827999),
@@ -404,10 +410,33 @@ fn sha1(bytes:&[u8])->[u8;20]{
             e=d;d=c;c=b.rotate_left(30);b=a;a=t;
         }
         for (v,x) in h.iter_mut().zip([a,b,c,d,e]){*v=v.wrapping_add(x);}
-    });
-    let mut out=[0u8;20];
-    for (p,v) in out.chunks_exact_mut(4).zip(h){p.copy_from_slice(&v.to_be_bytes());}
-    out
+    }
+    pub(crate) fn update(&mut self,mut bytes:&[u8]){
+        self.len=self.len.wrapping_add(bytes.len() as u64);
+        if self.used!=0{
+            let n=(64-self.used).min(bytes.len());
+            self.tail[self.used..self.used+n].copy_from_slice(&bytes[..n]);
+            self.used+=n;bytes=&bytes[n..];
+            if self.used!=64{return;}
+            Self::compress(&mut self.h,&self.tail);self.used=0;
+        }
+        let mut blocks=bytes.chunks_exact(64);
+        for b in &mut blocks{Self::compress(&mut self.h,b);}
+        let rem=blocks.remainder();self.tail[..rem.len()].copy_from_slice(rem);self.used=rem.len();
+    }
+    pub(crate) fn finish(mut self)->[u8;20]{
+        let mut tail=[0u8;128];
+        tail[..self.used].copy_from_slice(&self.tail[..self.used]);tail[self.used]=0x80;
+        let end=if self.used<56{64}else{128};
+        tail[end-8..end].copy_from_slice(&self.len.wrapping_mul(8).to_be_bytes());
+        for b in tail[..end].chunks_exact(64){Self::compress(&mut self.h,b);}
+        let mut out=[0u8;20];
+        for (p,v) in out.chunks_exact_mut(4).zip(self.h){p.copy_from_slice(&v.to_be_bytes());}
+        out
+    }
+}
+fn sha1(bytes:&[u8])->[u8;20]{
+    let mut h=Sha1State::new();h.update(bytes);h.finish()
 }
 fn sha256(bytes:&[u8])->[u8;32]{
     const K:[u32;64]=[

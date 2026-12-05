@@ -18,6 +18,8 @@ pub use merkle::{Snapshot, SnapshotDiffStats, MerkleRecord, MerkleStep, MerklePa
 mod persistence;
 mod replica;
 mod external_ref;
+mod external_provider;
+pub use external_provider::{ExternalProvider,ExternalProviders,ExternalVerification,ExternalVerifyError,LocalBlobProvider,LocalGitProvider};
 pub use external_ref::{ExternalReference,ExternalIdentity,ExternalObjectKind,ExternalReferenceError,external_reference_key,external_reference_name};
 mod semantic_merge;
 pub use semantic_merge::{Gf2MergeLimits, Gf2Resolution, Gf2MergeReceipt, Gf2MergeError};
