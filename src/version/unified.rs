@@ -788,4 +788,81 @@ mod tests{
         assert!(db.query_sql("SELECT x FROM t").is_ok());
     }
 
+
+    fn refresh_request(at:usize,source:&Revision,targets:&str)->String{
+        format!(r#"{{"branch":"main","expected":"{at}","sql":"SELECT x FROM t","source":{{"key":{{"kind":"source","name":"{}"}},"digest":"{}"}},"targets":{targets}}}"#,
+            source.key.name,hex(&source.digest))
+    }
+    #[test]
+    fn exact_sql_refresh_rebinds_selected_fact_and_preserves_history(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE t (x BIGINT)"),
+            UnifiedCommand::Sql("INSERT INTO t VALUES (7)"),
+            UnifiedCommand::CaptureSql{sql:"SELECT x FROM t",branch:"main",expected:CommitId(0)}
+        ]).unwrap();
+        let store=db.read_knowledge().unwrap();
+        let old_key=store.get_commit(CommitId(1)).unwrap().snapshot().keys()
+            .find(|key|key.kind==ObjectKind::Source).unwrap().clone();
+        let old=store.revision(CommitId(1),&old_key).unwrap();
+        let claim=ObjectKey::new(ObjectKind::Fact,"claim");
+        let other=ObjectKey::new(ObjectKind::Fact,"other");
+        let downstream=ObjectKey::new(ObjectKind::Fact,"downstream");
+        let claim_pin=Revision::from_payload(claim.clone(),b"claim").unwrap();
+        let other_pin=Revision::from_payload(other.clone(),b"other").unwrap();
+        let down_pin=Revision::from_payload(downstream.clone(),b"downstream").unwrap();
+        let pin=|r:&Revision,kind:&str|format!(r#"{{"key":{{"kind":"{kind}","name":"{}"}},"digest":"{}"}}"#,r.key.name,hex(&r.digest));
+        let cp=pin(&claim_pin,"fact");let op=pin(&other_pin,"fact");let dp=pin(&down_pin,"fact");
+        let sp=pin(&old,"source");
+        let derive=format!(r#"{{"op":"remember","branch":"main","expected":"1","message":"derive facts","edits":[{{"action":"put","key":{{"kind":"fact","name":"claim"}},"encoding":"utf8","payload":"claim"}},{{"action":"put","key":{{"kind":"fact","name":"other"}},"encoding":"utf8","payload":"other"}},{{"action":"put","key":{{"kind":"fact","name":"downstream"}},"encoding":"utf8","payload":"downstream"}},{{"action":"derive","target":{cp},"premises":[{sp}]}},{{"action":"derive","target":{op},"premises":[{sp}]}},{{"action":"derive","target":{dp},"premises":[{cp}]}}]}}"#);
+        let second=db.execute(first.revision,&[UnifiedCommand::Knowledge(&derive)]).unwrap();
+        let third=db.execute(second.revision,&[UnifiedCommand::Sql("CREATE TABLE unrelated (x BIGINT)")]).unwrap();
+        let request=refresh_request(2,&old,&format!("[{cp}]"));
+        let fourth=db.execute(third.revision,&[UnifiedCommand::RefreshSql(&request)]).unwrap();
+        assert_ne!(fourth.revision,third.revision);
+        let report=db.audit_sql_freshness(CommitId(3),20).unwrap();
+        assert_eq!(report.observations.len(),2);
+        assert!(report.affected.iter().any(|o|o.key==other));
+        assert!(!report.affected.iter().any(|o|o.key==claim||o.key==downstream));
+        let store=db.read_knowledge().unwrap();
+        assert_eq!(store.revision(CommitId(3),&claim).unwrap(),claim_pin);
+        assert_eq!(store.revision(CommitId(3),&old.key).unwrap(),old);
+        let meta=knowledge::metadata_key(0,&claim);
+        assert_ne!(store.get(CommitId(2),&meta).unwrap(),store.get(CommitId(3),&meta).unwrap());
+        let current=report.observations.iter().find(|o|o.snapshot_matches).unwrap().source.clone();
+        let request=refresh_request(3,&current,&format!("[{cp}]"));
+        let repeat=db.execute(fourth.revision,&[UnifiedCommand::RefreshSql(&request)]).unwrap();
+        assert_eq!(repeat.revision,fourth.revision);
+        drop(db);
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert_eq!(db.audit_sql_freshness(CommitId(3),20).unwrap().affected.len(),2);
+    }
+
+    #[test]
+    fn changed_sql_refresh_never_rebinds_existing_claims(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE t(x BIGINT)"),
+            UnifiedCommand::Sql("INSERT INTO t VALUES (7)"),
+            UnifiedCommand::CaptureSql{sql:"SELECT x FROM t",branch:"main",expected:CommitId(0)}
+        ]).unwrap();
+        let store=db.read_knowledge().unwrap();
+        let key=store.get_commit(CommitId(1)).unwrap().snapshot().keys().find(|k|k.kind==ObjectKind::Source).unwrap().clone();
+        let old=store.revision(CommitId(1),&key).unwrap();
+        let request=refresh_request(1,&old,r#"[{"key":{"kind":"fact","name":"claim"},"digest":"0000000000000000000000000000000000000000000000000000000000000000"}]"#);
+        assert!(db.execute(first.revision,&[UnifiedCommand::Sql("UPDATE t SET x = 9"),UnifiedCommand::RefreshSql(&request)]).is_err());
+        assert_eq!(db.revision().unwrap(),first.revision);
+        assert!(db.recheck_sql_observation(CommitId(1),&old,"SELECT x FROM t").unwrap().result_matches);
+        let request=refresh_request(1,&old,"[]");
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql("UPDATE t SET x = 9"),UnifiedCommand::RefreshSql(&request)]).unwrap();
+        let UnifiedReply::Knowledge(reply)=&second.replies[1] else{panic!("refresh reply")};
+        assert!(reply.contains(r#""result_matches":false"#));
+        assert!(reply.contains(r#""rebound":[]"#));
+        assert_eq!(db.read_knowledge().unwrap().head("main").unwrap(),CommitId(2));
+        assert_eq!(db.audit_sql_freshness(CommitId(2),10).unwrap().observations.len(),2);
+        assert!(!db.recheck_sql_observation(CommitId(2),&old,"SELECT x FROM t").unwrap().result_matches);
+    }
+
 }
