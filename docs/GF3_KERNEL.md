@@ -229,6 +229,64 @@ and 50,000,000 charged work units. A zero table-state cap permits the affine
 search when its enumeration bound fits; it forbids the table fallback. These are admission and operation-count
 bounds, not precise allocator or runtime measurements.
 
+## Incremental basis index
+
+The public module `gf3::incremental` exposes `IncrementalReach`,
+`ColumnEdit`, `UpdateStats` and `IndexedReachResult`. Stable u64
+column IDs identify variable occurrences, including duplicate columns.
+The index maintains an independent column basis, its echelon
+representation and the exact coordinates of every original column.
+Limits are fixed when the index is constructed.
+
+- Inserting a dependent column needs only its own elimination.
+  An independent insertion extends the basis; old coordinates already
+  have zero in the new slot and are not rewritten.
+- Deleting a nonbasis column leaves all surviving coordinates intact.
+  When deleting a basis column B_k, a surviving column with coordinate
+  vector a and a_k != 0 can replace B_k. For every old coordinate
+  vector c, the new coefficient at k is q=c_k/a_k and every other
+  coefficient is c_j-q*a_j. Rebuild the echelon representation only
+  from the independent columns and transform the stored coordinates
+  directly. If no replacement exists, all surviving c_k are zero;
+  remove that dimension and move the last basis slot into the gap.
+  Rank falls by exactly one. No full elimination of every surviving
+  original column is needed.
+- Replacing a nonbasis column by another column in the span is a local
+  edit. General replacements stage a copy. `apply` stages one copy
+  for an ordered sequence of insert/remove/replace edits under one
+  aggregate work cap. Invalid IDs, invalid shapes or budget failures
+  leave the original index and current-target cache unchanged.
+- `target_coordinates` checks span membership using the maintained
+  basis. `solve` can reject an out-of-span target or return a Boolean
+  basis witness without scanning every column. Other targets use
+  stored affine coordinates, component partitioning and existing
+  exact affine reductions. This path does not redo the cold
+  saturation-quotient preprocessing; the standalone cold solver
+  remains available and can be preferable for saturation-heavy cases.
+- A bounded exact current-target cache (up to min(max_states,128)
+  entries and 128 KiB charged logical bytes) is invalidated on
+  successful structural edits, not failed edits. The separate canonical
+  cache may retain results across successful edits: lookup requires
+  equality of the complete current normal key and positive witnesses
+  are reconstructed and verified in current coordinates.
+  Both caches are local to the index. They retain no resource errors.
+  `clear_cache` discards both. Returned positive results are checked
+  against the current original columns and stable IDs.
+
+A pivot deletion has a linear scan of the stored columns and a basis
+rebuild with at most r independent columns, not a fresh elimination of
+all n columns against r pivots. For fixed 128-coordinate bitplanes, the
+coordinate transformation costs one field-vector update per surviving
+column. This gives a structural O(n+r^2) charged algebraic update bound,
+excluding map lookup and allocation costs; the nonbasis edit path
+requires no such scan. Batch staging uses O(n) additional index storage.
+
+Prepared regression tests cover stable IDs, pivot exchange, rank loss,
+dependent edits, rank-128 append, repeated-target and canonical cache
+reuse, failed-batch atomicity, and 6,561 cold-versus-incremental target
+comparisons after edits to three-column systems. They have not been
+executed in the current environment.
+
 ## Structural consequences and validation scope
 
 Basis-independent normal forms have prepared regressions for all
