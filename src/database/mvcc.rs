@@ -760,7 +760,10 @@ fn apply_with_registered(tx:&mut Transaction,registered:&mut BTreeMap<String,Reg
         Statement::CreateIndex(_,name,..)=>Some(name),
         _=>None,
     };
-    if target.is_some_and(|name|registered.contains_key(name)){return Err(error("registered Arrow relations are read-only"));}
+    if target.is_some_and(|name|registered.contains_key(name))||
+        matches!(&stmt,Statement::Alter(_,sql::AlterAction::RenameTable(name)) if registered.contains_key(name)){
+        return Err(error("registered Arrow relations are read-only"));
+    }
     let stmt=match stmt{
         Statement::Select(source)=>{
             if let Some(scan)=try_arrow_scan(&tx.view,registered,&source)?{
@@ -932,6 +935,10 @@ impl SqlConnection{
     }
     #[cfg(feature="arrow")]
     pub fn import_arrow<R:super::arrow::RecordBatchReader>(&mut self,schema:&str,table:&str,reader:R,mode:super::arrow::ImportMode)->Result<usize,DatabaseError>{
+        if schema.eq_ignore_ascii_case("main")&&self.registered_arrow.contains_key(&table.to_ascii_lowercase()){
+            if let Some(tx)=self.active.as_mut(){tx.failed=true;}
+            return Err(error("registered Arrow relations are read-only"));
+        }
         if let Some(tx)=self.active.as_mut(){
             if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
             let result=tx.import_arrow(schema,table,reader,mode).and_then(|n|{self.shared.reserve(tx)?;Ok(n)});
