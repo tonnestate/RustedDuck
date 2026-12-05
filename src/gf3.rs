@@ -111,6 +111,10 @@ pub struct ReachStats{
     pub separator_cache_hits:usize,
     pub separator_cache_misses:usize,
     pub separator_cache_entries:usize,
+    /// Separator assignments with an already examined exact total target.
+    pub separator_duplicate_targets:usize,
+    /// Tentative branches abandoned because a child exceeded its table cap.
+    pub separator_deferred_branches:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
@@ -622,9 +626,10 @@ fn solve_separator(system:&AffineSystem,cut:Separator,selected:&mut [bool],
     let mut witness_bits=0usize;
     let entry_cap=l.max_states.min(256);
     const MAX_MEMO_BITS:usize=65_536;
+    let mut examined=BTreeSet::new();
+    let mut unresolved=false;
     for assignment in 0..(1usize<<cut.columns.len()){
         tick(stats,l,1)?;
-        stats.separator_assignments+=1;
         clear_choices(system,selected);
         let mut target=system.target;
         for (i,&(index,value)) in cut.columns.iter().enumerate(){
@@ -633,6 +638,13 @@ fn solve_separator(system:&AffineSystem,cut:Separator,selected:&mut [bool],
             selected[index]=take;
             if take{target=target.sub(value);}
         }
+        // Equal total target means the same child equations. A previous
+        // exact failure remains a failure; an unresolved attempt remains
+        // unresolved. Either way a duplicate assignment adds no evidence.
+        if !examined.insert(target){
+            stats.separator_duplicate_targets+=1;continue;
+        }
+        stats.separator_assignments+=1;
         let mut feasible=true;
         for (child,(g,&mask)) in groups.iter_mut().zip(&masks).enumerate(){
             tick(stats,l,1)?;
@@ -658,7 +670,16 @@ fn solve_separator(system:&AffineSystem,cut:Separator,selected:&mut [bool],
             // Conditioning can create new forced variables or parity
             // contractions. Re-run exact reductions for the child.
             // Budget errors are propagated, never memoized as false.
-            let ok=solve_affine_component_inner(g,selected,stats,l,depth+1)?;
+            let ok=match solve_affine_component_inner(g,selected,stats,l,depth+1){
+                Ok(ok)=>ok,
+                Err(Gf3Error::StateBudget)=>{
+                    // A different separator assignment may admit a
+                    // cheap witness. Never treat this branch as false.
+                    stats.separator_deferred_branches+=1;
+                    unresolved=true;feasible=false;break;
+                }
+                Err(e)=>return Err(e),
+            };
             if memo.len()<entry_cap{
                 if !ok{
                     memo.insert(key,None);stats.separator_cache_entries+=1;
@@ -675,6 +696,7 @@ fn solve_separator(system:&AffineSystem,cut:Separator,selected:&mut [bool],
         if feasible{return Ok(true);}
     }
     clear_choices(system,selected);
+    if unresolved{return Err(Gf3Error::StateBudget);}
     Ok(false)
 }
 fn search_reduced_inner(system:&AffineSystem,selected:&mut [bool],
@@ -1524,6 +1546,53 @@ mod tests{
         assert_eq!(stats.separator_cache_entries,5);
         assert!(selected.iter().all(|&x|x));
         assert!(verify_boolean(3,&original,system.target,&selected));
+    }
+
+    #[test]
+    fn duplicate_separator_targets_do_not_repeat_exact_failures(){
+        let original=[v(1,2),v(3,2),v(1,2),v(2,2)];
+        let system=AffineSystem{pivot_columns:vec![(0,0),(1,1)],
+            free_columns:vec![(2,original[2]),(3,original[3])],target:v(6,2)};
+        let cut=Separator{columns:vec![(2,original[2]),(3,original[3])],groups:vec![
+            AffineSystem{pivot_columns:vec![(0,0)],free_columns:vec![],target:TritVector::ZERO},
+            AffineSystem{pivot_columns:vec![(1,1)],free_columns:vec![],target:v(6,2)},
+        ]};
+        let mut selected=vec![false;4];let mut stats=ReachStats::default();
+        assert!(!solve_separator(&system,cut,&mut selected,&mut stats,ReachLimits::default(),0).unwrap());
+        assert_eq!(stats.separator_assignments,3);
+        assert_eq!(stats.separator_duplicate_targets,1);
+        assert!(!brute(&original,system.target));
+    }
+    #[test]
+    fn table_budget_on_one_branch_does_not_hide_a_later_witness(){
+        let mut original=vec![v(1,2),v(3,2)];
+        original.extend([v(1,2);70]);original.push(v(4,2));
+        let bridge=original.len()-1;
+        let system=AffineSystem{pivot_columns:vec![(0,0),(1,1)],
+            free_columns:original.iter().copied().enumerate().skip(2).collect(),target:v(8,2)};
+        let make_cut=||Separator{columns:vec![(bridge,original[bridge])],groups:vec![
+            AffineSystem{pivot_columns:vec![(0,0)],
+                free_columns:original.iter().copied().enumerate().take(bridge).skip(2).collect(),
+                target:v(2,2)},
+            AffineSystem{pivot_columns:vec![(1,1)],free_columns:vec![],target:v(6,2)},
+        ]};
+        let l=ReachLimits{max_states:0,..ReachLimits::default()};
+        let mut selected=vec![false;original.len()];let mut stats=ReachStats::default();
+        assert!(solve_separator(&system,make_cut(),&mut selected,&mut stats,l,0).unwrap());
+        assert_eq!(stats.separator_deferred_branches,1);
+        assert_eq!(stats.separator_assignments,2);
+        assert!(verify_boolean(2,&original,system.target,&selected));
+        // With the second constant pivot now forbidding the other
+        // assignment, an unresolved branch must not become false.
+        let mut impossible_to_finish=system;
+        impossible_to_finish.target=v(5,2); // (2,1): bridge=1 would be allowed
+        // Instead use a separator with opposite second coefficient:
+        // t=1, coefficient=2 -> second pivot 2 when bridge=1.
+        impossible_to_finish.free_columns.last_mut().unwrap().1=v(7,2);
+        let mut cut=make_cut();cut.columns[0].1=v(7,2);
+        let mut selected=vec![false;original.len()];let mut stats=ReachStats::default();
+        assert_eq!(solve_separator(&impossible_to_finish,cut,&mut selected,&mut stats,l,0),
+            Err(Gf3Error::StateBudget));
     }
 
     #[test]
