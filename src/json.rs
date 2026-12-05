@@ -470,6 +470,7 @@ fn write_typed(w:&mut Writer,t:&crate::nested::NestedType,v:&crate::nested::Nest
         (_,V::Integer(n))=>w.put(&n.to_string()),
         (_,V::Boolean(b))=>w.put(if *b{"true"}else{"false"}),
         (_,V::Text(s))=>w.quoted(s),
+        (T::Scalar(L::Blob),V::Blob(bytes))=>w.quoted(&crate::blob::format(bytes)),
         (T::Enum(labels),V::Enum(i))=>w.quoted(labels.get(*i as usize).ok_or(Error::Syntax)?),
         (T::Scalar(L::Decimal(d)),V::Decimal(n))=>w.put(&crate::numeric::Decimal::from_scaled(*d,*n).map_err(|_|Error::Syntax)?.to_string()),
         (T::Scalar(t),V::FloatKey(k))=>{
