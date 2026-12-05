@@ -1,0 +1,32 @@
+# Extension ABI status
+
+RustedDuck has a native extension host interface, independent of the DuckDB binary ABI.
+
+## Native v1 contract
+
+- The exported rd_extension_get_api function negotiates the exact ABI family and minimum table size.
+- Local extensions export rd_extension_init_v1 and are passed a borrowed connection handle and a process-lifetime function table. The table exposes SQL execution, typed results, prepared statements, transactions and driver catalog metadata.
+- rd_native_extension_load_v1 accepts an explicit local native shared library path. It resolves that symbol using the OS loader and retains mapped code for the process lifetime. Initialization runs without holding the host handle or loader-cache mutex. A failed initialization is not automatically rolled back; the extension must manage its own transactions.
+- Loading executes trusted native code with the host's privileges, including OS-level library constructors. This is not a sandbox, and no unsigned or third-party artifact is automatically loaded or downloaded.
+- This API does not yet expose scalar/aggregate/table function registration, optimizer hooks, filesystem hooks or storage providers.
+
+The C header is include/rustedduck_extension.h. The fixture at tests/fixtures/native_extension_v1.c can be compiled as a shared library, e.g.:
+
+    cc -shared -fPIC -Iinclude tests/fixtures/native_extension_v1.c -o /tmp/native_extension_v1.so
+
+A host can open a database and connection with rd_open and rd_connect, invoke rd_native_extension_load_v1, then verify the extension_fixture table with rd_execute. On macOS use -dynamiclib and a .dylib suffix; on Windows compile as a DLL.
+
+## DuckDB extension compatibility
+
+DuckDB's 512-byte footer is inspected without executing its binary. The parser distinguishes C API v1, C API v2, version-coupled unstable C API and C++ ABI artifacts. It checks metadata layout and reports whether the signature field is nonzero. Signature presence is not signature verification.
+
+Original DuckDB extensions are **not loadable** by this implementation. The native loader rejects DuckDB footer-bearing artifacts instead of passing an incompatible function table.
+
+Still required for upstream binary compatibility:
+
+1. Exact upstream C ABI function-table layouts, calling conventions, handle types, result/chunk/vector layouts and ownership for the supported DuckDB API versions.
+2. Native implementation of every advertised extension registration and execution operation. An incomplete table must not be exposed as supported.
+3. Upstream metadata, platform and cryptographic signature verification; explicit installation and loading policy.
+4. Integration tests with genuine upstream-built C extensions. The C++ ABI additionally requires its own compatible runtime and symbols; it is not equivalent to the stable C API.
+
+Reference: DuckDB 2.0 C API v2 overview and extension distribution documentation.
