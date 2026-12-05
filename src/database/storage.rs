@@ -567,21 +567,28 @@ fn read_foreign<R:Read>(d:&mut Decoder<R>,enabled:bool)->Result<Vec<crate::sql::
     Ok(out)
 }
 fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),DatabaseError>{
+    encode_selected(db,output,meta,None)
+}
+// A selected table uses the same canonical bytes and global named-type
+// definitions, but flags are determined only by the selected catalog.
+// Unrelated table metadata cannot alter its fingerprint.
+fn encode_selected<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>,table:Option<&str>)->Result<(),DatabaseError>{
+    let entries=||db.catalog.iter().filter(|(name,_)|table.map_or(true,|t|name.as_str()==t));
     let mut e=Encoder::new(output);
     let named=!db.type_aliases.is_empty();
-    let foreign=named||db.catalog.values().any(|e|!e.foreign.is_empty());
-    let keys=foreign||db.catalog.values().any(|e|!e.keys.is_empty());
-    let checks=keys||db.catalog.values().any(|e|!e.checks.is_empty());
-    let constraints=checks||db.catalog.values().any(|e|e.not_null.iter().any(|&v|v));
-    let defaults=constraints||db.catalog.values().any(|e|e.defaults.iter().any(Option::is_some));
-    let typed=defaults||db.catalog.values().any(|e|e.types.iter().any(|t|*t!=LogicalType::BigInt));
+    let foreign=named||entries().any(|(_,e)|!e.foreign.is_empty());
+    let keys=foreign||entries().any(|(_,e)|!e.keys.is_empty());
+    let checks=keys||entries().any(|(_,e)|!e.checks.is_empty());
+    let constraints=checks||entries().any(|(_,e)|e.not_null.iter().any(|&v|v));
+    let defaults=constraints||entries().any(|(_,e)|e.defaults.iter().any(Option::is_some));
+    let typed=defaults||entries().any(|(_,e)|e.types.iter().any(|t|*t!=LogicalType::BigInt));
     if let Some(meta)=meta {
         e.put(if named{TYPE_JOURNALED}else if foreign{FK_JOURNALED}else if keys{KEY_JOURNALED}else if checks{CHECK_JOURNALED}else if constraints{CONSTRAINT_JOURNALED}else if defaults{DEFAULT_JOURNALED}else if typed{TYPED_JOURNALED}else{JOURNALED_MAGIC})?;e.put(&meta.id)?;e.u64(meta.sequence)?;
     }else{e.put(if named{TYPE_SNAPSHOT}else if foreign{FK_SNAPSHOT}else if keys{KEY_SNAPSHOT}else if checks{CHECK_SNAPSHOT}else if constraints{CONSTRAINT_SNAPSHOT}else if defaults{DEFAULT_SNAPSHOT}else if typed{TYPED_SNAPSHOT}else{MAGIC})?;}
     if named{write_type_aliases(&mut e,&db.type_aliases)?;}
-    e.count(db.catalog.len())?;
+    e.count(entries().count())?;
     let mut remaining=MAX_CELLS;
-    for (name,entry) in &db.catalog{
+    for (name,entry) in entries(){
         charge_cells(&mut remaining,entry.rows,entry.table.column_count())?;
         e.name(name)?;e.count(entry.names.len())?;
         for c in &entry.names{e.name(c)?;}
@@ -613,6 +620,15 @@ fn encode<W:Write>(db:&Database,output:W,meta:Option<SnapshotMeta>)->Result<(),D
 // encoder, without writing another full checkpoint to disk.
 impl Database{
     pub(crate) fn paired_snapshot_digest(&self,max:u64)->Result<[u8;32],DatabaseError>{
+        Ok(self.paired_catalog_digest(None,max)?.0)
+    }
+    /// Return None for a missing base table. Report actual encoded bytes
+    /// so callers can share one total work budget across table digests.
+    pub(crate) fn paired_table_digest(&self,name:&str,max:u64)->Result<Option<([u8;32],u64)>,DatabaseError>{
+        if !self.catalog.contains_key(name){return Ok(None);}
+        self.paired_catalog_digest(Some(name),max).map(Some)
+    }
+    fn paired_catalog_digest(&self,table:Option<&str>,max:u64)->Result<([u8;32],u64),DatabaseError>{
         use sha2::{Digest,Sha256};
         struct Sink{hash:Sha256,bytes:u64,max:u64}
         impl Write for Sink{
@@ -624,8 +640,8 @@ impl Database{
             fn flush(&mut self)->io::Result<()>{Ok(())}
         }
         let mut sink=Sink{hash:Sha256::new(),bytes:0,max};
-        encode(self,&mut sink,None)?;
-        Ok(sink.hash.finalize().into())
+        encode_selected(self,&mut sink,None,table)?;
+        Ok((sink.hash.finalize().into(),sink.bytes))
     }
 }
 
