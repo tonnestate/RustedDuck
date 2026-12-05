@@ -259,11 +259,11 @@ impl Quotient{
     fn lift_delta(&mut self,original:&[Option<TritVector>],missing:TritVector,
         selected:&mut [bool],stats:&mut ReachStats,l:ReachLimits)->Result<(),Gf3Error>{
         let k=self.depth();
+        tick(stats,l,k)?;
         let mut choices=if let Some(previous)=&self.last_lift{
             if previous.choices.len()!=k{return Err(Gf3Error::Invariant);}
             previous.choices.clone()
         }else{vec![(false,false);k]};
-        tick(stats,l,k)?;
         let previous=self.last_lift.as_ref().map_or(TritVector::ZERO,|s|s.missing);
         let mut difference=missing.sub(previous);
         let changed=support(difference);
@@ -450,6 +450,27 @@ mod tests{
         assert_eq!(stats.quotient_lift_pairs_reused,1);
         let values:Vec<_>=next.iter().flatten().copied().collect();
         assert!(verify_boolean(2,&values,v(4),&bits));
+    }
+
+    #[test]
+    fn delta_lifting_propagates_only_downward_through_nonorthogonal_pairs(){
+        let l=ReachLimits::default();
+        let original=[Some(v(1)),Some(v(1)),Some(v(3)),Some(v(4))];
+        let values:Vec<_>=original.iter().flatten().copied().collect();
+        let mut q=make(&original);
+        assert!(q.solve(&original,v(3),&mut ReachStats::default(),l).unwrap().is_some());
+        // Both second-pair columns are now needed. The additional
+        // earlier trace contribution forces a first-pair repair too.
+        let mut stats=ReachStats::default();
+        let bits=q.solve(&original,v(6),&mut stats,l).unwrap().unwrap();
+        assert_eq!(stats.quotient_lift_pairs_changed,2);
+        assert!(verify_boolean(2,&values,v(6),&bits));
+        // Exercise every ordered target transition on a single plan.
+        for a in 0..9{for b in 0..9{
+            assert!(q.solve(&original,v(a),&mut ReachStats::default(),l).unwrap().is_some());
+            let bits=q.solve(&original,v(b),&mut ReachStats::default(),l).unwrap().unwrap();
+            assert!(verify_boolean(2,&values,v(b),&bits));
+        }}
     }
 
     #[test]
