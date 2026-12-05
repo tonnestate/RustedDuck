@@ -11,6 +11,8 @@ use crate::types::LogicalType as T;
 pub enum ArrowScanPredicate{
     Integer{column:usize,op:Compare,value:Option<i128>},
     IsNull{column:usize},
+    Text{column:usize,op:Compare,value:String},
+    Boolean{column:usize},
     Constant(bool),
     And(Box<Self>,Box<Self>),
     Or(Box<Self>,Box<Self>),
@@ -120,6 +122,12 @@ impl PushdownReader{
         use ArrowScanPredicate as P;
         Ok(match p{
             P::Constant(v)=>Some(*v),
+            P::Boolean{column}=>match self.cell(batch,*column,row)?{Value::Boolean(v)=>Some(v),Value::Null=>None,_=>return Err(invalid("boolean predicate type"))},
+            P::Text{column,op,value:rhs}=>match self.cell(batch,*column,row)?{
+                Value::Null=>None,
+                Value::Text(lhs)=>{let cmp=lhs.as_ref().cmp(rhs.as_str());Some(match op{Compare::Eq=>cmp.is_eq(),Compare::Ne=>!cmp.is_eq(),Compare::Lt=>cmp.is_lt(),Compare::Le=>!cmp.is_gt(),Compare::Gt=>cmp.is_gt(),Compare::Ge=>!cmp.is_lt()})},
+                _=>return Err(invalid("text predicate type")),
+            },
             P::IsNull{column}=>Some(self.cell(batch,*column,row)?==Value::Null),
             P::Integer{column,op,value:rhs}=>{
                 let lhs=match self.cell(batch,*column,row)?{
@@ -181,7 +189,7 @@ pub(in crate::database) fn project_schema(schema:&Schema,indices:&[usize])->Sche
 pub(in crate::database) fn relation_name(q:&Select)->Option<&str>{
     if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||
         q.distinct.as_ref().is_some_and(|on|!on.is_empty())||q.grouping_sets.is_some()||q.having.is_some()||
-        q.qualify.is_some()||!q.joins.is_empty()||
+        q.qualify.is_some()||q.groups.iter().any(|n|n.column==sql::GROUP_ALL_EXPANSION)||!q.joins.is_empty()||
         !q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.join_expressions.is_empty()||
         !q.join_predicates.is_empty()||q.asof||q.positional||q.using_join.is_some()||
         !stream_projection(q){return None;}
@@ -260,7 +268,9 @@ fn dependencies(c:&Condition,schema:&Schema,alias:&str,needed:&mut BTreeSet<usiz
             else{Some(ArrowScanPredicate::IsNull{column:i})}
         }
         Constant(v)=>Some(ArrowScanPredicate::Constant(*v)),
-        RealCompare(n,..)|TextCompare(n,..)|Truth(n)=>{add(n)?;None}
+        TextCompare(n,op,v)=>{let i=add(n)?;if logical_type(schema.field(i)).map_err(arrow_error)?==T::Varchar{Some(ArrowScanPredicate::Text{column:i,op:*op,value:v.clone()})}else{None}}
+        Truth(n)=>{let i=add(n)?;if logical_type(schema.field(i)).map_err(arrow_error)?==T::Boolean{Some(ArrowScanPredicate::Boolean{column:i})}else{None}}
+        RealCompare(n,..)=>{add(n)?;None}
         Regex(r)=>{add(&r.column)?;None}
         Pattern(p)=>{add(&p.column)?;None}
         ColumnCompare(a,_,b)=>{add(a)?;add(b)?;None}
@@ -276,6 +286,14 @@ fn dependencies(c:&Condition,schema:&Schema,alias:&str,needed:&mut BTreeSet<usiz
         Not(a)=>dependencies(a,schema,alias,needed)?.map(|p|ArrowScanPredicate::Not(Box::new(p))),
         SubqueryExists(..)|SubqueryCompare(..)=>return Err(error("subquery requires general Arrow scan")),
     })
+}
+// Split only top-level conjunctions. Under OR or NOT every subtree
+// must be exact; otherwise a partial predicate could discard TRUE rows.
+fn pushdown(c:&Condition,schema:&Schema,alias:&str,needed:&mut BTreeSet<usize>)->Result<Option<ArrowScanPredicate>,DatabaseError>{
+    if let Condition::And(a,b)=c{
+        let a=pushdown(a,schema,alias,needed)?;let b=pushdown(b,schema,alias,needed)?;
+        Ok(match(a,b){(Some(a),Some(b))=>Some(ArrowScanPredicate::And(Box::new(a),Box::new(b))),(Some(p),None)|(None,Some(p))=>Some(p),(None,None)=>None})
+    }else{dependencies(c,schema,alias,needed)}
 }
 fn has_subquery(c:&Condition)->bool{
     match c{
@@ -417,7 +435,7 @@ impl ArrowSqlScan{
                 _=>return Ok(None),
             }
         }
-        let predicate=if let Some(c)=&q.filter{dependencies(c,schema.as_ref(),alias,&mut needed)?}else{None};
+        let predicate=if let Some(c)=&q.filter{pushdown(c,schema.as_ref(),alias,&mut needed)?}else{None};
         if needed.is_empty(){if schema.fields().is_empty(){return Ok(None);}needed.insert(0);}
         let request=ArrowScanRequest{projection:needed.into_iter().collect(),predicate};
         let input=project_schema(schema.as_ref(),&request.projection);
@@ -696,6 +714,31 @@ mod tests{
         // Complex aggregates still use the full independent snapshot.
         let ResultSet::Rows{rows,..}=c.execute("SELECT COUNT(*) FROM input").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Count(6)]]);
+    }
+    #[test]
+    fn grouped_stream_reduces_distinct_and_avg_across_batches(){
+        let schema=Arc::new(Schema::new(vec![Field::new("g",DataType::Int64,true),Field::new("x",DataType::Int64,true)]));
+        let batch=|g:Vec<Option<i64>>,x:Vec<Option<i64>>|RecordBatch::try_new(schema.clone(),vec![Arc::new(Int64Array::from(g)),Arc::new(Int64Array::from(x))]).unwrap();
+        let batches=vec![batch(vec![Some(1),None,Some(2)],vec![Some(2),Some(8),None]),batch(vec![Some(1),Some(1),None],vec![Some(2),Some(4),Some(10)])];
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.register_arrow_source("input",Arc::new(Source{schema,batches,requests:Arc::new(Mutex::new(Vec::new())),reads:Arc::new(AtomicUsize::new(0))})).unwrap();
+        let q="SELECT g,COUNT(*),COUNT(DISTINCT x),SUM(x),AVG(x) FROM input GROUP BY g ORDER BY g NULLS LAST";
+        let stream=c.query_arrow_stream(q).unwrap();
+        let (_,ResultSet::Rows{rows,..})=stream.collect_sql().unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![
+            vec![Value::Integer(1),Value::Count(3),Value::Count(2),Value::Integer(8),Value::float(8.0/3.0)],
+            vec![Value::Integer(2),Value::Count(1),Value::Count(0),Value::Null,Value::Null],
+            vec![Value::Null,Value::Count(2),Value::Count(2),Value::Integer(18),Value::float(9.0)]]);
+    }
+    #[test]
+    fn partial_pushdown_never_negates_inexact_conjunction(){
+        let (schema,_)=fixture();
+        let sql::Statement::Select(q)=sql::parse_with_types("SELECT x FROM input WHERE x>1 AND label LIKE 'a%'", &BTreeMap::new()).unwrap()else{panic!("select");};
+        let mut cols=BTreeSet::new();
+        assert_eq!(pushdown(q.filter.as_ref().unwrap(),schema.as_ref(),"input",&mut cols).unwrap(),Some(ArrowScanPredicate::Integer{column:0,op:Compare::Gt,value:Some(1)}));
+        assert_eq!(cols.into_iter().collect::<Vec<_>>(),vec![0,1]);
+        let sql::Statement::Select(q)=sql::parse_with_types("SELECT x FROM input WHERE NOT (x>1 AND label LIKE 'a%')", &BTreeMap::new()).unwrap()else{panic!("select");};
+        assert!(pushdown(q.filter.as_ref().unwrap(),schema.as_ref(),"input",&mut BTreeSet::new()).unwrap().is_none());
     }
     #[test]
     fn global_aggregate_reduces_all_input_batches_and_empty_group(){
