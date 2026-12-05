@@ -5182,7 +5182,7 @@ mod tests{
         let n=130usize;
         let forms:Vec<_>=(0..n-1).map(|i|[v(n,&[i]),v(n,&[i+1])]).collect();
         let blocks:Vec<_>=forms.iter().map(|f|DynamicWeight{forms:f,weights:&[1,1,1,0]}).collect();
-        let expected=(0..n).fold((1u128,1u128),|(a,b)|(a+b,a)).0;
+        let expected=(0..n).fold((1u128,1u128),|(a,b),_|(a+b,a)).0;
         let result=contract(n,&blocks,budget()).unwrap();
         assert_eq!(result.value,expected);
         assert!(result.maximum_interface_rank<=1);
