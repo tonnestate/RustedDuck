@@ -1061,4 +1061,59 @@ mod tests{
         assert_eq!(after.observations.iter().find(|o|o.column_count==2).unwrap().changed_blocks.as_deref(),Some(&[1][..]));
     }
 
+
+    #[test]
+    fn warm_lane_memo_survives_knowledge_commit_and_evicts_only_mutated_table(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE a(x BIGINT)"),
+            UnifiedCommand::Sql("CREATE TABLE b(x BIGINT)"),
+            UnifiedCommand::Sql("INSERT INTO a VALUES (1),(2)"),
+            UnifiedCommand::Sql("INSERT INTO b VALUES (3),(4)"),
+            UnifiedCommand::CaptureSql{sql:"SELECT x FROM a ORDER BY x",branch:"main",expected:CommitId(0)},
+            UnifiedCommand::CaptureSql{sql:"SELECT x FROM b ORDER BY x",branch:"main",expected:CommitId(1)}
+        ]).unwrap();
+        let at=CommitId(2);
+        let cold=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(cold.hashed_lane_blocks,2);
+        assert_eq!(cold.warm_lane_blocks,0);
+        let again=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(again.hashed_lane_blocks,0);
+        assert_eq!(again.warm_lane_blocks,2);
+        let put=PUT.replace(r#""expected":"0""#,r#""expected":"2""#);
+        let second=db.execute(first.revision,&[UnifiedCommand::Knowledge(&put)]).unwrap();
+        assert_ne!(first.revision,second.revision);
+        let after_knowledge=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(after_knowledge.hashed_lane_blocks,0);
+        assert_eq!(after_knowledge.warm_lane_blocks,2);
+        assert!(after_knowledge.affected.is_empty());
+        assert!(db.execute(second.revision,&[UnifiedCommand::Sql("UPDATE a SET x = 7"),
+            UnifiedCommand::Sql("INSERT INTO missing VALUES (1)")]).is_err());
+        let after_failure=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(after_failure.hashed_lane_blocks,0);
+        assert_eq!(after_failure.warm_lane_blocks,2);
+        assert!(after_failure.affected.is_empty());
+        let third=db.execute(second.revision,&[UnifiedCommand::Sql("UPDATE a SET x = 7")]).unwrap();
+        let changed=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(changed.hashed_lane_blocks,1);
+        assert_eq!(changed.warm_lane_blocks,1);
+        assert_eq!(changed.affected.len(),1);
+        let fourth=db.execute(third.revision,&[UnifiedCommand::Sql("ALTER TABLE a ADD COLUMN y BIGINT")]).unwrap();
+        let cleared=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(cleared.warm_lane_blocks,0);
+        assert_eq!(cleared.hashed_lane_blocks,2);
+        let warm=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(warm.warm_lane_blocks,2);
+        drop(db);
+        let db=UnifiedDatabase::open(&t.0,l).unwrap();
+        assert_eq!(db.revision().unwrap(),fourth.revision);
+        let reopened=db.audit_sql_freshness(at,10).unwrap();
+        assert_eq!(reopened.warm_lane_blocks,0);
+        assert_eq!(reopened.hashed_lane_blocks,2);
+        assert_eq!(reopened.affected.len(),warm.affected.len());
+        assert_eq!(reopened.observations.iter().map(|o|(&o.source,o.dependencies_match,&o.changed_blocks)).collect::<Vec<_>>(),
+            warm.observations.iter().map(|o|(&o.source,o.dependencies_match,&o.changed_blocks)).collect::<Vec<_>>());
+    }
+
 }
