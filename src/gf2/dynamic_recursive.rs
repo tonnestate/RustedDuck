@@ -1843,6 +1843,7 @@ fn execute_transfer_basis(width:usize,blocks:&[DynamicWeight<'_>],max_interface_
     basis:&TransferBasis,m:&mut TransferMeter)->Result<Option<BasisTransferContraction>,Gf2Error>
 {
     let rank=basis.rank;
+    if rank>width{return Err(Gf2Error::NonIntegral);}
     m.stats.rank=rank;
     m.work(rank)?;
     let mut graph=TransferGraph::new(rank);
@@ -2235,6 +2236,265 @@ pub fn contract_wide_product_symmetry_transfer(width:usize,blocks:&[DynamicWeigh
     }))
 }
 
+
+/// Exact affine constraints derived from the nonzero support of
+/// weighted binary factors. This is symbolic compensation, not
+/// enumeration of products on a global variable group.
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct SymbolicAffineStats{
+    pub equations:usize,
+    pub constraint_rank:usize,
+    pub constant_factors:usize,
+    pub residual_factors:usize,
+    pub residual_rank:usize,
+    pub interface_states:usize,
+    pub maximum_interface_rank:usize,
+    pub work:usize,
+    pub contradiction:bool,
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct SymbolicAffineContraction{
+    pub value:u128,
+    pub stats:SymbolicAffineStats,
+}
+
+struct TransferSupport{
+    equations:Vec<(usize,bool)>,
+    // Only present if the complete affine hull has a single
+    // nonzero weight. Otherwise retain the original factor.
+    constant:Option<u128>,
+}
+
+/// The support S is contained in a+span(S-a). Each independent
+/// character orthogonal to span(S-a) yields a necessary equation.
+/// Equal cardinalities certify that S is the entire affine hull.
+/// In that case a constant weight on S may be extracted. Merely
+/// knowing the affine hull never justifies removing a nonaffine
+/// support or a varying weight table.
+fn affine_transfer_support(weights:&[u128],m:&mut TransferMeter)
+    ->Result<Option<TransferSupport>,Gf2Error>
+{
+    m.work(weights.len())?;
+    let points:Vec<_>=weights.iter().enumerate().filter_map(|(i,&w)|(w!=0).then_some(i)).collect();
+    let Some(&anchor)=points.first()else{return Ok(None);};
+    let mut span=vec![0usize];
+    let mut equations=Vec::new();
+    for mask in 1..weights.len(){
+        m.work(span.len()+points.len())?;
+        if span.contains(&mask)||points.iter().any(|&p|((p^anchor)&mask).count_ones()&1!=0){
+            continue;
+        }
+        let additions:Vec<_>=span.iter().map(|&x|x^mask).collect();
+        span.extend(additions);
+        equations.push((mask,(anchor&mask).count_ones()&1!=0));
+    }
+    let full=weights.len()/span.len();
+    if points.len()>full{return Err(Gf2Error::NonIntegral);}
+    m.work(points.len())?;
+    let constant=(points.len()==full&&points.iter().all(|&p|weights[p]==weights[anchor]))
+        .then_some(weights[anchor]);
+    Ok(Some(TransferSupport{equations,constant}))
+}
+
+/// Echelon rows with an explicit affine right-hand side. Every
+/// insertion is an exact equivalence-preserving row operation.
+/// A zero left side with RHS one proves an empty common support.
+struct TransferConstraints{
+    width:usize,
+    pivots:BTreeMap<usize,(BitVector,bool)>,
+}
+impl TransferConstraints{
+    fn new(width:usize)->Self{Self{width,pivots:BTreeMap::new()}}
+    fn rank(&self)->usize{self.pivots.len()}
+    fn words(&self)->usize{(self.width/64+usize::from(self.width%64!=0)).max(1)}
+
+    fn insert(&mut self,mut row:BitVector,mut rhs:bool,m:&mut TransferMeter)
+        ->Result<bool,Gf2Error>
+    {
+        if row.width()!=self.width{return Err(Gf2Error::NonIntegral);}
+        let words=self.words();
+        loop{
+            m.work(words)?;
+            let Some(p)=row.highest()else{return Ok(!rhs);};
+            if let Some((old,b))=self.pivots.get(&p){
+                m.work(words)?;
+                row.xor_assign(old)?;
+                rhs^=*b;
+            }else{
+                self.pivots.insert(p,(row,rhs));
+                return Ok(true);
+            }
+        }
+    }
+
+    /// On the common affine solution space, the supplied form is
+    /// exactly offset XOR remainder. Iterate all pivots in descending
+    /// order: a higher free coordinate must not stop reduction of
+    /// lower pivot coordinates. The remainder contains only free
+    /// coordinates, whose joint assignment is unrestricted.
+    fn restrict(&self,form:&BitVector,m:&mut TransferMeter)
+        ->Result<(BitVector,bool),Gf2Error>
+    {
+        let words=self.words();
+        m.work(words)?;
+        let mut row=form.clone();
+        let mut offset=false;
+        for (&p,(old,rhs)) in self.pivots.iter().rev(){
+            m.work(1)?;
+            if row.get(p)==Some(true){
+                m.work(words)?;
+                row.xor_assign(old)?;
+                offset^=*rhs;
+            }
+        }
+        Ok((row,offset))
+    }
+}
+
+/// Derive and solve all necessary affine support constraints directly
+/// in the original coordinate space, before choosing a transfer basis.
+/// This can solve arbitrary-length affine cycles with no product table,
+/// even if their distinct input forms are linearly dependent.
+///
+/// For a consistent system of rank c, free coordinates have dimension
+/// width-c. Restrict every residual factor using the echelon RHS;
+/// preserve all nonconstant weights and nonaffine support conditions.
+/// The existing transfer executor applies its free multiplicity on
+/// that reduced dimension, not the original ambient bit-vector width.
+///
+/// The admitted result is exact. A decline means that the residual
+/// factor representation exceeds the bounded transfer route; it is
+/// not a statement about the general counting problem. The work
+/// budget includes support discovery, elimination and residual transfer.
+pub fn contract_symbolic_affine_transfer(width:usize,blocks:&[DynamicWeight<'_>],
+    max_interface_rank:usize,budget:PairwiseTransferBudget)
+    ->Result<Option<SymbolicAffineContraction>,Gf2Error>
+{
+    if max_interface_rank>3{return Err(Gf2Error::InvalidShape);}
+    if blocks.len()>budget.max_factors{return Err(Gf2Error::StateBudget);}
+    for b in blocks{
+        if !(1..=3).contains(&b.forms.len())||b.weights.len()!=1usize<<b.forms.len()
+            ||b.forms.iter().any(|f|f.width()!=width){
+            return Err(Gf2Error::InvalidShape);
+        }
+    }
+    let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+        reduction:Some(TransferReductionStats::default()),symmetry:None,global:None};
+    let mut stats=SymbolicAffineStats::default();
+    let mut constraints=TransferConstraints::new(width);
+    let words=constraints.words();
+    let mut distinct=BTreeSet::<&BitVector>::new();
+    // Bound the original distinct-form payload, including constraints
+    // that will disappear before the residual basis is built.
+    for block in blocks{
+        for form in block.forms{
+            m.work(words)?;
+            if !form.is_zero(){
+                distinct.insert(form);
+                if distinct.len()>budget.max_forms{return Err(Gf2Error::StateBudget);}
+            }
+        }
+    }
+    let mut scalar=TransferNatural::ONE;
+    let mut residual=Vec::new();
+    for (i,block) in blocks.iter().enumerate(){
+        let Some(support)=affine_transfer_support(block.weights,&mut m)?else{
+            stats.contradiction=true;
+            stats.constraint_rank=constraints.rank();
+            stats.work=m.stats.work;
+            return Ok(Some(SymbolicAffineContraction{value:0,stats}));
+        };
+        for (mask,rhs) in support.equations{
+            m.work(words)?;
+            let mut row=BitVector::zero(width);
+            for (j,form) in block.forms.iter().enumerate(){
+                if mask>>j&1!=0{
+                    m.work(words)?;
+                    row.xor_assign(form)?;
+                }
+            }
+            stats.equations=stats.equations.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+            if !constraints.insert(row,rhs,&mut m)?{
+                stats.contradiction=true;
+                stats.constraint_rank=constraints.rank();
+                stats.work=m.stats.work;
+                return Ok(Some(SymbolicAffineContraction{value:0,stats}));
+            }
+        }
+        if let Some(weight)=support.constant{
+            scalar=scalar.mul(TransferNatural::Exact(weight));
+            stats.constant_factors+=1;
+        }else{residual.push(i);}
+    }
+    stats.constraint_rank=constraints.rank();
+    stats.residual_factors=residual.len();
+    // No proven reduction: avoid duplicating the ordinary transfer
+    // route when every table has full affine hull and varying weights.
+    if stats.constraint_rank==0&&stats.constant_factors==0{return Ok(None);}
+    let free=width.checked_sub(stats.constraint_rank).ok_or(Gf2Error::NonIntegral)?;
+    let mut forms=Vec::with_capacity(residual.len());
+    let mut weights=Vec::with_capacity(residual.len());
+    // Cache the exact restriction for repeated original linear forms.
+    // These are still ambient-width rows, but all pivot coordinates
+    // are zero. No map of all ambient coordinates is required.
+    let mut restricted=BTreeMap::<&BitVector,(BitVector,bool)>::new();
+    for i in residual{
+        let block=&blocks[i];
+        let mut local=Vec::with_capacity(block.forms.len());
+        let mut offset=0usize;
+        for (j,form) in block.forms.iter().enumerate(){
+            m.work(words)?;
+            if !restricted.contains_key(&form){
+                let result=constraints.restrict(form,&mut m)?;
+                restricted.insert(form,result);
+            }
+            let (row,b)=restricted.get(&form).ok_or(Gf2Error::NonIntegral)?;
+            m.work(words)?;
+            local.push(row.clone());
+            offset|=usize::from(*b)<<j;
+        }
+        m.work(block.weights.len())?;
+        weights.push((0..block.weights.len()).map(|x|block.weights[x^offset]).collect::<Vec<_>>());
+        forms.push(local);
+    }
+    let value=if forms.is_empty(){
+        scalar.mul(transfer_free_multiplier(free)).value()?
+    }else{
+        let blocks:Vec<_>=forms.iter().zip(&weights).map(|(f,w)|
+            DynamicWeight{forms:f,weights:w}).collect();
+        let basis=prepare_transfer_basis(width,&blocks,&mut m)?;
+        if basis.rank>free{return Err(Gf2Error::NonIntegral);}
+        stats.residual_rank=basis.rank;
+        // The basis is built in original packed coordinates, but its
+        // values range freely on the affine solution space. The
+        // executor's width parameter is the dimension for summation.
+        let Some(result)=execute_transfer_basis(free,&blocks,max_interface_rank,&basis,&mut m)?
+            else{return Ok(None);};
+        stats.interface_states=result.contraction.stats.interface_states;
+        stats.maximum_interface_rank=result.contraction.stats.maximum_interface_rank;
+        scalar.mul(TransferNatural::Exact(result.contraction.value)).value()?
+    };
+    stats.work=m.stats.work;
+    Ok(Some(SymbolicAffineContraction{value,stats}))
+}
+
+fn try_symbolic_transfer(width:usize,blocks:&[DynamicWeight<'_>],transfer:PairwiseTransferBudget)
+    ->Result<Option<RecursiveContraction>,Gf2Error>
+{
+    match contract_symbolic_affine_transfer(width,blocks,3,transfer){
+        Ok(Some(r))=>{
+            let nodes=r.stats.constraint_rank.checked_add(r.stats.residual_rank)
+                .and_then(|n|n.checked_add(1)).ok_or(Gf2Error::StateBudget)?;
+            Ok(Some(RecursiveContraction{value:r.value,nodes,
+                interface_states:r.stats.interface_states,
+                maximum_interface_rank:r.stats.maximum_interface_rank}))
+        }
+        Ok(None)|Err(Gf2Error::StateBudget)=>Ok(None),
+        Err(e)=>Err(e),
+    }
+}
+
 /// Exact dynamic separator contraction. Limits bound recursive visits,
 /// interface states, extra cut checks and retained cache words; elimination
 /// work and temporary allocations remain separate polynomial overhead.
@@ -2268,6 +2528,7 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
         // On structural decline, give the basis-changing route its own
         // bounded planning allowance. Both consume at most the supplied
         // node/interface budget for any accepted contraction.
+        let mut symbolic_attempted=false;
         let candidate=match contract_bounded_transfer(width,blocks,3,transfer){
             Ok(Some(r))=>Some(r),
             Ok(None)=>match contract_basis_transfer(width,blocks,3,transfer){
@@ -2282,6 +2543,10 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
                     match contract_reduced_basis_transfer(width,blocks,3,transfer){
                         Ok(Some(r))=>Some(r.result.contraction),
                         Ok(None)|Err(Gf2Error::StateBudget)=>{
+                            symbolic_attempted=true;
+                            if let Some(r)=try_symbolic_transfer(width,blocks,transfer)?{
+                                return Ok(r);
+                            }
                             let global=GlobalTransferOptions{checks:8,work:transfer.work/2};
                             let quotient=match contract_global_symmetry_transfer(width,blocks,3,transfer,global){
                                 Ok(r)=>r.map(|r|r.result.contraction),
@@ -2325,6 +2590,12 @@ pub fn contract(width:usize,blocks:&[DynamicWeight<'_>],budget:RecursiveBudget)
             return Ok(RecursiveContraction{value:r.value,
                 nodes:r.stats.eliminated+1,interface_states:r.stats.interface_states,
                 maximum_interface_rank:r.stats.maximum_interface_rank});
+        }
+        // Earlier routes can exhaust their boundary allowance before
+        // reaching structural decline. Symbolic compensation is also
+        // admissible with zero interface states.
+        if !symbolic_attempted{
+            if let Some(r)=try_symbolic_transfer(width,blocks,transfer)?{return Ok(r);}
         }
     }
     let options=RecursiveOptions{extra_cut_checks:budget.nodes.saturating_mul(16).min(65536),
@@ -3101,7 +3372,8 @@ mod tests{
         assert_eq!(dynamic::contract(n,&blocks,1<<n).unwrap().value,4);
         let integrated=contract(n,&blocks,RecursiveBudget{nodes:512,interfaces:64}).unwrap();
         assert_eq!(integrated.value,4);
-        assert_eq!(integrated.maximum_interface_rank,3);
+        assert_eq!(integrated.interface_states,0);
+        assert_eq!(integrated.maximum_interface_rank,0);
     }
 
     #[test]
@@ -3366,5 +3638,121 @@ mod tests{
                 a|((((x&mask).count_ones()&1) as usize)<<i));
             assert_eq!(values[index],expected);
         }
+    }
+
+    #[test]
+    fn symbolic_affine_compensation_handles_arbitrary_length_cycles(){
+        let n=192usize;
+        let forms:Vec<_>=(0..n).map(|i|[v(n,&[i]),v(n,&[(i+1)%n])]).collect();
+        let mut weights=vec![[1,0,0,1];n];
+        weights[0]=[7,0,0,7];
+        let b=PairwiseTransferBudget{interface_states:0,..transfer_budget()};
+        {
+            let blocks:Vec<_>=forms.iter().zip(&weights).map(|(f,w)|
+                DynamicWeight{forms:f,weights:w}).collect();
+            let got=contract_symbolic_affine_transfer(n,&blocks,0,b).unwrap().unwrap();
+            assert_eq!(got.value,14);
+            assert_eq!(got.stats.constraint_rank,n-1);
+            assert_eq!(got.stats.constant_factors,n);
+            assert_eq!(got.stats.residual_factors,0);
+            assert_eq!(got.stats.interface_states,0);
+            let integrated=contract(n,&blocks,RecursiveBudget{nodes:512,interfaces:0}).unwrap();
+            assert_eq!(integrated.value,14);
+            assert_eq!(integrated.interface_states,0);
+        }
+        weights[n-1]=[0,1,1,0];
+        let blocks:Vec<_>=forms.iter().zip(&weights).map(|(f,w)|
+            DynamicWeight{forms:f,weights:w}).collect();
+        let got=contract_symbolic_affine_transfer(n,&blocks,0,b).unwrap().unwrap();
+        assert_eq!(got.value,0);
+        assert!(got.stats.contradiction);
+        assert_eq!(got.stats.equations,n);
+        assert_eq!(got.stats.interface_states,0);
+    }
+
+    #[test]
+    fn symbolic_restriction_retains_offsets_weights_and_free_dimensions(){
+        let a=[v(5,&[0]),v(5,&[1])];
+        let b=[v(5,&[1]),v(5,&[2])];
+        let c=[v(5,&[0]),v(5,&[2])];
+        let blocks=[DynamicWeight{forms:&a,weights:&[0,1,1,0]},
+            DynamicWeight{forms:&b,weights:&[1,0,0,1]},
+            DynamicWeight{forms:&c,weights:&[2,3,5,7]}];
+        let got=contract_symbolic_affine_transfer(5,&blocks,0,transfer_budget()).unwrap().unwrap();
+        assert_eq!(got.value,32);
+        assert_eq!(got.stats.constraint_rank,2);
+        assert_eq!(got.stats.residual_rank,1);
+        assert_eq!(got.stats.constant_factors,2);
+        assert_eq!(got.stats.interface_states,1);
+        assert_eq!(got.value,dynamic::contract(5,&blocks,32).unwrap().value);
+    }
+
+    #[test]
+    fn affine_hull_does_not_discard_nonaffine_support_or_varying_weights(){
+        let a=[v(3,&[0]),v(3,&[1]),v(3,&[2])];
+        // Three supported points in the plane x2=0: their affine
+        // hull has four points, so the fourth zero must be retained.
+        let blocks=[DynamicWeight{forms:&a,weights:&[2,3,5,0,0,0,0,0]}];
+        let got=contract_symbolic_affine_transfer(3,&blocks,2,transfer_budget()).unwrap().unwrap();
+        assert_eq!(got.value,10);
+        assert_eq!(got.stats.constraint_rank,1);
+        assert_eq!(got.stats.constant_factors,0);
+        assert_eq!(got.stats.residual_factors,1);
+        let blocks=[DynamicWeight{forms:&a,weights:&[2,3,5,7,0,0,0,0]}];
+        let got=contract_symbolic_affine_transfer(3,&blocks,2,transfer_budget()).unwrap().unwrap();
+        assert_eq!(got.value,17);
+        assert_eq!(got.stats.constant_factors,0);
+    }
+
+    #[test]
+    fn symbolic_affine_constraints_detect_dependent_port_contradictions(){
+        let f=[v(130,&[129]),v(130,&[129])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[0,1,1,0]}];
+        let got=contract_symbolic_affine_transfer(130,&blocks,0,transfer_budget()).unwrap().unwrap();
+        assert_eq!(got.value,0);
+        assert!(got.stats.contradiction);
+        assert_eq!(got.stats.constraint_rank,0);
+        // An enormous positive multiplier followed by a contradictory
+        // affine support is still exactly zero.
+        let g=[v(130,&[0])];
+        let blocks=[DynamicWeight{forms:&g,weights:&[u128::MAX,u128::MAX]},
+            DynamicWeight{forms:&g,weights:&[2,2]},
+            DynamicWeight{forms:&f,weights:&[0,1,1,0]}];
+        assert_eq!(contract_symbolic_affine_transfer(130,&blocks,0,transfer_budget())
+            .unwrap().unwrap().value,0);
+    }
+
+    #[test]
+    fn symbolic_affine_small_weighted_maps_match_direct_counts(){
+        for a in 0..8u64{for b in 0..8u64{for c in 0..8u64{
+            let f=[BitVector::from_words(3,vec![a]).unwrap(),
+                BitVector::from_words(3,vec![b]).unwrap()];
+            let g=[BitVector::from_words(3,vec![c]).unwrap(),
+                BitVector::from_words(3,vec![a^b]).unwrap()];
+            let blocks=[DynamicWeight{forms:&f,weights:&[0,2,2,0]},
+                DynamicWeight{forms:&g,weights:&[1,3,0,5]}];
+            if let Some(got)=contract_symbolic_affine_transfer(3,&blocks,3,transfer_budget()).unwrap(){
+                assert_eq!(got.value,dynamic::contract(3,&blocks,32).unwrap().value);
+            }
+        }}}
+    }
+
+    #[test]
+    fn symbolic_affine_budget_and_shape_checks_are_explicit(){
+        let f=[v(3,&[0]),v(3,&[1])];
+        let blocks=[DynamicWeight{forms:&f,weights:&[1,0,0,1]}];
+        assert_eq!(contract_symbolic_affine_transfer(3,&blocks,0,PairwiseTransferBudget{
+            work:1,..transfer_budget()}),Err(Gf2Error::StateBudget));
+        assert_eq!(contract_symbolic_affine_transfer(3,&blocks,0,PairwiseTransferBudget{
+            max_forms:1,..transfer_budget()}),Err(Gf2Error::StateBudget));
+        assert_eq!(contract_symbolic_affine_transfer(2,&blocks,0,transfer_budget()),
+            Err(Gf2Error::InvalidShape));
+        assert_eq!(contract_symbolic_affine_transfer(3,&blocks,4,transfer_budget()),
+            Err(Gf2Error::InvalidShape));
+        let g=[v(3,&[2])];
+        let malformed=[DynamicWeight{forms:&g,weights:&[0,0]},
+            DynamicWeight{forms:&f,weights:&[1,0]}];
+        assert_eq!(contract_symbolic_affine_transfer(3,&malformed,0,transfer_budget()),
+            Err(Gf2Error::InvalidShape));
     }
 }
