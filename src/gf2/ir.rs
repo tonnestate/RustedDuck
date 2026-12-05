@@ -917,7 +917,7 @@ mod tests{
         let root=p.binary_count(n,&blocks).unwrap();
         let mut b=budget();b.dynamic_states=4;
         b.hybrid.recursive=gf2::recursive::RecursiveBudget{nodes:20000,interfaces:20000};
-        let expected=(0..n).fold((1u128,1u128),|(a,b)|(a+b,a)).0;
+        let expected=(0..n).fold((1u128,1u128),|(a,b),_|(a+b,a)).0;
         let mut e=Evaluator::new(&p,b);
         assert_eq!(e.evaluate(root),Ok(expected));
     }
