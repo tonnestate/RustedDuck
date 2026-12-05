@@ -337,6 +337,8 @@ enum ColumnStorage {
     Flat { values: Arc<[i64]>, offset: usize },
     #[cfg(feature="arrow")]
     ArrowFlat(arrow_buffer::ScalarBuffer<i64>),
+    #[cfg(feature="arrow")]
+    ArrowNative(arrow_array::ArrayRef,crate::types::LogicalType),
     Constant(i64),
     Affine { base: i64, step: i64 },
     Quadratic { base:i64, first:i64, second:i64 },
@@ -433,6 +435,72 @@ impl Column {
             _=>ColumnStorage::ArrowFlat(values),
         };
         Ok(Self{storage,len,validity:shared.or_else(||valid.map(Validity::from)),range})
+    }
+    // Retain narrow, unsigned, packed boolean and IEEE producer arrays.
+    // Interpret each value in the native ordered coordinate only when
+    // consumed by an operator. No widened or transformed value vector.
+    #[cfg(feature="arrow")]
+    fn arrow_coordinate(a:&dyn arrow_array::Array,t:crate::types::LogicalType,row:usize)->Option<i64>{
+        use arrow_array::*;
+        use crate::types::LogicalType as T;
+        macro_rules! read{($a:ty)=>{a.as_any().downcast_ref::<$a>()?.value(row)};}
+        Some(match (t,a.data_type()){
+            (T::TinyInt,arrow_schema::DataType::Int8)=>i64::from(read!(Int8Array)),
+            (T::SmallInt,arrow_schema::DataType::Int16)=>i64::from(read!(Int16Array)),
+            (T::Integer,arrow_schema::DataType::Int32)=>i64::from(read!(Int32Array)),
+            (T::UTinyInt,arrow_schema::DataType::UInt8)=>i64::from(read!(UInt8Array)),
+            (T::USmallInt,arrow_schema::DataType::UInt16)=>i64::from(read!(UInt16Array)),
+            (T::UInteger,arrow_schema::DataType::UInt32)=>i64::from(read!(UInt32Array)),
+            (T::UBigInt,arrow_schema::DataType::UInt64)=>(read!(UInt64Array)^ (1u64<<63)) as i64,
+            (T::Boolean,arrow_schema::DataType::Boolean)=>i64::from(u8::from(read!(BooleanArray))),
+            (T::Date,arrow_schema::DataType::Date32)=>i64::from(read!(Date32Array)),
+            (T::Float,arrow_schema::DataType::Float32)=>crate::numeric::float_key(read!(Float32Array)),
+            (T::Double,arrow_schema::DataType::Float64)=>crate::numeric::double_key(read!(Float64Array)),
+            (T::Decimal(d),arrow_schema::DataType::Decimal32(p,s)) if !t.is_wide()&&d.width()==*p&&i8::try_from(d.scale()).ok()==Some(*s)=>i64::from(read!(Decimal32Array)),
+            (T::Decimal(d),arrow_schema::DataType::Decimal64(p,s)) if !t.is_wide()&&d.width()==*p&&i8::try_from(d.scale()).ok()==Some(*s)=>read!(Decimal64Array),
+            _=>return None,
+        })
+    }
+    #[cfg(feature="arrow")]
+    pub(crate) fn from_arrow_native(a:arrow_array::ArrayRef,t:crate::types::LogicalType)->Result<Option<Self>,PredicateError>{
+        use crate::types::LogicalType as T;
+        use arrow_schema::DataType as D;
+        let supported=match (t,a.data_type()){
+            (T::TinyInt,D::Int8)|(T::SmallInt,D::Int16)|(T::Integer,D::Int32)|
+            (T::UTinyInt,D::UInt8)|(T::USmallInt,D::UInt16)|(T::UInteger,D::UInt32)|
+            (T::UBigInt,D::UInt64)|(T::Boolean,D::Boolean)|(T::Date,D::Date32)|
+            (T::Float,D::Float32)|(T::Double,D::Float64)=>true,
+            (T::Decimal(d),D::Decimal32(p,s)|D::Decimal64(p,s))=>!t.is_wide()&&d.width()==*p&&i8::try_from(d.scale()).ok()==Some(*s),
+            _=>false,
+        };
+        if !supported{return Ok(None);}
+        let len=a.len();let nulls=a.nulls().filter(|n|n.null_count()!=0);
+        #[cfg(target_endian="little")]
+        let shared=nulls.and_then(shared_arrow_validity);
+        #[cfg(not(target_endian="little"))]
+        let shared:Option<Validity>=None;
+        let mut valid=if shared.is_none(){nulls.map(|_|vec![0u64;word_count(len)])}else{None};
+        let mut range=None;
+        for row in 0..len{
+            if a.is_null(row){continue;}
+            let v=Self::arrow_coordinate(a.as_ref(),t,row).ok_or(PredicateError::SchemaWidth)?;
+            range=extend_range(range,v);
+            if let Some(words)=valid.as_mut(){words[row/64]|=1u64<<(row%64);}
+        }
+        if !t.accepts(range){return Err(PredicateError::ArithmeticOverflow);}
+        let storage=match range{
+            None=>ColumnStorage::Constant(0),
+            Some((lo,hi)) if lo==hi=>ColumnStorage::Constant(lo),
+            _=>ColumnStorage::ArrowNative(a,t),
+        };
+        Ok(Some(Self{storage,len,validity:shared.or_else(||valid.map(Validity::from)),range}))
+    }
+    #[cfg(feature="arrow")]
+    pub(crate) fn arrow_native(&self,t:crate::types::LogicalType)->Option<arrow_array::ArrayRef>{
+        match &self.storage{
+            ColumnStorage::ArrowNative(a,ty) if *ty==t=>Some(a.clone()),
+            _=>None,
+        }
     }
     /// Construct a constant vector without allocating its logical values.
     pub fn constant(value: Option<i64>, len: usize) -> Self {
@@ -572,6 +640,8 @@ impl Column {
             ColumnStorage::Flat{values,offset}=>[1,values.as_ptr() as u64+8*(*offset as u64),self.len as u64,vk,0,0],
             #[cfg(feature="arrow")]
             ColumnStorage::ArrowFlat(values)=>[1,values.as_ptr() as u64,self.len as u64,vk,0,0],
+            #[cfg(feature="arrow")]
+            ColumnStorage::ArrowNative(a,t)=>[6,Arc::as_ptr(a) as *const () as u64,self.len as u64,vk,u64::from(t.tag()),0],
             ColumnStorage::Dictionary{values,codes}=>[2,values.as_ptr() as u64,codes.as_ptr() as u64,vk,self.len as u64,0],
             ColumnStorage::Constant(v)=>[3,*v as u64,self.len as u64,vk,0,0],
             ColumnStorage::Affine{base,step}=>[4,*base as u64,*step as u64,self.len as u64,vk,0],
@@ -598,6 +668,8 @@ impl Column {
             ColumnStorage::Flat { .. } => Encoding::Flat,
             #[cfg(feature="arrow")]
             ColumnStorage::ArrowFlat(_) => Encoding::Flat,
+            #[cfg(feature="arrow")]
+            ColumnStorage::ArrowNative(..)=>Encoding::Flat,
             ColumnStorage::Constant(_) => Encoding::Constant,
             ColumnStorage::Affine { .. } => Encoding::Affine,
             ColumnStorage::Quadratic { .. } => Encoding::Quadratic,
@@ -660,6 +732,8 @@ impl Column {
             (Flat{values:a,offset:x},Flat{values:b,offset:y})=>x==y&&Arc::ptr_eq(a,b),
             #[cfg(feature="arrow")]
             (ArrowFlat(a),ArrowFlat(b))=>a.as_ptr()==b.as_ptr(),
+            #[cfg(feature="arrow")]
+            (ArrowNative(a,t),ArrowNative(b,u))=>t==u&&Arc::ptr_eq(a,b),
             (Constant(a),Constant(b))=>a==b,
             (Affine{base:a,step:x},Affine{base:b,step:y})=>a==b&&x==y,
             (Quadratic{base:a,first:x,second:y},Quadratic{base:b,first:u,second:v})=>a==b&&x==u&&y==v,
@@ -676,6 +750,8 @@ impl Column {
             ColumnStorage::Flat { values, offset } => values[*offset + row],
             #[cfg(feature="arrow")]
             ColumnStorage::ArrowFlat(values)=>values[row],
+            #[cfg(feature="arrow")]
+            ColumnStorage::ArrowNative(a,t)=>Self::arrow_coordinate(a.as_ref(),*t,row).expect("validated Arrow coordinate"),
             ColumnStorage::Constant(value) => *value,
             ColumnStorage::Affine { base, step } => {
                 // Constructor proves endpoint and intermediate bounds.
@@ -875,6 +951,14 @@ impl Column {
                 ColumnStorage::ArrowFlat(values)=>{
                     if rows.windows(2).all(|w|w[0].checked_add(1)==Some(w[1])){
                         ColumnStorage::ArrowFlat(values.slice(rows[0],len))
+                    }else{
+                        ColumnStorage::Flat{values:Arc::from(rows.iter().map(|&row|self.get(row).unwrap_or(0)).collect::<Vec<_>>()),offset:0}
+                    }
+                }
+                #[cfg(feature="arrow")]
+                ColumnStorage::ArrowNative(a,t)=>{
+                    if rows.windows(2).all(|w|w[0].checked_add(1)==Some(w[1])){
+                        ColumnStorage::ArrowNative(a.slice(rows[0],len),*t)
                     }else{
                         ColumnStorage::Flat{values:Arc::from(rows.iter().map(|&row|self.get(row).unwrap_or(0)).collect::<Vec<_>>()),offset:0}
                     }
