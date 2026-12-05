@@ -5,9 +5,60 @@
 use crate::predicate::{CacheLimit, Column, FilterProgram, Predicate, PredicateBlock, PredicateError, TruthMask};
 use crate::{evaluate_projected, Error, Factor, Key, Var};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc,Mutex};
 
 pub const BLOCK_ROWS: usize = 2048;
+
+// One bounded exact block-posting index per shared table family.
+// The cache is derived state, never authoritative for constraints.
+// Every lookup certifies the current immutable layout before pruning.
+const MAX_INDEX_ROWS:usize=262_144;
+const MAX_INDEX_POSTINGS:usize=262_144;
+type IndexMemo=Arc<Mutex<Option<Arc<BlockIndex>>>>;
+struct BlockIndex{
+    lane:usize,disk:Option<crate::database::storage::DiskBlocks>,
+    resident:Vec<Column>,postings:BTreeMap<i64,Vec<usize>>,
+}
+impl BlockIndex{
+    fn matches(&self,table:&Table,lane:usize)->bool{
+        if self.lane!=lane||self.resident.len()!=table.blocks.len(){return false;}
+        match (&self.disk,&table.disk){
+            (None,None)=>{},
+            (Some(a),Some(b)) if a.same_directory(b)=>{},
+            _=>return false,
+        }
+        self.resident.iter().zip(&table.blocks).all(|(old,b)|
+            b.column(lane).is_some_and(|new|old.same_immutable_encoding(new)))
+    }
+    fn build(table:&Table,lane:usize)->Result<Option<Self>,QueryError>{
+        if table.block_count()<2||table.logical_rows()>MAX_INDEX_ROWS{return Ok(None);}
+        let mut postings=BTreeMap::<i64,Vec<usize>>::new();let mut count=0usize;
+        for id in 0..table.block_count(){
+            let block=table.block_at(id)?;
+            let column=block.column(lane).ok_or(QueryError::MissingColumn(lane))?;
+            // One posting per value and block, not per logical row.
+            if let Some((lo,hi))=column.range(){
+                if lo==hi{
+                    postings.entry(lo).or_default().push(id);count+=1;
+                }else{
+                    for row in 0..column.len(){
+                        if let Some(value)=column.get(row){
+                            let ids=postings.entry(value).or_default();
+                            if ids.last()!=Some(&id){ids.push(id);count+=1;}
+                        }
+                    }
+                }
+            }
+            if count>MAX_INDEX_POSTINGS{return Ok(None);}
+        }
+        let resident=table.blocks.iter().map(|b|b.column(lane).expect("bound index lane").clone()).collect();
+        Ok(Some(Self{lane,disk:table.disk.clone(),resident,postings}))
+    }
+    fn admits(&self,value:i64,id:usize)->bool{
+        self.postings.get(&value).is_some_and(|ids|ids.binary_search(&id).is_ok())
+    }
+}
+
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryError {
@@ -45,6 +96,7 @@ pub struct Table {
     width: usize,
     pub(crate) blocks: Vec<PredicateBlock>,
     disk: Option<crate::database::storage::DiskBlocks>,
+    index_lanes:Vec<usize>,index_memo:IndexMemo,
 }
 
 pub(crate) enum BlockRef<'a> {
@@ -62,14 +114,14 @@ impl Table {
             if block.row_count() > BLOCK_ROWS { return Err(QueryError::BlockTooLarge); }
             if block.column_count() != width { return Err(QueryError::ColumnCount); }
         }
-        Ok(Self { width, blocks, disk:None })
+        Ok(Self { width, blocks, disk:None,index_lanes:Vec::new(),index_memo:IndexMemo::default() })
     }
     pub fn column_count(&self) -> usize { self.width }
     pub fn block_count(&self) -> usize {self.disk_count()+self.blocks.len()}
     pub(crate) fn disk_count(&self)->usize {self.disk.as_ref().map_or(0,|d|d.len())}
     pub(crate) fn disk_blocks(&self)->Option<&crate::database::storage::DiskBlocks>{self.disk.as_ref()}
     pub(crate) fn from_disk(width:usize,disk:crate::database::storage::DiskBlocks)->Self {
-        Self{width,blocks:Vec::new(),disk:Some(disk)}
+        Self{width,blocks:Vec::new(),disk:Some(disk),index_lanes:Vec::new(),index_memo:IndexMemo::default()}
     }
     pub(crate) fn with_base(width:usize,disk:Option<crate::database::storage::DiskBlocks>,
         blocks:Vec<PredicateBlock>)->Result<Self,QueryError>
@@ -97,7 +149,7 @@ impl Table {
             let columns=(0..b.column_count()).map(|i|b.column(i).expect("bound column").clone()).collect();
             blocks.push(PredicateBlock::from_columns(b.row_count(),columns,cache)?);
         }
-        Ok(Self{width:self.width,blocks,disk:self.disk.clone()})
+        Ok(Self{width:self.width,blocks,disk:self.disk.clone(),index_lanes:self.index_lanes.clone(),index_memo:self.index_memo.clone()})
     }
     pub(crate) fn block_at(&self,index:usize)->Result<BlockRef<'_>,QueryError> {
         let n=self.disk_count();
@@ -105,6 +157,28 @@ impl Table {
             return Ok(BlockRef::Owned(self.disk.as_ref().expect("disk page").load(index)?));
         }
         self.blocks.get(index-n).map(BlockRef::Borrowed).ok_or(QueryError::InvalidBindings)
+    }
+
+    pub(crate) fn configure_index_lanes(&mut self,mut lanes:Vec<usize>){
+        lanes.retain(|&lane|lane<self.width);lanes.sort_unstable();lanes.dedup();
+        self.index_lanes=lanes;
+    }
+    fn index_candidates(&self,program:Option<&FilterProgram>)->Result<Option<(Arc<BlockIndex>,i64)>,QueryError>{
+        if self.index_lanes.is_empty(){return Ok(None);}
+        let Some(program)=program else{return Ok(None);};
+        let Some((lane,value))=program.required_equalities().into_iter()
+            .find(|(lane,_)|self.index_lanes.binary_search(lane).is_ok())else{return Ok(None);};
+        // Release the cache lock before reading any disk pages. A
+        // competing snapshot can replace the memo, not its contents.
+        if let Ok(cache)=self.index_memo.lock(){
+            if let Some(index)=cache.as_ref().filter(|index|index.matches(self,lane)){
+                return Ok(Some((index.clone(),value)));
+            }
+        }
+        let Some(index)=BlockIndex::build(self,lane)? else{return Ok(None);};
+        let index=Arc::new(index);
+        if let Ok(mut cache)=self.index_memo.lock(){*cache=Some(index.clone());}
+        Ok(Some((index,value)))
     }
 
     fn validate_column(&self, col: usize) -> Result<(), QueryError> {
@@ -177,10 +251,13 @@ impl Table {
             }
             Ok(())
         }
+        let indexed=self.index_candidates(program)?;
+        let may_visit=|id|indexed.as_ref().map_or(true,|(index,value)|index.admits(*value,id));
         let disk_count=self.disk_count();
         if let Some(disk)=&self.disk {
             let mut scratch=Vec::new();
             for id in 0..disk_count {
+                if !may_visit(id){continue;}
                 if let Some(summary)=disk.summary(id){
                     if !admit(summary){continue;}
                     if let Some(p)=program{
@@ -192,6 +269,7 @@ impl Table {
             }
         }
         for (i,block) in self.blocks.iter_mut().enumerate() {
+            if !may_visit(disk_count+i){continue;}
             visit_one(disk_count+i,block,program,&mut sink)?;
         }
         Ok(())
@@ -1313,3 +1391,45 @@ mod moment_tests {
     }
 }
 
+
+#[cfg(test)]
+mod snapshot_index_tests{
+    use super::*;
+    use crate::predicate::{Atom,Compare};
+    fn block(values:Vec<i64>)->PredicateBlock{
+        let n=values.len();
+        PredicateBlock::from_columns(n,vec![Column::from_values(values)],CacheLimit{entries:8,bitmap_bytes:4096}).unwrap()
+    }
+    fn eq(value:i64)->Predicate{Predicate::Atom(Atom::Compare{column:0,op:Compare::Eq,value:Some(value)})}
+    fn hit(table:&mut Table,value:i64)->Vec<usize>{
+        let program=FilterProgram::compile(1,&eq(value)).unwrap();let mut ids=Vec::new();
+        table.visit_indexed(Some(&program),|id,_,_|{ids.push(id);Ok(())}).unwrap();ids
+    }
+    #[test]
+    fn exact_postings_and_snapshot_layout_guard(){
+        let mut table=Table::new(1,vec![block(vec![1,3]),block(vec![2,4])]).unwrap();
+        table.configure_index_lanes(vec![0]);
+        assert_eq!(hit(&mut table,3),vec![0]);
+        let old_index=table.index_memo.lock().unwrap().as_ref().unwrap().clone();
+        assert_eq!(old_index.postings.get(&2),Some(&vec![1]));
+        let mut snapshot=table.query_view(CacheLimit{entries:8,bitmap_bytes:4096}).unwrap();
+        assert!(old_index.matches(&snapshot,0));
+        table.blocks[0]=block(vec![2,5]);
+        assert!(!old_index.matches(&table,0));
+        assert_eq!(hit(&mut table,2),vec![0,1]);
+        assert_eq!(hit(&mut snapshot,3),vec![0]);
+        assert!(hit(&mut table,3).is_empty());
+    }
+    #[test]
+    fn disjunction_and_negation_cannot_prune_by_nonnecessary_atom(){
+        let mut table=Table::new(1,vec![block(vec![1]),block(vec![2]),block(vec![3])]).unwrap();
+        table.configure_index_lanes(vec![0]);
+        let predicate=Predicate::Or(Box::new(eq(1)),Box::new(eq(2)));
+        let program=FilterProgram::compile(1,&predicate).unwrap();
+        assert!(table.index_candidates(Some(&program)).unwrap().is_none());
+        let mut ids=Vec::new();table.visit_indexed(Some(&program),|id,_,_|{ids.push(id);Ok(())}).unwrap();
+        assert_eq!(ids,vec![0,1]);
+        let program=FilterProgram::compile(1,&Predicate::Not(Box::new(eq(1)))).unwrap();
+        assert!(table.index_candidates(Some(&program)).unwrap().is_none());
+    }
+}

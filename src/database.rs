@@ -1556,6 +1556,18 @@ impl Database{
                 Some(old)=>Predicate::And(Box::new(old),Box::new(p)),None=>p,
             });
         }
+        // Configure the physical access path from this query's own
+        // catalog snapshot. Dropped/uncommitted index definitions in
+        // another session cannot change this table wrapper's lanes.
+        for relation in &s.relations{
+            let entry=self.catalog.get_mut(&relation.table).expect("bound relation");
+            let lanes=entry.keys.iter().filter(|key|key.columns.len()==1)
+                .filter_map(|key|{
+                    let logical=key.columns[0];
+                    (!entry.types[logical].is_wide()).then(||wide::start(&entry.types,logical))
+                }).collect();
+            entry.table.configure_index_lanes(lanes);
+        }
         let mut mixed_temporal=false;
         for (a,b) in &s.equalities{
             let (a,b)=(bind(a)?,bind(b)?);

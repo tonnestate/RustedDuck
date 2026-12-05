@@ -1302,6 +1302,22 @@ impl FilterProgram {
     pub fn instruction_count(&self) -> usize { self.instructions.len() }
     pub fn schema_width(&self) -> usize { self.width }
 
+    /// Every returned equality is necessary for root TRUE. OR and
+    /// NOT subtrees deliberately contribute no necessary atoms.
+    pub(crate) fn required_equalities(&self)->Vec<(usize,i64)>{
+        let mut out=Vec::new();let mut seen=vec![false;self.instructions.len()];
+        let mut pending=vec![self.root];
+        while let Some(id)=pending.pop(){
+            if std::mem::replace(&mut seen[id],true){continue;}
+            match self.instructions[id]{
+                Instruction::And(a,b)=>{pending.push(a);pending.push(b);}
+                Instruction::Atom(Atom::Compare{column,op:Compare::Eq,value:Some(value)})=>out.push((column,value)),
+                _=>{}
+            }
+        }
+        out
+    }
+
     /// Reusable exact program, interpreted per bitmap word rather than per
     /// tuple. Read each distinct atom once (the block cache may satisfy it).
     /// Intermediate composite expressions occupy two words each, not a

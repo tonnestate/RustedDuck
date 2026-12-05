@@ -291,6 +291,7 @@ struct Directory {
 pub(crate) struct DiskBlocks(Arc<Directory>);
 impl DiskBlocks {
     pub(crate) fn len(&self)->usize {self.0.pages.len()}
+    pub(crate) fn same_directory(&self,other:&Self)->bool{Arc::ptr_eq(&self.0,&other.0)}
     /// Keep a certified subset of existing physical page references.
     /// The caller accumulates ranges from the retained decoded blocks
     /// while evaluating the mutation, before publishing any changes.
