@@ -749,6 +749,25 @@ fn write_search(w:&mut Writer,result:&KnowledgeSearchResult,stats:KnowledgeSearc
     Ok(())
 }
 
+
+// Lossless scalar transport for SQL metadata queries. Integers and
+// decimal values use strings to avoid JSON number precision loss.
+// Unsupported nested/temporal expression results fail explicitly.
+fn write_knowledge_sql_value(w:&mut Writer,v:&crate::database::Value)->Result<()>{
+    use crate::database::Value;
+    match v{
+        Value::Null=>w.raw("null"),
+        Value::Boolean(v)=>w.raw(if *v{"true"}else{"false"}),
+        Value::Text(v)=>w.string(v),
+        Value::Integer(v)=>{w.raw("{\"integer\":")?;w.string(&v.to_string())?;w.raw("}")},
+        Value::Count(v)|Value::Unsigned(v)=>{w.raw("{\"unsigned\":")?;w.string(&v.to_string())?;w.raw("}")},
+        Value::Decimal(v)=>{w.raw("{\"decimal\":")?;w.string(&v.to_string())?;w.raw("}")},
+        Value::Float(_)=>{w.raw("{\"float\":")?;w.string(&v.as_float().expect("float").to_string())?;w.raw("}")},
+        Value::Blob(v)=>{w.raw("{\"hex\":")?;w.hex(v)?;w.raw("}")},
+        _=>Err(MemoryJsonError::Invalid("unsupported knowledge SQL result type")),
+    }
+}
+
 fn acknowledgement(id:CommitId,max:usize)->Result<String>{
     let mut w=Writer::new(max);
     w.raw("{\"ok\":true,\"commit\":")?;w.string(&id.0.to_string())?;w.raw("}")?;
@@ -832,6 +851,61 @@ impl VersionStore{
                 let s=impact.stats;
                 w.raw(&format!(r#","stats":{{"changed_snapshot_keys":{},"decoded_records":{},"affected_keys":{},"traversed_edges":{},"skipped_snapshot_entries":{}}}}}"#,
                     s.changed_snapshot_keys,s.decoded_records,s.affected_keys,s.traversed_edges,s.skipped_snapshot_entries))?;
+                Ok(w.out)
+            }
+            "knowledge_sql"=>{
+                f.allow(&["op","at","sql","include_payload","budget"])?;
+                let at=f.id("at")?;
+                let include=match f.optional("include_payload"){
+                    None=>false,
+                    Some(n) if matches!(&n.kind,Kind::Bool)=>n.raw(input)=="true",
+                    _=>return Err(MemoryJsonError::Invalid("include_payload boolean")),
+                };
+                let d=KnowledgeSqlLimits::default();
+                let mut caps=KnowledgeSqlLimits{knowledge:limits.context.knowledge,
+                    max_rows:d.max_rows.min(limits.context.knowledge.max_objects.saturating_add(limits.context.knowledge.max_edges)),
+                    max_cell_bytes:d.max_cell_bytes.min(limits.context.knowledge.max_hashed_payload_bytes),
+                    max_payload_bytes:d.max_payload_bytes.min(limits.context.max_logical_payload_bytes),..d};
+                caps.sql.max_result_rows=caps.sql.max_result_rows.min(limits.context.max_objects);
+                if let Some(b)=f.optional("budget"){
+                    let b=Fields::parse(b)?;
+                    b.allow(&["projection_rows","projection_bytes","payload_bytes","result_rows"])?;
+                    for (field,cap) in [("projection_rows",&mut caps.max_rows),("projection_bytes",&mut caps.max_cell_bytes),
+                        ("payload_bytes",&mut caps.max_payload_bytes),("result_rows",&mut caps.sql.max_result_rows)]{
+                        if let Some(value)=b.optional(field){*cap=(*cap).min(commit_id(text(value)?)?.0);}
+                    }
+                }
+                let map_error=|e:KnowledgeSqlError|match e{
+                    KnowledgeSqlError::Version(e)=>MemoryJsonError::Version(e),
+                    KnowledgeSqlError::Knowledge(e)=>MemoryJsonError::Knowledge(e),
+                    KnowledgeSqlError::Limit(s)=>MemoryJsonError::Limit(s),
+                    KnowledgeSqlError::Invalid(s)=>MemoryJsonError::Invalid(s),
+                    KnowledgeSqlError::Association(_)=>MemoryJsonError::Invalid("association projection"),
+                    KnowledgeSqlError::Sql(_)=>MemoryJsonError::Invalid("knowledge SQL query or projection"),
+                };
+                let mut view=self.knowledge_sql_view(at,include,caps).map_err(map_error)?;
+                let result=view.query(f.text("sql")?).map_err(map_error)?;
+                let crate::database::ResultSet::Rows{columns,rows}=result else{
+                    return Err(MemoryJsonError::Invalid("knowledge SQL requires rows"));
+                };
+                let mut w=Writer::new(max);
+                w.raw("{\"ok\":true,\"commit\":")?;w.string(&at.0.to_string())?;
+                w.raw(",\"snapshot_digest\":")?;w.hex(&view.digest())?;
+                w.raw(",\"columns\":[")?;
+                for (i,c) in columns.iter().enumerate(){if i>0{w.raw(",")?;}w.string(c)?;}
+                w.raw("],\"rows\":[")?;
+                for (i,row) in rows.iter().enumerate(){
+                    if i>0{w.raw(",")?;}
+                    w.raw("[")?;
+                    for (j,v) in row.iter().enumerate(){
+                        if j>0{w.raw(",")?;}
+                        write_knowledge_sql_value(&mut w,v)?;
+                    }
+                    w.raw("]")?;
+                }
+                let s=view.stats();
+                w.raw(&format!("],\"projection\":{{\"rows\":{},\"cell_bytes\":{},\"payload_bytes\":{}}}}}",
+                    s.rows,s.cell_bytes,s.payload_bytes))?;
                 Ok(w.out)
             }
             "search_knowledge"|"compile_search_context"=>{
@@ -2046,6 +2120,28 @@ mod search_compile_protocol_tests{
         assert!(reply.contains(r#""retrieval":{"assurance":"lexical_and_declared_associations""#));
         let tight=req.replace(r#""expanded_payload_bytes":"10""#,r#""expanded_payload_bytes":"3""#);
         assert!(s.execute_memory_json(&tight,l).is_err());
+        assert_eq!(s.head("main").unwrap(),at);
+    }
+}
+
+#[cfg(test)]
+mod knowledge_sql_protocol_tests{
+    use super::*;
+    #[test]
+    fn read_only_sql_transport_and_exact_payload_opt_in(){
+        let mut s=VersionStore::new();
+        let k=ObjectKey::new(ObjectKind::Fact,"example");
+        let at=s.commit("main",s.genesis(),vec![Edit::Put(k,vec![0,255,1])],"facts").unwrap();
+        let l=MemoryJsonLimits::default();
+        let req=r#"{"op":"knowledge_sql","at":"1","sql":"SELECT object_name, payload_bytes, payload FROM knowledge_objects"}"#;
+        let r=s.execute_memory_json(req,l).unwrap();
+        assert!(r.contains(r#""rows":[["example",{"integer":"3"},null]]"#));
+        let req=r#"{"op":"knowledge_sql","at":"1","sql":"SELECT payload FROM knowledge_objects","include_payload":true}"#;
+        assert!(s.execute_memory_json(req,l).unwrap().contains(r#""hex":"00ff01""#));
+        let req=r#"{"op":"knowledge_sql","at":"1","sql":"DELETE FROM knowledge_objects"}"#;
+        assert!(s.execute_memory_json(req,l).is_err());
+        let req=r#"{"op":"knowledge_sql","at":"1","sql":"SELECT object_name FROM knowledge_objects","budget":{"projection_rows":"1"}}"#;
+        assert!(s.execute_memory_json(req,l).is_err());
         assert_eq!(s.head("main").unwrap(),at);
     }
 }
