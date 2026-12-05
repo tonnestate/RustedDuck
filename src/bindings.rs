@@ -277,6 +277,36 @@ pub unsafe extern "C" fn rd_arrow_import(id:u64,schema:*const u8,schema_len:usiz
     })
 }
 
+/// Consume an Arrow C Stream into a connection-local, read-only SQL name.
+/// The name is not published to other connections and is not durable.
+/// Ownership rules are identical to rd_arrow_import.
+#[cfg(feature="arrow-ffi")]
+#[no_mangle]
+pub unsafe extern "C" fn rd_arrow_register(id:u64,name:*const u8,len:usize,stream:*mut ArrowStream,rows:*mut u64)->i32{
+    boundary(||{
+        output(stream)?;output(rows)?;
+        let name=unsafe{input(name,len,MAX_PATH)?};
+        let c=connection(id)?;
+        let mut c=c.lock().map_err(|_|poisoned())?;
+        unsafe{put(rows,0)?;}
+        let owned=unsafe{ArrowStream::from_raw(stream)};
+        let reader=ffi::import_stream(owned).map_err(|e|fault(ERROR,e.to_string()))?;
+        let n=c.register_arrow(name,reader).map_err(db_fault)?;
+        unsafe{put(rows,n as u64)?;}
+        Ok(OK)
+    })
+}
+#[cfg(feature="arrow-ffi")]
+#[no_mangle]
+pub unsafe extern "C" fn rd_arrow_unregister(id:u64,name:*const u8,len:usize)->i32{
+    boundary(||{
+        let name=unsafe{input(name,len,MAX_PATH)?};
+        let c=connection(id)?;
+        c.lock().map_err(|_|poisoned())?.unregister_arrow(name).map_err(db_fault)?;
+        Ok(OK)
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn rd_result_close(id:u64)->i32{
     boundary(||close(id,|v|matches!(v,Slot::Result(_)|Slot::TypedResult(..))))
@@ -416,6 +446,12 @@ mod tests{
         let mut count=0;
         assert_eq!(rd_arrow_import(c,b"main".as_ptr(),4,b"copy".as_ptr(),4,0,&mut stream,&mut count),OK);
         assert_eq!(count,2);
+        let mut registered=ArrowStream::empty();
+        assert_eq!(rd_arrow_query(c,query.as_ptr(),query.len(),&mut registered),OK);
+        assert_eq!(rd_arrow_register(c,b"local".as_ptr(),5,&mut registered,&mut count),OK);
+        assert_eq!(count,2);
+        assert_eq!(rd_result_close(execute(c,"SELECT x FROM local")),OK);
+        assert_eq!(rd_arrow_unregister(c,b"local".as_ptr(),5),OK);
         let mut output=ArrowStream::empty();
         assert_eq!(rd_arrow_table(c,b"main".as_ptr(),4,b"copy".as_ptr(),4,&mut output),OK);
         assert_eq!(rd_connection_close(c),OK);assert_eq!(rd_database_close(db),OK);
