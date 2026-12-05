@@ -82,7 +82,7 @@ impl UnifiedDatabase{
                 let sql=f.text("sql")?;
                 if sql.len()>b.json.max_request_bytes{return Err(limit("SQL request bytes"));}
                 let at=self.revision()?;
-                let (result,projection)=if federated{
+                let (result,projection,result_stats)=if federated{
                     let include=match f.optional("include_payload"){
                         None=>false,
                         Some(n) if matches!(&n.kind,Kind::Bool)=>n.raw(input)=="true",
@@ -90,8 +90,8 @@ impl UnifiedDatabase{
                     };
                     let commit=f.id("at")?;
                     let (result,stats)=self.query_federated_sql(commit,include,sql)?;
-                    (result,Some((commit,stats)))
-                }else{(self.query_sql(sql)?,None)};
+                    (result,Some((commit,stats)),None)
+                }else{let (result,stats)=self.query_incremental_sql(sql)?;(result,None,Some(stats))};
                 let ResultSet::Rows{columns,rows}=result else{return Err(invalid("SQL rows required"));};
                 begin(&mut w,at)?;
                 if let Some((commit,stats))=projection{
@@ -99,6 +99,7 @@ impl UnifiedDatabase{
                     number(&mut w,"projection_rows",stats.rows)?;
                     number(&mut w,"projection_bytes",stats.cell_bytes)?;
                 }
+                if let Some(stats)=result_stats{super::write_result_stats(&mut w,stats)?;}
                 w.raw(",\"columns\":[")?;
                 for (i,c) in columns.iter().enumerate(){if i>0{w.raw(",")?;}w.string(c)?;}
                 w.raw("],\"rows\":[")?;
@@ -211,6 +212,7 @@ impl UnifiedDatabase{
                 w.raw(",\"captured_snapshot\":")?;w.hex(&check.captured_snapshot)?;
                 w.raw(",\"current_snapshot\":")?;w.hex(&check.current_snapshot)?;
                 w.raw(",\"result_matches\":")?;w.raw(if check.result_matches{"true"}else{"false"})?;
+                super::write_result_stats(&mut w,check.result_stats)?;
             }
             "storage_stats"=>{
                 f.allow(&["op","max_entries"])?;
