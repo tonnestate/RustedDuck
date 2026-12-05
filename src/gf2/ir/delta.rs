@@ -724,7 +724,104 @@ pub struct FrontierStats{
     pub peak_journal_entries:usize,
 }
 
-type FrontierQueue=BTreeMap<(usize,usize),Vec<Edge>>;
+/// Priority learning is explicit and bounded independently of
+/// mathematical update budgets. Observed work is an operation count,
+/// not a wall-clock duration. Every successful refresh visits at most
+/// the admitted nodes and original edge occurrences.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct CriticalPathPolicy{
+    pub preparation:PlanBudget,
+    /// Refresh the estimated remaining path after this many successful
+    /// transactions. Zero disables learning and retains static costs.
+    pub refresh_every:usize,
+    /// Integer smoothing denominator. 1 uses the latest observation;
+    /// larger values retain more of the prior estimate.
+    pub smoothing:usize,
+}
+
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct CriticalPathStats{
+    pub frontier:FrontierStats,
+    pub prioritized_nodes:usize,
+    pub observed_nodes:usize,
+    pub refreshed:bool,
+    pub maximum_estimated_path:u128,
+}
+
+struct PathPriorities{
+    policy:CriticalPathPolicy,
+    weights:Vec<u128>,
+    tails:Vec<u128>,
+    maximum:u128,
+    observations:BTreeMap<usize,u128>,
+    updates:usize,
+}
+
+fn estimated_operator_work(slot:&Slot)->u128{
+    match &slot.op{
+        Op::Input|Op::Fixed=>1,
+        Op::Sum(c)=>1u128.saturating_add(3u128.saturating_mul(c.len() as u128)),
+        Op::Product(c)=>c.iter().fold(1u128,|cost,e|{
+            // Bit length and population count approximate the work of
+            // computing old and new powers, plus scalar bookkeeping.
+            let power=if e.multiplicity<=1{0}else{
+                (usize::BITS-1-e.multiplicity.leading_zeros()) as u128
+                    +(e.multiplicity.count_ones()-1) as u128
+            };
+            cost.saturating_add(4+2*power)
+        }),
+    }
+}
+
+fn observed_operator_work(edges:usize,arithmetic:usize)->u128{
+    1u128.saturating_add(edges as u128).saturating_add(arithmetic as u128)
+}
+
+fn remaining_paths(plan:&DeltaPlan,weights:&[u128],tails:&mut [u128]){
+    // Nonnegative max-plus recurrence: tail(v) = w(v) +
+    // max_{v -> p} tail(p). Reverse topological traversal is exact
+    // for the estimated weights (saturating only at u128::MAX).
+    for i in (0..plan.slots.len()).rev(){
+        let successor=plan.slots[i].parents.iter().map(|p|tails[p.slot]).max().unwrap_or(0);
+        tails[i]=weights[i].saturating_add(successor);
+    }
+}
+
+impl PathPriorities{
+    fn new(plan:&DeltaPlan,policy:CriticalPathPolicy)->Result<Self,Gf2Error>{
+        if policy.smoothing==0{return Err(Gf2Error::InvalidShape);}
+        if plan.node_count()>policy.preparation.nodes||plan.edge_count()>policy.preparation.edges{
+            return Err(Gf2Error::StateBudget);
+        }
+        let weights:Vec<_>=plan.slots.iter().map(estimated_operator_work).collect();
+        let mut tails=vec![0;weights.len()];
+        remaining_paths(plan,&weights,&mut tails);
+        let maximum=tails.iter().copied().max().unwrap_or(0);
+        Ok(Self{policy,weights,tails,maximum,observations:BTreeMap::new(),updates:0})
+    }
+
+    fn observe(&mut self,plan:&DeltaPlan,observed:Vec<(usize,u128)>)->bool{
+        if self.policy.refresh_every==0{return false;}
+        // One latest observation per slot, bounded by the fixed graph.
+        for (i,cost) in observed{self.observations.insert(i,cost);}
+        self.updates=self.updates.saturating_add(1);
+        if self.updates<self.policy.refresh_every{return false;}
+        self.updates=0;
+        if self.observations.is_empty(){return false;}
+        let d=self.policy.smoothing as u128;
+        for (i,new) in std::mem::take(&mut self.observations){
+            // Exact integer movement towards the observation, without
+            // multiplying a potentially large cost by the denominator.
+            let old=self.weights[i];
+            self.weights[i]=if new>=old{old+(new-old)/d}else{old-(old-new)/d};
+        }
+        remaining_paths(plan,&self.weights,&mut self.tails);
+        self.maximum=self.tails.iter().copied().max().unwrap_or(0);
+        true
+    }
+}
+
+type FrontierQueue=BTreeMap<(usize,std::cmp::Reverse<u128>,usize),Vec<Edge>>;
 
 /// A prepared level schedule owns its exact original DeltaPlan.
 /// No polynomial rewrite or approximate dependency analysis occurs.
@@ -736,6 +833,7 @@ pub struct FrontierDeltaPlan{
     plan:DeltaPlan,
     levels:Vec<usize>,
     level_count:usize,
+    priorities:Option<PathPriorities>,
 }
 
 fn frontier_merge(m:&mut Meter,s:UpdateStats)->Result<(),Gf2Error>{
@@ -776,7 +874,7 @@ impl DeltaPlan{
             level_count=level_count.max(level.checked_add(1).ok_or(Gf2Error::StateBudget)?);
             levels.push(level);
         }
-        Ok(FrontierDeltaPlan{plan:self,levels,level_count})
+        Ok(FrontierDeltaPlan{plan:self,levels,level_count,priorities:None})
     }
 }
 
@@ -785,6 +883,26 @@ impl FrontierDeltaPlan{
     pub fn into_inner(self)->DeltaPlan{self.plan}
     pub fn level_count(&self)->usize{self.level_count}
     pub fn value(&self,id:NodeId)->Option<u128>{self.plan.value(id)}
+
+    /// Prepare a weighted critical-path schedule without changing
+    /// any graph state. The preparation budget bounds each refresh;
+    /// the two dense cost arrays and observation map are O(nodes).
+    pub fn enable_critical_path(&mut self,policy:CriticalPathPolicy)->Result<(),Gf2Error>{
+        let priorities=PathPriorities::new(&self.plan,policy)?;
+        self.priorities=Some(priorities);
+        Ok(())
+    }
+    pub fn disable_critical_path(&mut self){self.priorities=None;}
+    pub fn estimated_remaining_path(&self,id:NodeId)->Option<u128>{
+        let i=*self.plan.index.get(&id)?;
+        Some(*self.priorities.as_ref()?.tails.get(i)?)
+    }
+    fn priority(&self,i:usize)->u128{
+        self.priorities.as_ref().map_or(0,|p|p.tails[i])
+    }
+    fn learning(&self)->bool{
+        self.priorities.as_ref().is_some_and(|p|p.policy.refresh_every!=0)
+    }
 
     fn notify(&self,i:usize,dirty:&mut FrontierQueue,pending:&mut usize,
         m:&mut Meter,stats:&mut FrontierStats,policy:FrontierPolicy)->Result<(),Gf2Error>
@@ -795,7 +913,7 @@ impl FrontierDeltaPlan{
         m.edges(parents.len())?;
         for p in parents{
             if self.levels[p.slot]<=self.levels[i]{return Err(Gf2Error::NonIntegral);}
-            dirty.entry((self.levels[p.slot],p.slot)).or_default()
+            dirty.entry((self.levels[p.slot],std::cmp::Reverse(self.priority(p.slot)),p.slot)).or_default()
                 .push(Edge{slot:i,multiplicity:p.multiplicity});
         }
         *pending=n;
@@ -854,7 +972,9 @@ impl FrontierDeltaPlan{
                 return None;
             }
             bounds.push(UpdateBudget{nodes:1,edges:local_edges,arithmetic:work});
-            jobs.push(Job{states:1,scratch_words:scratch,estimated_cost:work as u128});
+            jobs.push(Job{states:1,scratch_words:scratch,estimated_cost:if self.priorities.is_some(){
+                self.priority(*i)
+            }else{work as u128}});
         }
         if (arithmetic as u128)<policy.minimum_estimated_work{return None;}
         Some((jobs,bounds))
@@ -871,10 +991,25 @@ impl FrontierDeltaPlan{
     pub fn apply(&mut self,edits:&[(NodeId,u128)],budget:UpdateBudget,
         policy:FrontierPolicy)->Result<FrontierStats,Gf2Error>
     {
+        self.apply_with_path_stats(edits,budget,policy).map(|s|s.frontier)
+    }
+
+    /// Critical-path priorities affect only order WITHIN a ready
+    /// topological level and scheduler admission order within a wave.
+    /// No barrier is removed. Learning is published only after the
+    /// mathematical transaction commits; errors leave priorities and
+    /// observations untouched. Estimates are heuristic operation
+    /// counts, not a proof of minimum parallel makespan.
+    pub fn apply_with_path_stats(&mut self,edits:&[(NodeId,u128)],budget:UpdateBudget,
+        policy:FrontierPolicy)->Result<CriticalPathStats,Gf2Error>
+    {
         if policy.max_frontier_jobs==0{return Err(Gf2Error::InvalidShape);}
         if edits.len()>budget.nodes{return Err(Gf2Error::StateBudget);}
         let mut m=Meter{budget,stats:UpdateStats::default()};
         let mut stats=FrontierStats::default();
+        let mut observed=Vec::new();
+        let learning=self.learning();
+        let prioritized=self.priorities.is_some();
         let mut journal=BTreeMap::<usize,State>::new();
         let mut dirty=FrontierQueue::new();
         let mut pending=0usize;
@@ -891,12 +1026,12 @@ impl FrontierDeltaPlan{
             m.stats.changed_nodes+=1;
             self.notify(i,&mut dirty,&mut pending,&mut m,&mut stats,policy)?;
         }
-        while let Some((&(level,_),_))=dirty.first_key_value(){
+        while let Some((&(level,_,_),_))=dirty.first_key_value(){
             let mut ready=Vec::new();
             while ready.len()<policy.max_frontier_jobs
-                &&dirty.first_key_value().is_some_and(|(&(l,_),_)|l==level)
+                &&dirty.first_key_value().is_some_and(|(&(l,_,_),_)|l==level)
             {
-                let ((_,i),changes)=dirty.pop_first().ok_or(Gf2Error::NonIntegral)?;
+                let ((_,_,i),changes)=dirty.pop_first().ok_or(Gf2Error::NonIntegral)?;
                 pending=pending.checked_sub(changes.len()).ok_or(Gf2Error::NonIntegral)?;
                 ready.push((i,changes));
             }
@@ -918,13 +1053,17 @@ impl FrontierDeltaPlan{
                 stats.peak_workers=stats.peak_workers.max(scheduled.workers);
                 stats.peak_scratch_words=stats.peak_scratch_words.max(scheduled.peak_scratch_words);
                 for ((i,_),(state,work)) in ready.into_iter().zip(results){
+                    if learning{observed.push((i,observed_operator_work(work.edges,work.arithmetic)));}
                     frontier_merge(&mut m,work)?;
                     self.publish_local(i,state,&mut journal,&mut dirty,&mut pending,&mut m,&mut stats,policy)?;
                 }
             }else{
                 stats.serial_rounds+=1;
                 for (i,changes) in ready{
+                    let before=m.stats;
                     let state=self.plan.dirty_state(i,&changes,&journal,&mut m)?;
+                    if learning{observed.push((i,observed_operator_work(
+                        m.stats.edges-before.edges,m.stats.arithmetic-before.arithmetic)));}
                     self.publish_local(i,state,&mut journal,&mut dirty,&mut pending,&mut m,&mut stats,policy)?;
                 }
             }
@@ -932,7 +1071,12 @@ impl FrontierDeltaPlan{
         if pending!=0{return Err(Gf2Error::NonIntegral);}
         for (i,state) in journal{self.plan.slots[i].state=state;}
         stats.update=m.stats;
-        Ok(stats)
+        let observed_nodes=observed.len();
+        let prioritized_nodes=if prioritized{m.stats.visited_nodes-edits.len()}else{0};
+        let refreshed=self.priorities.as_mut().is_some_and(|p|p.observe(&self.plan,observed));
+        let maximum_estimated_path=self.priorities.as_ref().map_or(0,|p|p.maximum);
+        Ok(CriticalPathStats{frontier:stats,prioritized_nodes,observed_nodes,
+            refreshed,maximum_estimated_path})
     }
 
     fn publish_local(&self,i:usize,state:State,journal:&mut BTreeMap<usize,State>,
@@ -1508,5 +1652,114 @@ mod tests{
         assert_eq!(stats.parallel_nodes,2);
         assert_eq!(stats.parallel_rounds,1);assert_eq!(stats.serial_rounds,2);
         assert_eq!(p.value(NodeId(5)),Some(208));
+    }
+
+    fn critical_policy()->CriticalPathPolicy{
+        CriticalPathPolicy{preparation:plan(),refresh_every:1,smoothing:1}
+    }
+
+    #[test]
+    fn weighted_remaining_paths_rank_longer_successor_chains(){
+        let spec=vec![
+            (Op::Input,2),
+            (Op::Sum(vec![edge(0,2)]),0),
+            (Op::Sum(vec![edge(0,3)]),0),
+            (Op::Product(vec![edge(2,2)]),0),
+            (Op::Sum(vec![edge(1,1),edge(3,1)]),0),
+        ];
+        let mut p=explicit_graph(spec,vec![4]).into_frontier(plan()).unwrap();
+        p.enable_critical_path(critical_policy()).unwrap();
+        let a=p.estimated_remaining_path(NodeId(1)).unwrap();
+        let b=p.estimated_remaining_path(NodeId(2)).unwrap();
+        assert!(b>a);
+        let mut dirty=FrontierQueue::new();
+        let mut m=Meter{budget:update(),stats:UpdateStats::default()};
+        let mut pending=0;let mut stats=FrontierStats::default();
+        p.notify(0,&mut dirty,&mut pending,&mut m,&mut stats,frontier_policy()).unwrap();
+        assert_eq!(dirty.pop_first().unwrap().0.2,2);
+        let result=p.apply_with_path_stats(&[(NodeId(0),4)],update(),frontier_policy()).unwrap();
+        assert!(result.refreshed);assert_eq!(result.prioritized_nodes,4);
+        assert_eq!(result.observed_nodes,4);assert_eq!(p.value(NodeId(4)),Some(152));
+    }
+
+    #[test]
+    fn learned_costs_update_on_success_only_and_preserve_exact_states(){
+        let spec=vec![
+            (Op::Input,2),(Op::Input,3),
+            (Op::Product(vec![edge(0,2)]),0),
+            (Op::Sum(vec![edge(1,2)]),0),
+            (Op::Sum(vec![edge(2,1),edge(3,1)]),0),
+        ];
+        let mut serial=explicit_graph(spec.clone(),vec![4]);
+        let mut p=explicit_graph(spec,vec![4]).into_frontier(plan()).unwrap();
+        p.enable_critical_path(CriticalPathPolicy{refresh_every:2,..critical_policy()}).unwrap();
+        let initial=p.priorities.as_ref().unwrap().tails.clone();
+        let edits=[(NodeId(0),4),(NodeId(1),5)];
+        let r=p.apply_with_path_stats(&edits,update(),frontier_policy()).unwrap();
+        serial.apply(&edits,update()).unwrap();
+        assert!(!r.refreshed);
+        let previous=p.priorities.as_ref().unwrap().observations.clone();
+        assert_eq!(p.apply_with_path_stats(&[(NodeId(0),u128::MAX)],update(),frontier_policy()),
+            Err(Gf2Error::Overflow));
+        assert_eq!(p.priorities.as_ref().unwrap().observations,previous);
+        assert_eq!(p.priorities.as_ref().unwrap().tails,initial);
+        let edits=[(NodeId(0),5),(NodeId(1),6)];
+        let r=p.apply_with_path_stats(&edits,update(),frontier_policy()).unwrap();
+        serial.apply(&edits,update()).unwrap();
+        assert!(r.refreshed);
+        assert!(p.priorities.as_ref().unwrap().observations.is_empty());
+        for (a,b) in p.plan().slots.iter().zip(&serial.slots){assert_eq!(a.state,b.state);}
+    }
+
+    #[test]
+    fn priority_learning_can_be_disabled_and_preparation_is_bounded(){
+        let mut p=explicit_graph(vec![(Op::Input,2),
+            (Op::Sum(vec![edge(0,2)]),0)],vec![1]).into_frontier(plan()).unwrap();
+        assert_eq!(p.enable_critical_path(CriticalPathPolicy{
+            preparation:PlanBudget{nodes:1,edges:10},..critical_policy()}),Err(Gf2Error::StateBudget));
+        assert_eq!(p.enable_critical_path(CriticalPathPolicy{
+            smoothing:0,..critical_policy()}),Err(Gf2Error::InvalidShape));
+        p.enable_critical_path(CriticalPathPolicy{refresh_every:0,..critical_policy()}).unwrap();
+        let before=p.estimated_remaining_path(NodeId(0));
+        let r=p.apply_with_path_stats(&[(NodeId(0),7)],update(),frontier_policy()).unwrap();
+        assert!(!r.refreshed);assert_eq!(r.observed_nodes,0);
+        assert_eq!(p.estimated_remaining_path(NodeId(0)),before);
+        p.disable_critical_path();
+        assert_eq!(p.estimated_remaining_path(NodeId(0)),None);
+        let r=p.apply_with_path_stats(&[(NodeId(0),8)],update(),frontier_policy()).unwrap();
+        assert_eq!(r.prioritized_nodes,0);assert_eq!(p.value(NodeId(1)),Some(16));
+    }
+
+    #[test]
+    fn prioritized_chunking_preserves_same_level_join_dependencies(){
+        let spec=vec![(Op::Input,2),
+            (Op::Sum(vec![edge(0,2)]),0),(Op::Sum(vec![edge(0,3)]),0),
+            (Op::Sum(vec![edge(0,4)]),0),
+            (Op::Product(vec![edge(3,2)]),0),
+            (Op::Sum(vec![edge(1,1),edge(2,1),edge(4,1)]),0)];
+        let mut serial=explicit_graph(spec.clone(),vec![5]);
+        let mut p=explicit_graph(spec,vec![5]).into_frontier(plan()).unwrap();
+        p.enable_critical_path(critical_policy()).unwrap();
+        let policy=FrontierPolicy{max_frontier_jobs:2,..frontier_policy()};
+        for i in 0..32u128{
+            let edits=[(NodeId(0),i%9)];
+            p.apply(&edits,update(),policy).unwrap();
+            serial.apply(&edits,update()).unwrap();
+            assert_eq!(p.value(NodeId(5)),serial.value(NodeId(5)));
+            for (a,b) in p.plan().slots.iter().zip(&serial.slots){assert_eq!(a.state,b.state);}
+        }
+    }
+
+    #[test]
+    fn integer_smoothing_moves_costs_toward_observed_work(){
+        let p=explicit_graph(vec![(Op::Input,2),
+            (Op::Product(vec![edge(0,4)]),0)],vec![1]);
+        let mut priorities=PathPriorities::new(&p,CriticalPathPolicy{
+            smoothing:2,..critical_policy()}).unwrap();
+        let old=priorities.weights[1];
+        assert!(priorities.observe(&p,vec![(1,old+10)]));
+        assert_eq!(priorities.weights[1],old+5);
+        assert!(priorities.observe(&p,vec![(1,old-1)]));
+        assert_eq!(priorities.weights[1],old+2);
     }
 }
