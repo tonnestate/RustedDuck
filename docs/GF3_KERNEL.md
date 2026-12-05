@@ -109,6 +109,32 @@ multiplicities of witnesses or implement a general SQL predicate optimizer.
   projection and decomposition within conditioned children. The planner
   is enabled for components with at least 16 free variables; optional
   forest/probe work is bounded relative to remaining work.
+* Reuse structurally identical affine subproblems through a bounded exact
+  permutation normal form. Represent a system by its rank, normalized
+  ternary target, and sorted multiset of free columns in densely numbered
+  pivot coordinates. Partition rows by their invariant target and counts
+  of coefficients one and two. Enumerate permutations within these
+  signature classes and retain the lexicographically least full key.
+  Exact twin rows (identical coefficients and target) are interchangeable,
+  so enumerate the multiset of twin classes rather than individual
+  twins. Each twin retains a distinct original pivot index for lifting.
+  This is complete for row and free-column permutations when the
+  configured enumeration fits. The signature itself is not a cache key:
+  matrices with the same degrees but different incidences stay distinct.
+  No equivalence under arbitrary basis changes is claimed.
+* A scoped canonical cache is shared across the original residual
+  components and, separately, across children of each separator
+  invocation. It admits exact negative outcomes and complete Boolean
+  witnesses in canonical index order. On a hit, the receiving inverse
+  permutation maps every pivot and free-variable value back to its
+  original index; a positive hit is checked against the receiving
+  equation before reuse. No resource error is memoized. Normalization
+  is optional, capped at 720 distinct row orders and a charged work
+  allowance of min(200,000, remaining_work/8) per attempt. When the cap
+  is exceeded, solve the original system without reuse. Cache limits
+  are min(max_states,128) entries and 128 KiB charged logical bytes per
+  scope (not exact allocator usage). max_states=0 disables this cache.
+  There is no persisted or global cross-query cache.
 * For each reduced affine component, compare the remaining free assignment bound 2^d
   with the reachable-state upper bound 3^r. When the conservative
   enumeration work bound fits the remaining work budget and the free
@@ -143,6 +169,23 @@ search when its enumeration bound fits; it forbids the table fallback. These are
 bounds, not precise allocator or runtime measurements.
 
 ## Structural consequences and validation scope
+
+Sixteen disjoint affine blocks with the same two-coordinate restriction
+and one free column have the same normal form despite distinct original
+coordinate and variable indices. The prepared regression expects one
+actual affine solve and 15 verified witness replays. A 32-row twin
+fixture has only one distinct row order instead of 32!; the normal
+matrix retains all 32 rows. Further fixtures exercise all 36 row and
+column permutations of a three-coordinate cycle, distinct matrices
+with identical degree signatures, negative-result reuse, and bounded
+fallback on a symmetric eight-coordinate cycle. These are source-level
+regression expectations, not measured execution.
+
+ReachStats includes normal_cache_hits, normal_cache_misses,
+normal_cache_entries, normal_skipped, and normal_twin_rows. Twin-row
+statistics count avoided individual permutations' interchangeable rows,
+not discarded equations or a measured speedup.
+
 
 A two-bridge affine fixture with 62 free variables has 20 independent
 triples after both separator variables are removed. Removing either
