@@ -325,6 +325,24 @@ fn run_dot(database: &MvccDatabase, db: &mut rustedduck::database::SqlConnection
             }
             target.flush()?;
         }
+        [".schema" | ".dump", rest @ ..] => {
+            let include_data = args[0] == ".dump";
+            let mut patterns = Vec::new();
+            for &arg in rest {
+                match arg {
+                    "--no-indent" | "--no-format" if !include_data => {},
+                    v if v.starts_with('-') => return Err(invalid_cli(format!("unsupported export option {v}"))),
+                    _ => patterns.push(arg),
+                }
+            }
+            let mut once = state.once.take();
+            let target: &mut dyn Write = if let Some(file) = once.as_mut() { file }
+                else if let Some(file) = state.redirected.as_mut() { file } else { out };
+            db.export_sql(include_data, |name| patterns.is_empty() || patterns.iter().any(|p| shell_like(name,p)),
+                |statement| { writeln!(target, "{statement}")?; Ok(()) })
+                .map_err(|e| io::Error::other(format!("{e:?}")))?;
+            target.flush()?;
+        }
         [".schemas"] => {
             for schema in db.catalog_schemas().map_err(|e| io::Error::other(format!("{e:?}")))? {
                 writeln!(out, "{schema}")?;
@@ -335,7 +353,7 @@ fn run_dot(database: &MvccDatabase, db: &mut rustedduck::database::SqlConnection
             writeln!(target, "{}", rest.join(" "))?;
             target.flush()?;
         }
-        [".help"] => writeln!(out, ".mode csv|tabs|list|json|jsonlines|trash\n.headers on|off\n.bail on|off\n.separator TEXT\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schemas\n.checkpoint\n.compact\n.quit")?,
+        [".help"] => writeln!(out, ".mode csv|tabs|list|json|jsonlines|trash\n.headers on|off\n.bail on|off\n.separator TEXT\n.nullvalue TEXT\n.read FILE\n.print TEXT\n.echo on|off\n.timer on|off\n.output FILE|stdout\n.once FILE\n.show\n.tables [LIKE]\n.indexes [LIKE]\n.schema [LIKE]\n.dump [LIKE...]\n.schemas\n.checkpoint\n.compact\n.quit")?,
         [".checkpoint" | ".compact"] => {
             let result = if args[0] == ".compact" { database.compact() } else { database.checkpoint() };
             result.map_err(|e| io::Error::other(format!("{e:?}")))?;
@@ -573,6 +591,26 @@ fn shell_cell(value: Value, null: &str) -> String {
 #[cfg(test)]
 mod sql_cli_tests {
     use super::*;
+    #[test]
+    fn logical_dump_roundtrip_preserves_rows_constraints_and_defaults() {
+        let source = MvccDatabase::default();
+        let mut connection = source.connect();
+        connection.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, label VARCHAR DEFAULT 'a''b', n INTEGER CHECK(n>=0)); INSERT INTO t(id,n) VALUES (1,7),(2,8); CREATE INDEX ix ON t(n)").unwrap();
+        let mut sql=String::new();
+        connection.export_sql(true, |_|true, |statement| {
+            sql.push_str(statement);sql.push('\n');Ok(())
+        }).unwrap();
+        let target = MvccDatabase::default();
+        let mut restored = target.connect();
+        restored.execute(&sql).unwrap();
+        assert_eq!(connection.execute("SELECT * FROM t ORDER BY id").unwrap(),restored.execute("SELECT * FROM t ORDER BY id").unwrap());
+        assert!(restored.execute("INSERT INTO t(id,n) VALUES (3,-1)").is_err());
+        assert!(restored.execute("INSERT INTO t(id,n) VALUES (1,9)").is_err());
+        assert!(restored.catalog_objects().unwrap().iter().any(|(_,n,k)| n=="ix"&&k=="index"));
+        restored.execute("INSERT INTO t(id,n) VALUES (3,1)").unwrap();
+        assert_eq!(restored.execute("SELECT label FROM t WHERE id=3").unwrap(),
+            ResultSet::Rows{columns:vec!["label".into()],rows:vec![vec![Value::Text("a'b".into())]]});
+    }
     #[test]
     fn catalog_commands_observe_transaction_and_like_pattern() {
         let database = MvccDatabase::default();
