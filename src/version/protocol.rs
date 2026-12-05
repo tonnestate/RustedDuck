@@ -2367,3 +2367,30 @@ mod typed_sql_json_tests{
         assert!(write_knowledge_sql_value(&mut w,&Value::Blob(Arc::from([1u8,2,3]))).is_err());
     }
 }
+
+
+#[cfg(all(test,unix))]
+mod observation_block_codec_tests{
+    use super::*;
+    use crate::database::{ResultSet,Value};
+    use crate::database::storage::PairedBlockPins;
+    #[test]
+    fn block_observation_rejects_tampered_root_and_reads_legacy_scope(){
+        let snapshot=[1u8;32];
+        let result=ResultSet::Rows{columns:vec!["x".into()],rows:vec![vec![Value::Integer(7)]]};
+        let selected=BTreeSet::from(["x".to_owned()]);
+        let pins=PairedBlockPins{schema:[2;32],blocks:vec![[3;32],[4;32]]};
+        let tables=BTreeMap::from([("t".to_owned(),pins.root())]);
+        let sql="SELECT x FROM t ORDER BY x";
+        let bytes=encode_sql_observation(sql,&snapshot,Some(&tables),Some(&selected),Some(&pins),&result,8192).unwrap();
+        let decoded=decode_sql_observation(&bytes).unwrap();
+        assert_eq!(decoded,(snapshot,sql.to_owned(),Some(tables.clone()),Some(selected.clone()),Some(pins)));
+        let broken=String::from_utf8(bytes).unwrap().replace(&"03".repeat(32),&"05".repeat(32));
+        assert!(decode_sql_observation(broken.as_bytes()).is_err());
+        let legacy=encode_sql_observation(sql,&snapshot,Some(&tables),Some(&selected),None,&result,8192).unwrap();
+        let decoded=decode_sql_observation(&legacy).unwrap();
+        assert_eq!(decoded.4,None);
+        assert_eq!(encode_sql_observation(sql,&decoded.0,decoded.2.as_ref(),decoded.3.as_ref(),
+            decoded.4.as_ref(),&result,8192).unwrap(),legacy);
+    }
+}
