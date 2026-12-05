@@ -2537,6 +2537,12 @@ pub struct SymbolicQuadraticStats{
     pub separator_local_evaluations:usize,
     pub separator_local_reuses:usize,
     pub separator_work:usize,
+    /// Opt-in, scoped parallel execution telemetry.
+    pub parallel_batches:usize,
+    pub parallel_jobs:usize,
+    pub parallel_workers:usize,
+    pub parallel_reserved_states:usize,
+    pub parallel_peak_scratch_words:usize,
     pub monomial_pin_rows:usize,
     pub unsupported_factors:usize,
     pub affine_eliminations:usize,
@@ -3206,7 +3212,7 @@ fn quadratic_zero(mut stats:SymbolicQuadraticStats,m:&TransferMeter)->SymbolicQu
 pub fn contract_symbolic_quadratic_transfer(width:usize,blocks:&[DynamicWeight<'_>],
     budget:PairwiseTransferBudget)->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
 {
-    contract_symbolic_phase_impl(width,blocks,budget,false)
+    contract_symbolic_phase_impl(width,blocks,budget,false,SymbolicPhasePolicy::default())
 }
 
 /// Exact cubic support reduction, with bounded residual branching.
@@ -3217,11 +3223,46 @@ pub fn contract_symbolic_quadratic_transfer(width:usize,blocks:&[DynamicWeight<'
 pub fn contract_symbolic_cubic_transfer(width:usize,blocks:&[DynamicWeight<'_>],
     budget:PairwiseTransferBudget)->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
 {
-    contract_symbolic_phase_impl(width,blocks,budget,true)
+    contract_symbolic_phase_impl(width,blocks,budget,true,SymbolicPhasePolicy::default())
+}
+
+/// Search and scheduling policy. The separator width is an upper
+/// bound; the planner prefers narrower admitted cuts and checks the
+/// remaining state allowance before enlarging it. Parallel work is
+/// opt-in and limited to one independent batch per contraction.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct SymbolicPhasePolicy{
+    pub max_separator_width:usize,
+    pub parallel:Option<ParallelBudget>,
+    pub minimum_parallel_groups:usize,
+    pub minimum_parallel_rank:usize,
+}
+impl Default for SymbolicPhasePolicy{
+    fn default()->Self{
+        Self{max_separator_width:6,parallel:None,
+            minimum_parallel_groups:4,minimum_parallel_rank:24}
+    }
+}
+
+/// Configurable exact symbolic phase contraction. Worker scratch
+/// reservations bound the scheduled input/response payload, not the
+/// full heap or thread-stack usage of the recursive phase solver.
+/// Worker work and state quotas are disjoint. A job that exhausts
+/// its quota returns a budget error, never a partial exact count.
+/// The existing serial entrypoints remain available unchanged.
+pub fn contract_symbolic_phase_planned(width:usize,blocks:&[DynamicWeight<'_>],
+    budget:PairwiseTransferBudget,cubic:bool,policy:SymbolicPhasePolicy)
+    ->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
+{
+    if policy.max_separator_width>PHASE_SEPARATOR_WIDTH{
+        return Err(Gf2Error::InvalidShape);
+    }
+    contract_symbolic_phase_impl(width,blocks,budget,cubic,policy)
 }
 
 fn contract_symbolic_phase_impl(width:usize,blocks:&[DynamicWeight<'_>],
-    budget:PairwiseTransferBudget,cubic:bool)->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
+    budget:PairwiseTransferBudget,cubic:bool,policy:SymbolicPhasePolicy)
+    ->Result<Option<SymbolicQuadraticContraction>,Gf2Error>
 {
     let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),
         reduction:None,symmetry:None,global:None};
@@ -3250,7 +3291,7 @@ fn contract_symbolic_phase_impl(width:usize,blocks:&[DynamicWeight<'_>],
     let mut active=phase_coordinates(&rows,&mut m)?;
     stats.residual_coordinates=active.len();
     if active.len()>free{return Err(Gf2Error::NonIntegral);}
-    let mut memo=PhaseResidualMemo::default();
+    let mut memo=PhaseResidualMemo{policy,..Default::default()};
     let Some(count)=count_sparse_residual(rows,&mut active,free,&mut stats,&mut m,cubic,0,&mut memo)?
         else{return Ok(None);};
     let value=scalar.mul(count).value()?;
@@ -3319,6 +3360,8 @@ struct PhaseResidualKey{
 struct PhaseResidualMemo{
     values:BTreeMap<PhaseResidualKey,TransferNatural>,
     terms:usize,
+    policy:SymbolicPhasePolicy,
+    parallel_used:bool,
 }
 
 /// Canonical under order-preserving renumbering of active coordinates
@@ -3379,6 +3422,153 @@ impl PhaseResidualMemo{
     }
 }
 
+
+#[derive(Clone,Copy)]
+struct PhaseJobShape{
+    rank:usize,
+    terms:usize,
+    responses:usize,
+}
+
+struct PhaseJobResult<T>{
+    value:Option<T>,
+    work:usize,
+    stats:SymbolicQuadraticStats,
+}
+
+/// A statically partitioned batch of exact jobs. State and work
+/// quotas sum to at most the caller's remaining allowances. Scratch
+/// reservations account for cloned polynomial terms and response
+/// slots, not internal recursive allocations or allocator overhead.
+/// Each worker has its own memo and a serial policy, so there is
+/// never nested worker creation or an unsynchronized cache.
+fn execute_phase_batch<T:Send,F:Fn(usize,PairwiseTransferBudget,SymbolicPhasePolicy)
+    ->Result<PhaseJobResult<T>,Gf2Error>+Sync>(
+    shapes:&[PhaseJobShape],stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter,
+    memo:&mut PhaseResidualMemo,run:F
+)->Result<Option<Vec<Option<T>>>,Gf2Error>
+{
+    let Some(policy)=memo.policy.parallel else{return Ok(None);};
+    if memo.parallel_used||policy.workers<2
+        ||shapes.len()<memo.policy.minimum_parallel_groups.max(2){
+        return Ok(None);
+    }
+    let rank=shapes.iter().try_fold(0usize,|n,s|n.checked_add(s.rank)
+        .ok_or(Gf2Error::StateBudget))?;
+    if rank<memo.policy.minimum_parallel_rank{return Ok(None);}
+    let n=shapes.len();
+    let remaining_states=m.budget.interface_states.checked_sub(stats.branch_states)
+        .and_then(|n|n.checked_sub(stats.gauss_sums)).ok_or(Gf2Error::StateBudget)?;
+    let states=remaining_states.min(policy.states);
+    let remaining_work=m.budget.work.saturating_sub(m.stats.work);
+    // Reserve aggregation and bookkeeping headroom for the caller.
+    let work=remaining_work-remaining_work/4;
+    if work/n<64{return Ok(None);}
+    let mut jobs=Vec::with_capacity(n);
+    let mut budgets=Vec::with_capacity(n);
+    for (i,shape) in shapes.iter().enumerate(){
+        m.work(1)?;
+        let scratch=shape.terms.checked_mul(8)
+            .and_then(|v|shape.rank.checked_mul(2).and_then(|r|v.checked_add(r)))
+            .and_then(|v|shape.responses.checked_mul(4).and_then(|r|v.checked_add(r)))
+            .ok_or(Gf2Error::StateBudget)?;
+        if scratch>policy.scratch_words{return Ok(None);}
+        let state_quota=states/n+usize::from(i<states%n);
+        let work_quota=work/n+usize::from(i<work%n);
+        jobs.push(Job{states:state_quota,scratch_words:scratch,
+            estimated_cost:(shape.terms as u128).saturating_mul(shape.responses as u128)
+                .saturating_mul((shape.rank as u128)+1)});
+        budgets.push(PairwiseTransferBudget{work:work_quota,
+            interface_states:state_quota,..m.budget});
+    }
+    // Building the batch itself consumes work; do not launch if
+    // that would eat into the workers' reserved aggregate quotas.
+    if work>m.budget.work.saturating_sub(m.stats.work){return Ok(None);}
+    memo.parallel_used=true;
+    let local_policy=SymbolicPhasePolicy{parallel:None,..memo.policy};
+    let (results,scheduling)=parallel::execute(&jobs,ParallelBudget{
+        states, ..policy
+    },|i|run(i,budgets[i],local_policy))?;
+    stats.parallel_batches=stats.parallel_batches.checked_add(1).ok_or(Gf2Error::StateBudget)?;
+    stats.parallel_jobs=stats.parallel_jobs.checked_add(scheduling.jobs).ok_or(Gf2Error::StateBudget)?;
+    stats.parallel_workers=stats.parallel_workers.max(scheduling.workers);
+    stats.parallel_reserved_states=stats.parallel_reserved_states.checked_add(scheduling.states)
+        .ok_or(Gf2Error::StateBudget)?;
+    stats.parallel_peak_scratch_words=stats.parallel_peak_scratch_words.max(scheduling.peak_scratch_words);
+    let mut out=Vec::with_capacity(n);
+    for (i,result) in results.into_iter().enumerate(){
+        let actual=result.stats.branch_states.checked_add(result.stats.gauss_sums)
+            .ok_or(Gf2Error::StateBudget)?;
+        if result.work>budgets[i].work||actual>budgets[i].interface_states{
+            return Err(Gf2Error::NonIntegral);
+        }
+        m.work(result.work)?;
+        merge_phase_parallel_stats(stats,&result.stats)?;
+        out.push(result.value);
+    }
+    if stats.branch_states.checked_add(stats.gauss_sums).ok_or(Gf2Error::StateBudget)?
+        >m.budget.interface_states{return Err(Gf2Error::NonIntegral);}
+    Ok(Some(out))
+}
+
+fn merge_phase_parallel_stats(stats:&mut SymbolicQuadraticStats,local:&SymbolicQuadraticStats)
+    ->Result<(),Gf2Error>
+{
+    merge_phase_branch_stats(stats,local)?;
+    // Worker stats already report their own nested branch counters;
+    // those must not be interpreted as root eliminated dimensions.
+    stats.branch_nonlinear_eliminations=stats.branch_nonlinear_eliminations
+        .checked_add(local.branch_nonlinear_eliminations).ok_or(Gf2Error::StateBudget)?;
+    macro_rules! add{($($field:ident),* $(,)?)=>{$(
+        stats.$field=stats.$field.checked_add(local.$field).ok_or(Gf2Error::StateBudget)?;
+    )*};}
+    add!(gauss_sums,branch_states,feedback_branches,component_splits,
+        component_evaluations,component_memo_hits,separator_trials,
+        separator_splits,separator_states,separator_local_evaluations,
+        separator_local_reuses,separator_work);
+    stats.maximum_component_rank=stats.maximum_component_rank.max(local.maximum_component_rank);
+    stats.maximum_separator_rank=stats.maximum_separator_rank.max(local.maximum_separator_rank);
+    // Memo entries/terms are live in the parent's cache only.
+    // Worker cache payloads disappear when their scoped jobs finish.
+    Ok(())
+}
+
+fn phase_job_terms(rows:&[SparsePhase],m:&mut TransferMeter)->Result<usize,Gf2Error>{
+    let mut terms=0usize;
+    for row in rows{
+        m.work(1)?;
+        terms=terms.checked_add(row.len().max(1)).ok_or(Gf2Error::StateBudget)?;
+    }
+    Ok(terms)
+}
+
+fn try_parallel_phase_components(parts:&[(Vec<SparsePhase>,BTreeSet<usize>)],
+    stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter,cubic:bool,depth:usize,
+    memo:&mut PhaseResidualMemo)->Result<Option<Vec<Option<TransferNatural>>>,Gf2Error>
+{
+    if memo.policy.parallel.is_none()||memo.parallel_used{return Ok(None);}
+    // Preserve the established shared memo for small/repeated jobs.
+    // Parallel independent jobs are intended for nontrivial cores.
+    if parts.iter().all(|(_,used)|used.len()<12){return Ok(None);}
+    let mut shapes=Vec::with_capacity(parts.len());
+    for (rows,used) in parts{
+        shapes.push(PhaseJobShape{rank:used.len(),terms:phase_job_terms(rows,m)?,responses:1});
+    }
+    execute_phase_batch(&shapes,stats,m,memo,|i,budget,policy|{
+        let (rows,used)=&parts[i];
+        let mut local_meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let terms=phase_job_terms(rows,&mut local_meter)?;
+        local_meter.work(terms.checked_add(used.len()).ok_or(Gf2Error::StateBudget)?)?;
+        let mut local_stats=SymbolicQuadraticStats::default();
+        let mut local_memo=PhaseResidualMemo{policy,..Default::default()};
+        let mut active=used.clone();
+        let value=count_sparse_residual(rows.clone(),&mut active,used.len(),
+            &mut local_stats,&mut local_meter,cubic,depth,&mut local_memo)?;
+        Ok(PhaseJobResult{value,work:local_meter.stats.work,stats:local_stats})
+    })
+}
+
 /// Separate free directions from the actual active residual before
 /// component discovery or memo lookup. The multiplicity of unused
 /// coordinates is applied once at this level, never in the cached
@@ -3425,6 +3615,18 @@ fn count_sparse_residual(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:us
         // certificates, and keep deterministic order for ties.
         m.work(parts.len())?;
         parts.sort_by_key(|(_,active)|active.len());
+        if let Some(values)=try_parallel_phase_components(&parts,stats,m,cubic,depth,memo)?{
+            // A proven zero closes even if a different component
+            // structurally declined. Otherwise all counts are needed.
+            if values.iter().any(|v|*v==Some(TransferNatural::ZERO)){
+                return Ok(Some(TransferNatural::ZERO));
+            }
+            for value in values{
+                let Some(value)=value else{return Ok(None);};
+                product=product.mul(value);
+            }
+            return Ok(Some(product));
+        }
         for (rows,mut active) in parts{
             let local_rank=active.len();
             let Some(value)=count_sparse_residual(rows,&mut active,local_rank,
@@ -3474,7 +3676,7 @@ struct PhaseSeparatorPlan{
 
 const PHASE_SEPARATOR_CANDIDATES:usize=12;
 const PHASE_SEPARATOR_TRIALS:usize=64;
-const PHASE_SEPARATOR_WIDTH:usize=3;
+const PHASE_SEPARATOR_WIDTH:usize=6;
 
 /// Prepare exact incidence sets once per search, with all variables
 /// in each equation joined even when they occur in separate terms.
@@ -3568,7 +3770,7 @@ fn certify_phase_separator(scopes:&[Vec<usize>],rank:usize,mut coordinates:Vec<u
     Ok(Some(PhaseSeparatorPlan{coordinates,groups,maximum_rank}))
 }
 
-/// Search width one, then two, then three, within a shared capped
+/// Search increasing widths, within a shared capped
 /// candidate allowance. The highest incidence coordinates are tried
 /// first. A successful smaller separator is preferred to a larger
 /// one. For a fixed width, retain the smallest largest component.
@@ -3612,11 +3814,18 @@ fn try_phase_separator(rows:&[SparsePhase],rank:usize,depth:usize,
     stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter)
     ->Result<Option<PhaseSeparatorPlan>,Gf2Error>
 {
+    try_phase_separator_with_width(rows,rank,depth,stats,m,PHASE_SEPARATOR_WIDTH)
+}
+
+fn try_phase_separator_with_width(rows:&[SparsePhase],rank:usize,depth:usize,
+    stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter,width_limit:usize)
+    ->Result<Option<PhaseSeparatorPlan>,Gf2Error>
+{
     // Do not perturb the cheap existing route on very small cores.
     if rows.len()<4||rank<12||depth>=64{return Ok(None);}
     let remaining=m.budget.interface_states.checked_sub(stats.branch_states)
         .and_then(|n|n.checked_sub(stats.gauss_sums)).ok_or(Gf2Error::StateBudget)?;
-    let mut max_width=PHASE_SEPARATOR_WIDTH.min(64-depth);
+    let mut max_width=width_limit.min(PHASE_SEPARATOR_WIDTH).min(64-depth).min(rank-1);
     while max_width>0&&(1usize<<max_width)>remaining{max_width-=1;}
     if max_width==0{return Ok(None);}
     let allowance=(m.budget.work.saturating_sub(m.stats.work)/8).min(65_536);
@@ -3666,13 +3875,119 @@ fn merge_phase_branch_stats(stats:&mut SymbolicQuadraticStats,local:&SymbolicQua
     Ok(())
 }
 
+/// Compress a global boundary assignment to the actual ports of a
+/// group, preserving their ascending separator-bit order.
+fn phase_project_boundary(assignment:usize,mut mask:usize)->usize{
+    let mut out=0usize;
+    let mut bit=0usize;
+    while mask!=0{
+        let p=mask.trailing_zeros() as usize;
+        out|=((assignment>>p)&1)<<bit;
+        bit+=1;
+        mask&=mask-1;
+    }
+    out
+}
+
+fn phase_expand_boundary(index:usize,mut mask:usize)->usize{
+    let mut out=0usize;
+    let mut bit=0usize;
+    while mask!=0{
+        let p=mask.trailing_zeros() as usize;
+        out|=((index>>bit)&1)<<p;
+        bit+=1;
+        mask&=mask-1;
+    }
+    out
+}
+
+/// Evaluate one projected local response. The group rank is the
+/// original nonseparator domain, including coordinates that
+/// disappear from the conditioned polynomial support.
+fn evaluate_phase_response(rows:&[SparsePhase],coordinates:&[usize],group:&PhaseSeparatorGroup,
+    index:usize,stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter,cubic:bool,depth:usize,
+    memo:&mut PhaseResidualMemo)->Result<Option<TransferNatural>,Gf2Error>
+{
+    let assignment=phase_expand_boundary(index,group.mask);
+    let mut conditioned=Vec::with_capacity(group.rows.len());
+    for &j in &group.rows{
+        let row=rows.get(j).ok_or(Gf2Error::NonIntegral)?;
+        m.work(1+row.len())?;
+        let mut row=row.clone();
+        for (bit,&v) in coordinates.iter().enumerate(){
+            if group.mask>>bit&1==0{continue;}
+            let rhs=if assignment>>bit&1!=0{vec![PhaseTerm::Constant]}else{Vec::new()};
+            row=substitute_phase_pivot(row,v,&rhs,m)?;
+        }
+        if !row.is_empty(){conditioned.push(row);}
+    }
+    let mut local=SymbolicQuadraticStats{coordinate_rank:group.rank,..Default::default()};
+    let reduced=sparse_phase_fixed_point(conditioned,&mut local,cubic,m)?;
+    merge_phase_branch_stats(stats,&local)?;
+    let value=if let Some(next)=reduced{
+        let free=group.rank.checked_sub(phase_removed_dimensions(&local)?)
+            .ok_or(Gf2Error::NonIntegral)?;
+        let mut active=phase_coordinates(&next,m)?;
+        let Some(count)=count_sparse_residual(next,&mut active,free,
+            stats,m,cubic,depth,memo)?else{return Ok(None);};
+        count
+    }else{TransferNatural::ZERO};
+    Ok(Some(value))
+}
+
+/// Compute a complete projected response table per worker job.
+/// Guards and tiny groups stay on the serial lazy path so the
+/// existing early-zero and cross-group memo opportunities remain.
+/// If a worker declines structurally, use no partial response table.
+fn try_parallel_phase_responses(rows:&[SparsePhase],plan:&PhaseSeparatorPlan,
+    stats:&mut SymbolicQuadraticStats,m:&mut TransferMeter,cubic:bool,depth:usize,
+    memo:&mut PhaseResidualMemo)->Result<Option<Vec<Vec<TransferNatural>>>,Gf2Error>
+{
+    if memo.policy.parallel.is_none()||memo.parallel_used{return Ok(None);}
+    if plan.groups.iter().any(|g|g.rank==0)
+        ||plan.groups.iter().all(|g|g.rank<12){return Ok(None);}
+    let mut shapes=Vec::with_capacity(plan.groups.len());
+    for group in &plan.groups{
+        let mut terms=0usize;
+        for &i in &group.rows{
+            m.work(1)?;
+            terms=terms.checked_add(rows.get(i).ok_or(Gf2Error::NonIntegral)?.len().max(1))
+                .ok_or(Gf2Error::StateBudget)?;
+        }
+        shapes.push(PhaseJobShape{rank:group.rank,terms,responses:1usize<<group.mask.count_ones()});
+    }
+    let result=execute_phase_batch(&shapes,stats,m,memo,|i,budget,policy|{
+        let group=&plan.groups[i];
+        let mut local_meter=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let mut local_stats=SymbolicQuadraticStats::default();
+        let mut local_memo=PhaseResidualMemo{policy,..Default::default()};
+        let size=1usize<<group.mask.count_ones();
+        local_meter.work(size)?;
+        let mut table=Vec::with_capacity(size);
+        for index in 0..size{
+            local_stats.separator_local_evaluations+=1;
+            let Some(value)=evaluate_phase_response(rows,&plan.coordinates,group,index,
+                &mut local_stats,&mut local_meter,cubic,depth,&mut local_memo)?
+                else{return Ok(PhaseJobResult{value:None,work:local_meter.stats.work,stats:local_stats});};
+            table.push(value);
+        }
+        Ok(PhaseJobResult{value:Some(table),work:local_meter.stats.work,stats:local_stats})
+    })?;
+    match result{
+        None=>Ok(None),
+        Some(tables)=>tables.into_iter().collect::<Option<Vec<_>>>()
+            .map(Some).ok_or(Gf2Error::StateBudget),
+    }
+}
+
 /// Evaluate the exact separator identity
 /// N = sum_{s in F2^k} product_j N_j(s restricted to S_j).
 /// Counts N_j include every free nonseparator coordinate of that
 /// group, even when a particular assignment erases its occurrences.
 /// A group response is memoized by its actual separator mask, not
 /// the full boundary assignment. Temporary local tables have at
-/// most eight entries per group and are charged before allocation.
+/// most 64 entries per group and are charged before allocation.
 /// All enumeration, recursion and Gauss sums share the original
 /// state and work allowances. No partial result is published.
 fn count_phase_separator(rows:&[SparsePhase],plan:PhaseSeparatorPlan,
@@ -3690,16 +4005,26 @@ fn count_phase_separator(rows:&[SparsePhase],plan:PhaseSeparatorPlan,
     stats.separator_states=stats.separator_states.checked_add(states).ok_or(Gf2Error::StateBudget)?;
     stats.separator_splits=stats.separator_splits.checked_add(1).ok_or(Gf2Error::StateBudget)?;
     stats.maximum_separator_rank=stats.maximum_separator_rank.max(k);
-    let cells=plan.groups.len().checked_mul(states).ok_or(Gf2Error::StateBudget)?;
+    let cells=plan.groups.iter().try_fold(0usize,|n,g|
+        n.checked_add(1usize<<g.mask.count_ones()).ok_or(Gf2Error::StateBudget))?;
     m.work(cells)?;
-    let mut responses=vec![vec![None::<TransferNatural>;states];plan.groups.len()];
+    let mut responses:Vec<_>=plan.groups.iter().map(|g|
+        vec![None::<TransferNatural>;1usize<<g.mask.count_ones()]).collect();
+    // Prepare distinct group responses in parallel when admitted.
+    // The serial lazy path below remains preferable for guards and
+    // repeated tiny groups because it can short circuit zero products.
+    if let Some(tables)=try_parallel_phase_responses(rows,&plan,stats,m,cubic,depth,memo)?{
+        for (dst,src) in responses.iter_mut().zip(tables){
+            for (slot,value) in dst.iter_mut().zip(src){*slot=Some(value);}
+        }
+    }
     let mut sum=TransferNatural::ZERO;
     for assignment in 0..states{
         m.work(1)?;
         let mut product=TransferNatural::ONE;
         for (i,group) in plan.groups.iter().enumerate(){
             m.work(1)?;
-            let index=assignment&group.mask;
+            let index=phase_project_boundary(assignment,group.mask);
             let value=if let Some(value)=responses[i][index]{
                 stats.separator_local_reuses=stats.separator_local_reuses.checked_add(1)
                     .ok_or(Gf2Error::StateBudget)?;
@@ -3707,31 +4032,8 @@ fn count_phase_separator(rows:&[SparsePhase],plan:PhaseSeparatorPlan,
             }else{
                 stats.separator_local_evaluations=stats.separator_local_evaluations.checked_add(1)
                     .ok_or(Gf2Error::StateBudget)?;
-                let mut conditioned=Vec::with_capacity(group.rows.len());
-                for &j in &group.rows{
-                    let row=rows.get(j).ok_or(Gf2Error::NonIntegral)?;
-                    m.work(1+row.len())?;
-                    let mut row=row.clone();
-                    for (bit,&v) in plan.coordinates.iter().enumerate(){
-                        if group.mask>>bit&1==0{continue;}
-                        let rhs=if index>>bit&1!=0{vec![PhaseTerm::Constant]}else{Vec::new()};
-                        row=substitute_phase_pivot(row,v,&rhs,m)?;
-                    }
-                    if !row.is_empty(){conditioned.push(row);}
-                }
-                let mut local=SymbolicQuadraticStats{
-                    coordinate_rank:group.rank,..Default::default()
-                };
-                let reduced=sparse_phase_fixed_point(conditioned,&mut local,cubic,m)?;
-                merge_phase_branch_stats(stats,&local)?;
-                let value=if let Some(next)=reduced{
-                    let free=group.rank.checked_sub(phase_removed_dimensions(&local)?)
-                        .ok_or(Gf2Error::NonIntegral)?;
-                    let mut active=phase_coordinates(&next,m)?;
-                    let Some(count)=count_sparse_residual(next,&mut active,free,
-                        stats,m,cubic,depth,memo)?else{return Ok(None);};
-                    count
-                }else{TransferNatural::ZERO};
+                let Some(value)=evaluate_phase_response(rows,&plan.coordinates,group,index,
+                    stats,m,cubic,depth,memo)?else{return Ok(None);};
                 responses[i][index]=Some(value);
                 value
             };
@@ -3774,7 +4076,8 @@ fn count_sparse_connected(rows:Vec<SparsePhase>,used:&mut BTreeSet<usize>,free:u
     // structural separator discovery. Otherwise a separator can
     // reduce both quadratic and cubic connected cores.
     if feedback.is_none(){
-        if let Some(plan)=try_phase_separator(&rows,rank,depth,stats,m)?{
+        if let Some(plan)=try_phase_separator_with_width(&rows,rank,depth,stats,m,
+            memo.policy.max_separator_width)?{
             return count_phase_separator(&rows,plan,stats,m,cubic,depth,memo);
         }
     }
@@ -5807,5 +6110,134 @@ mod tests{
         assert_eq!(got.stats.maximum_separator_rank,3);
         assert_eq!(got.stats.separator_states,8);
         assert_eq!(got.stats.gauss_sums,0);
+    }
+
+    #[test]
+    fn adaptive_separator_handles_four_coordinate_boundary(){
+        let n=12usize;
+        let width=n+4;
+        let forms:Vec<_>=(4..width).flat_map(|i|(0..4).map(move|j|
+            [v(width,&[j]),v(width,&[i])])).collect();
+        let blocks:Vec<_>=forms.iter().map(|f|
+            DynamicWeight{forms:f,weights:&[1,1,1,0]}).collect();
+        let budget=PairwiseTransferBudget{interface_states:16,..transfer_budget()};
+        let got=contract_symbolic_phase_planned(width,&blocks,budget,false,
+            SymbolicPhasePolicy::default()).unwrap().unwrap();
+        assert_eq!(got.value,(1u128<<n)+15);
+        assert_eq!(got.stats.maximum_separator_rank,4);
+        assert_eq!(got.stats.separator_states,16);
+        assert_eq!(got.stats.gauss_sums,0);
+        let limited=SymbolicPhasePolicy{max_separator_width:3,..Default::default()};
+        assert_eq!(contract_symbolic_phase_planned(width,&blocks,budget,false,limited),
+            Err(Gf2Error::StateBudget));
+    }
+
+    #[test]
+    fn projected_separator_index_is_bijective_on_actual_ports(){
+        for mask in 0..64usize{
+            for x in 0..64usize{
+                let index=phase_project_boundary(x,mask);
+                assert!(index<1usize<<mask.count_ones());
+                assert_eq!(phase_expand_boundary(index,mask),x&mask);
+            }
+        }
+    }
+
+    fn test_phase_parallel_policy()->SymbolicPhasePolicy{
+        SymbolicPhasePolicy{max_separator_width:6,
+            parallel:Some(ParallelBudget{workers:4,states:128,scratch_words:16_384}),
+            minimum_parallel_groups:2,minimum_parallel_rank:24}
+    }
+
+    #[test]
+    fn parallel_residual_components_share_exact_quotas(){
+        // Two separate 12-variable systems. Each forbids adjacent
+        // simultaneous ones along a chain; count F_14=377 each.
+        let rows:Vec<SparsePhase>=(0..2).flat_map(|g|(0..11).map(move|i|
+            [PhaseTerm::Pair(g*12+i,g*12+i+1)].into_iter().collect())).collect();
+        let mut m=TransferMeter{budget:PairwiseTransferBudget{
+            work:8_000_000,interface_states:128,..transfer_budget()},
+            stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
+        let mut stats=SymbolicQuadraticStats::default();
+        let mut memo=PhaseResidualMemo{policy:test_phase_parallel_policy(),..Default::default()};
+        let mut used=phase_coordinates(&rows,&mut m).unwrap();
+        // Direct component admission can decline if the per-worker
+        // quota is too small; use a larger exact state reservation
+        // for the unsplit quadratic leaves in this regression.
+        m.budget.interface_states=8192;
+        memo.policy.parallel.as_mut().unwrap().states=8192;
+        m.budget.work=200_000_000;
+        let got=count_sparse_residual(rows,&mut used,24,&mut stats,&mut m,false,0,&mut memo)
+            .unwrap().unwrap().value().unwrap();
+        assert_eq!(got,377u128*377);
+        assert_eq!(stats.parallel_batches,1);
+        assert_eq!(stats.parallel_jobs,2);
+        assert!((1..=4).contains(&stats.parallel_workers));
+        assert!(stats.parallel_peak_scratch_words<=16_384);
+        assert!(stats.branch_states+stats.gauss_sums<=8192);
+        assert!(memo.parallel_used);
+    }
+
+    #[test]
+    fn parallel_batch_reserves_disjoint_budgets_and_disables_nested_workers(){
+        let shapes=[PhaseJobShape{rank:12,terms:2,responses:1};4];
+        let mut m=TransferMeter{budget:PairwiseTransferBudget{
+            work:10_000,interface_states:40,..transfer_budget()},
+            stats:PairwiseTransferStats::default(),reduction:None,symmetry:None,global:None};
+        let mut stats=SymbolicQuadraticStats::default();
+        let mut memo=PhaseResidualMemo{policy:test_phase_parallel_policy(),..Default::default()};
+        let values=execute_phase_batch(&shapes,&mut stats,&mut m,&mut memo,|i,b,p|{
+            assert!(p.parallel.is_none());
+            assert_eq!(b.interface_states,10);
+            Ok(PhaseJobResult{value:Some(i),work:100,
+                stats:SymbolicQuadraticStats{gauss_sums:2,..Default::default()}})
+        }).unwrap().unwrap();
+        assert_eq!(values,vec![Some(0),Some(1),Some(2),Some(3)]);
+        assert_eq!(stats.gauss_sums,8);
+        assert_eq!(stats.parallel_reserved_states,40);
+        assert_eq!(m.stats.work,404);
+        let none=execute_phase_batch(&shapes,&mut stats,&mut m,&mut memo,|_,_,_|
+            Ok(PhaseJobResult{value:Some(0),work:0,stats:Default::default()})).unwrap();
+        assert_eq!(none,None);
+    }
+
+    #[test]
+    fn parallel_separator_responses_match_serial_contraction(){
+        // Two long paths share only the boundary bit. Conditioning
+        // the bit makes each group's equations independent.
+        let mut rows:Vec<SparsePhase>=Vec::new();
+        let mut scopes=Vec::new();
+        for g in 0..2{
+            let first=1+12*g;
+            let mut last=0;
+            for x in first..first+12{
+                scopes.push(vec![last,x]);
+                rows.push([PhaseTerm::Pair(last,x)].into_iter().collect());
+                last=x;
+            }
+        }
+        let budget=PairwiseTransferBudget{work:300_000_000,interface_states:32768,..transfer_budget()};
+        let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let plan=certify_phase_separator(&scopes,25,vec![0],&mut m).unwrap().unwrap();
+        let mut stats=SymbolicQuadraticStats::default();
+        let mut memo=PhaseResidualMemo::default();
+        let serial=count_phase_separator(&rows,plan,&mut stats,&mut m,false,0,&mut memo)
+            .unwrap().unwrap();
+        let mut m=TransferMeter{budget,stats:PairwiseTransferStats::default(),
+            reduction:None,symmetry:None,global:None};
+        let plan=certify_phase_separator(&scopes,25,vec![0],&mut m).unwrap().unwrap();
+        let mut stats=SymbolicQuadraticStats::default();
+        let mut policy=test_phase_parallel_policy();
+        policy.parallel.as_mut().unwrap().states=32768;
+        let mut memo=PhaseResidualMemo{policy,..Default::default()};
+        let parallel=count_phase_separator(&rows,plan,&mut stats,&mut m,false,0,&mut memo)
+            .unwrap().unwrap();
+        assert_eq!(parallel,serial);
+        assert_eq!(parallel.value().unwrap(),377u128*377+233u128*233);
+        assert_eq!(stats.parallel_batches,1);
+        assert_eq!(stats.parallel_jobs,2);
+        assert_eq!(stats.separator_local_evaluations,4);
+        assert!(stats.branch_states+stats.gauss_sums<=32768);
     }
 }
