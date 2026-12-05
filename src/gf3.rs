@@ -149,6 +149,12 @@ pub struct ReachStats{
     pub quotient_columns_reused:usize,
     pub quotient_plan_hits:usize,
     pub quotient_plan_builds:usize,
+    /// Projected columns entering connectivity reconstruction.
+    pub quotient_residual_partition_columns:usize,
+    pub quotient_residual_basis_builds:usize,
+    pub quotient_residual_basis_reused:usize,
+    pub quotient_residual_columns_reused:usize,
+    pub quotient_residual_target_reductions:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
