@@ -134,6 +134,7 @@ impl Default for DuckResult{
 }
 struct OwnedResult{
     rows:Option<Arc<ResultSet>>,types:Arc<Vec<T>>,names:Vec<CString>,error:Option<CString>,
+    next_chunk:Mutex<usize>,chunk_error:OnceLock<CString>,
 }
 unsafe fn result_state<'a>(r:*const DuckResult)->Option<&'a OwnedResult>{
     if r.is_null()||!r.is_aligned(){return None;}
@@ -167,13 +168,13 @@ fn publish_result(out:*mut DuckResult,owned:OwnedResult)->u32{
     unsafe{out.write(result);}status
 }
 fn query_failure(out:*mut DuckResult,message:CString)->u32{
-    publish_result(out,OwnedResult{rows:None,types:Arc::new(Vec::new()),names:Vec::new(),error:Some(message)})
+    publish_result(out,OwnedResult{rows:None,types:Arc::new(Vec::new()),names:Vec::new(),error:Some(message),next_chunk:Mutex::new(0),chunk_error:OnceLock::new()})
 }
 fn query_success(out:*mut DuckResult,id:u64)->u32{
     match consume_typed(id){
         Ok((rows,types))=>{
             let names=match rows.as_ref(){ResultSet::Rows{columns,..}=>columns.iter().map(|s|cstring(s)).collect(),_=>Vec::new()};
-            publish_result(out,OwnedResult{rows:Some(rows),types,names,error:None})
+            publish_result(out,OwnedResult{rows:Some(rows),types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new()})
         }
         Err((_,message))=>query_failure(out,cstring(&message)),
     }
@@ -197,11 +198,11 @@ pub unsafe extern "C" fn duckdb_destroy_result(result:*mut DuckResult){
 }
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_result_error(result:*mut DuckResult)->*const c_char{
-    unsafe{result_state(result)}.and_then(|r|r.error.as_ref()).map_or(ptr::null(),|s|s.as_ptr())
+    unsafe{result_state(result)}.and_then(|r|r.error.as_ref().or_else(||r.chunk_error.get())).map_or(ptr::null(),|s|s.as_ptr())
 }
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_result_error_type(result:*mut DuckResult)->u32{
-    if unsafe{result_state(result)}.is_some_and(|r|r.error.is_some()){17}else{0}
+    if unsafe{result_state(result)}.is_some_and(|r|r.error.is_some()||r.chunk_error.get().is_some()){17}else{0}
 }
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_result_return_type(result:DuckResult)->u32{
@@ -952,7 +953,8 @@ fn nested_atom(v:&Value,t:&N)->Option<nested::NestedValue>{
         (N::Scalar(T::Boolean),Value::Boolean(v))=>V::Boolean(*v),
         (N::Scalar(T::Varchar),Value::Text(v))=>V::Text(v.to_string()),
         (N::Scalar(T::Blob),Value::Blob(v))=>V::Blob(v.to_vec()),
-        (N::Scalar(T::Float|T::Double),Value::Float(k))=>V::FloatKey(*k),
+        (N::Scalar(T::Float),Value::Float(_))=>V::FloatKey(crate::numeric::float_key(v.as_float()? as f32)),
+        (N::Scalar(T::Double),Value::Float(k))=>V::FloatKey(*k),
         (N::Scalar(T::Decimal(d)),Value::Decimal(v)) if *d==v.ty()=>V::Decimal(v.coefficient()),
         (N::Scalar(_),Value::Integer(v))=>V::Integer(*v),
         (N::Scalar(_),Value::Unsigned(v)|Value::Count(v))=>V::Integer(i128::try_from(*v).ok()?),
@@ -971,7 +973,7 @@ fn nested_member(t:&N,v:nested::NestedValue)->*mut DuckValue{
     if let N::Scalar(ty)=t{
         let value=match v{
             V::Null=>Value::Null,V::Boolean(v)=>Value::Boolean(v),V::Text(v)=>Value::Text(v.into()),
-            V::Blob(v)=>Value::Blob(v.into()),V::FloatKey(k)=>Value::Float(k),
+            V::Blob(v)=>Value::Blob(v.into()),V::FloatKey(k)=>if *ty==T::Float{Value::float(crate::numeric::float_from_key(k) as f64)}else{Value::Float(k)},
             V::Integer(n) if ty.unsigned()=>match u128::try_from(n){Ok(n)=>Value::Unsigned(n),Err(_)=>return ptr::null_mut()},
             V::Integer(n)=>Value::Integer(n),
             V::Decimal(n)=>match ty{T::Decimal(d)=>match crate::numeric::Decimal::from_scaled(*d,n){Ok(d)=>Value::Decimal(d),Err(_)=>return ptr::null_mut()},_=>return ptr::null_mut()},
@@ -1090,6 +1092,540 @@ mod c_value_tests{
             let mut child=duckdb_get_list_child(list,0);assert_eq!(duckdb_get_int32(child),-7);duckdb_destroy_value(&mut child);
             let mut child=duckdb_get_list_child(list,1);assert!(duckdb_is_null_value(child));duckdb_destroy_value(&mut child);
             duckdb_destroy_value(&mut list);assert!(list.is_null());
+        }
+    }
+}
+
+// Materialized C vector representation. The Rust execution engine retains
+// its own column storage; conversion is explicit and uses the upstream
+// physical C layouts, not native compressed storage coordinates.
+const C_VECTOR_SIZE:usize=2048;
+const C_VECTOR_MAX_CAPACITY:usize=1_048_576;
+const C_VECTOR_MAX_BYTES:usize=64*1024*1024;
+type VectorResult<T>=Result<T,&'static str>;
+
+#[repr(C)]
+#[derive(Clone,Copy)]
+pub struct DuckStringInline{pub length:u32,pub inlined:[u8;12]}
+#[repr(C)]
+#[derive(Clone,Copy)]
+pub struct DuckStringPointer{pub length:u32,pub prefix:[u8;4],pub ptr:*mut c_char}
+#[repr(C)]
+#[derive(Clone,Copy)]
+pub union DuckStringUnion{pub inlined:DuckStringInline,pub pointer:DuckStringPointer}
+#[repr(C)]
+#[derive(Clone,Copy)]
+pub struct DuckStringT{pub value:DuckStringUnion}
+#[no_mangle]pub extern "C" fn duckdb_string_is_inlined(s:DuckStringT)->bool{unsafe{s.value.inlined.length<=12}}
+#[no_mangle]pub extern "C" fn duckdb_string_t_length(s:DuckStringT)->u32{unsafe{s.value.inlined.length}}
+#[no_mangle]pub unsafe extern "C" fn duckdb_string_t_data(s:*mut DuckStringT)->*const c_char{
+    if s.is_null()||!s.is_aligned(){return ptr::null();}
+    if unsafe{(*s).value.inlined.length}<=12{
+        unsafe{ptr::addr_of!((*s).value.inlined.inlined).cast()}
+    }else{unsafe{(*s).value.pointer.ptr}}
+}
+#[repr(C)]
+#[derive(Clone,Copy)]
+pub struct DuckListEntry{pub offset:u64,pub length:u64}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum CVectorKind{Scalar,List,Array(usize),Struct,Map,Union,Enum,Json}
+#[derive(Clone)]
+struct VectorShape{ty:T,kind:CVectorKind,stride:usize,children:Vec<VectorShape>}
+impl VectorShape{
+    fn new(t:T)->VectorResult<Self>{
+        use T::*;
+        let stride=match t{
+            Boolean|TinyInt|UTinyInt=>1,SmallInt|USmallInt=>2,Integer|UInteger|Float|Date=>4,
+            BigInt|UBigInt|Double|Time|Timestamp|TimestampS|TimestampMs|TimestampNs|TimestampTz=>8,
+            HugeInt|UHugeInt|Uuid=>std::mem::size_of::<DuckHugeInt>(),
+            Interval=>std::mem::size_of::<DuckInterval>(),
+            Varchar|Blob=>std::mem::size_of::<DuckStringT>(),
+            Decimal(d)=>match d.width(){1..=4=>2,5..=9=>4,10..=18=>8,_=>16},
+            TimeTz|BitString=>return Err("TIMETZ/BIT physical layout is not supported"),
+            _=>{
+                let schema=nested::catalog_schema(t).map_err(|_|"invalid vector schema")?;
+                return Self::from_schema(t,&schema);
+            }
+        };
+        Ok(Self{ty:t,kind:CVectorKind::Scalar,stride,children:Vec::new()})
+    }
+    fn from_nested(t:&N)->VectorResult<Self>{
+        let ty=nested::catalog_type(t).map_err(|_|"unsupported nested vector type")?;
+        Self::from_schema(ty,t)
+    }
+    fn from_schema(ty:T,schema:&N)->VectorResult<Self>{
+        let (kind,stride,children)=match schema{
+            N::Scalar(t)=>return Self::new(*t),
+            N::List(t)=>(CVectorKind::List,std::mem::size_of::<DuckListEntry>(),vec![Self::from_nested(t)?]),
+            N::Array(t,n)=>(CVectorKind::Array(*n as usize),0,vec![Self::from_nested(t)?]),
+            N::Struct(fields)=>(CVectorKind::Struct,0,fields.iter().map(|f|Self::from_nested(&f.ty)).collect::<VectorResult<Vec<_>>>()?),
+            N::Tuple(fields)=>(CVectorKind::Struct,0,fields.iter().map(Self::from_nested).collect::<VectorResult<Vec<_>>>()?),
+            N::Map(k,v)=>{
+                let entry=N::Struct(vec![nested::Field{name:"key".into(),ty:(**k).clone()},
+                    nested::Field{name:"value".into(),ty:(**v).clone()}]);
+                (CVectorKind::Map,std::mem::size_of::<DuckListEntry>(),vec![Self::from_nested(&entry)?])
+            }
+            N::Union(fields)=>{
+                let mut children=vec![Self::new(T::UTinyInt)?];
+                for f in fields{children.push(Self::from_nested(&f.ty)?);}
+                (CVectorKind::Union,0,children)
+            }
+            N::Enum(labels)=>(CVectorKind::Enum,if labels.len()<=256{1}else if labels.len()<=65536{2}else{4},Vec::new()),
+            N::Json=>(CVectorKind::Json,std::mem::size_of::<DuckStringT>(),Vec::new()),
+        };
+        Ok(Self{ty,kind,stride,children})
+    }
+    fn child_capacity(&self,capacity:usize)->VectorResult<usize>{
+        match self.kind{
+            CVectorKind::List|CVectorKind::Map=>Ok(0),
+            CVectorKind::Array(n)=>capacity.checked_mul(n).ok_or("array vector capacity overflow"),
+            _=>Ok(capacity),
+        }
+    }
+    fn cost(&self,capacity:usize)->VectorResult<usize>{
+        if capacity>C_VECTOR_MAX_CAPACITY{return Err("vector capacity limit");}
+        let mut bytes=capacity.checked_mul(self.stride).and_then(|n|n.checked_add(7))
+            .map(|n|n/8*8).ok_or("vector allocation overflow")?;
+        bytes=bytes.checked_add(capacity.div_ceil(64)*8+256).ok_or("vector allocation overflow")?;
+        let child_capacity=self.child_capacity(capacity)?;
+        for child in &self.children{bytes=bytes.checked_add(child.cost(child_capacity)?).ok_or("vector allocation overflow")?;}
+        if bytes>C_VECTOR_MAX_BYTES{return Err("vector allocation budget");}
+        Ok(bytes)
+    }
+}
+pub struct DuckVector{
+    shape:VectorShape,capacity:usize,owned:bool,
+    data:Vec<u64>,validity:Option<Vec<u64>>,strings:BTreeMap<usize,Box<[u8]>>,
+    string_bytes:usize,children:Vec<Box<DuckVector>>,list_size:usize,
+}
+impl DuckVector{
+    fn new(shape:VectorShape,capacity:usize,owned:bool)->VectorResult<Self>{
+        shape.cost(capacity)?;
+        let child_capacity=shape.child_capacity(capacity)?;
+        let children=shape.children.iter().cloned().map(|s|Self::new(s,child_capacity,false).map(Box::new))
+            .collect::<VectorResult<Vec<_>>>()?;
+        let data=vec![0;capacity.checked_mul(shape.stride).ok_or("vector overflow")?.div_ceil(8)];
+        Ok(Self{shape,capacity,owned,data,validity:None,strings:BTreeMap::new(),string_bytes:0,children,list_size:0})
+    }
+    fn ensure_validity(&mut self){
+        if self.validity.is_none(){self.validity=Some(vec![u64::MAX;self.capacity.div_ceil(64).max(1)]);}
+    }
+    fn mark(&mut self,row:usize,valid:bool)->VectorResult<()>{
+        if row>=self.capacity{return Err("vector row out of range");}
+        if valid&&self.validity.is_none(){return Ok(());}
+        self.ensure_validity();
+        let mask=self.validity.as_mut().expect("allocated mask");
+        if valid{mask[row/64]|=1u64<<(row%64);}else{mask[row/64]&=!(1u64<<(row%64));}
+        Ok(())
+    }
+    fn write<Q:Copy>(&mut self,row:usize,value:Q)->VectorResult<()>{
+        if row>=self.capacity||std::mem::size_of::<Q>()!=self.shape.stride{return Err("vector physical layout mismatch");}
+        unsafe{self.data.as_mut_ptr().cast::<u8>().add(row*self.shape.stride).cast::<Q>().write_unaligned(value);}
+        self.mark(row,true)
+    }
+    fn assign_string(&mut self,row:usize,bytes:&[u8])->VectorResult<()>{
+        if row>=self.capacity||self.shape.stride!=std::mem::size_of::<DuckStringT>()||
+            !(matches!(self.shape.ty,T::Varchar|T::Blob)||self.shape.kind==CVectorKind::Json){
+            return Err("not a string vector");
+        }
+        let length=u32::try_from(bytes.len()).map_err(|_|"string length overflow")?;
+        let old=self.strings.get(&row).map_or(0,|v|v.len());
+        let next=self.string_bytes.saturating_sub(old).checked_add(if bytes.len()>12{bytes.len()}else{0}).ok_or("string heap overflow")?;
+        if next>C_VECTOR_MAX_BYTES{return Err("vector string heap limit");}
+        let raw=if bytes.len()<=12{
+            let mut inlined=[0;12];inlined[..bytes.len()].copy_from_slice(bytes);
+            self.strings.remove(&row);
+            DuckStringT{value:DuckStringUnion{inlined:DuckStringInline{length,inlined}}}
+        }else{
+            let mut data=bytes.to_vec().into_boxed_slice();
+            let prefix=bytes[..4].try_into().expect("long string");
+            let ptr=data.as_mut_ptr().cast();
+            self.strings.insert(row,data);
+            DuckStringT{value:DuckStringUnion{pointer:DuckStringPointer{length,prefix,ptr}}}
+        };
+        self.string_bytes=next;self.write(row,raw)
+    }
+    fn grow(&mut self,capacity:usize)->VectorResult<()>{
+        if capacity<=self.capacity{return Ok(());}
+        self.shape.cost(capacity)?;
+        let target=self.shape.child_capacity(capacity)?;
+        if !matches!(self.shape.kind,CVectorKind::List|CVectorKind::Map){
+            for child in &mut self.children{child.grow(target)?;}
+        }
+        self.data.resize(capacity.checked_mul(self.shape.stride).ok_or("vector capacity overflow")?.div_ceil(8),0);
+        if let Some(validity)=self.validity.as_mut(){validity.resize(capacity.div_ceil(64).max(1),u64::MAX);}
+        self.capacity=capacity;Ok(())
+    }
+    fn reset(&mut self){
+        self.data.fill(0);self.validity=None;self.strings.clear();self.string_bytes=0;self.list_size=0;
+        for child in &mut self.children{child.reset();}
+    }
+    fn set_null(&mut self,row:usize)->VectorResult<()>{
+        self.mark(row,false)?;
+        if matches!(self.shape.kind,CVectorKind::Struct|CVectorKind::Union){
+            for child in &mut self.children{child.set_null(row)?;}
+        }else if let CVectorKind::Array(n)=self.shape.kind{
+            for i in 0..n{self.children[0].set_null(row*n+i)?;}
+        }
+        Ok(())
+    }
+    fn write_scalar(&mut self,row:usize,v:&Value)->VectorResult<()>{
+        use T::*;
+        if matches!(v,Value::Null){return self.set_null(row);}
+        let signed=||integer(v).ok_or("invalid signed vector cell");
+        let unsigned=||positive(v).ok_or("invalid unsigned vector cell");
+        macro_rules! cv{($f:expr,$ty:ty)=>{<$ty>::try_from($f?).map_err(|_|"vector cell out of range")?}}
+        match self.shape.ty{
+            Boolean=>if let Value::Boolean(b)=v{self.write(row,u8::from(*b))}else{Err("invalid boolean vector cell")},
+            TinyInt=>self.write(row,cv!(signed(),i8)),SmallInt=>self.write(row,cv!(signed(),i16)),
+            Integer=>self.write(row,cv!(signed(),i32)),BigInt=>self.write(row,cv!(signed(),i64)),
+            UTinyInt=>self.write(row,cv!(unsigned(),u8)),USmallInt=>self.write(row,cv!(unsigned(),u16)),
+            UInteger=>self.write(row,cv!(unsigned(),u32)),UBigInt=>self.write(row,cv!(unsigned(),u64)),
+            HugeInt=>self.write(row,huge(signed()?)),UHugeInt=>self.write(row,uhuge(unsigned()?)),
+            Float=>self.write(row,double(v).ok_or("invalid FLOAT vector cell")? as f32),
+            Double=>self.write(row,double(v).ok_or("invalid DOUBLE vector cell")?),
+            Decimal(d)=>{
+                let Value::Decimal(value)=v else{return Err("invalid decimal vector cell");};
+                if value.ty()!=d{return Err("decimal vector scale mismatch");}
+                let n=value.coefficient();
+                match self.shape.stride{
+                    2=>self.write(row,i16::try_from(n).map_err(|_|"decimal overflow")?),
+                    4=>self.write(row,i32::try_from(n).map_err(|_|"decimal overflow")?),
+                    8=>self.write(row,i64::try_from(n).map_err(|_|"decimal overflow")?),
+                    16=>self.write(row,huge(n)),_=>Err("invalid decimal vector layout"),
+                }
+            }
+            Date=>if let Value::Date(n)=v{self.write(row,*n)}else{Err("invalid DATE vector cell")},
+            Time=>if let Value::Time(n)=v{self.write(row,*n)}else{Err("invalid TIME vector cell")},
+            Timestamp=>if let Value::Timestamp(n)=v{self.write(row,*n)}else{Err("invalid timestamp vector cell")},
+            TimestampS=>if let Value::TimestampS(n)=v{self.write(row,*n)}else{Err("invalid timestamp_s vector cell")},
+            TimestampMs=>if let Value::TimestampMs(n)=v{self.write(row,*n)}else{Err("invalid timestamp_ms vector cell")},
+            TimestampNs=>if let Value::TimestampNs(n)=v{self.write(row,*n)}else{Err("invalid timestamp_ns vector cell")},
+            TimestampTz=>if let Value::TimestampTz(n)=v{self.write(row,*n)}else{Err("invalid timestamptz vector cell")},
+            Interval=>if let Value::Interval(i)=v{self.write(row,DuckInterval{months:i.months,days:i.days,micros:i.micros})}else{Err("invalid interval vector cell")},
+            // DuckDB's internal UUID hugeint uses sign-bit inversion.
+            Uuid=>if let Value::Uuid(n)=v{self.write(row,huge((*n^(1u128<<127)) as i128))}else{Err("invalid UUID vector cell")},
+            Varchar=>if let Value::Text(s)=v{self.assign_string(row,s.as_bytes())}else{Err("invalid VARCHAR vector cell")},
+            Blob=>if let Value::Blob(b)=v{self.assign_string(row,b)}else{Err("invalid BLOB vector cell")},
+            _=>Err("unsupported physical scalar vector type"),
+        }
+    }
+    fn write_sequence(&mut self,row:usize,values:impl IntoIterator<Item=Value>,len:usize)->VectorResult<()>{
+        if row>=self.capacity{return Err("vector row out of range");}
+        let start=match self.shape.kind{
+            CVectorKind::Array(n) if n==len=>row*n,
+            CVectorKind::Array(_)=>return Err("array cardinality mismatch"),
+            CVectorKind::List=>self.list_size,
+            _=>return Err("not a sequence vector"),
+        };
+        let end=start.checked_add(len).ok_or("sequence capacity overflow")?;
+        let child=&mut self.children[0];
+        child.grow(end)?;
+        let mut actual=0;
+        for (i,value) in values.into_iter().enumerate(){
+            if i>=len{return Err("sequence length mismatch");}
+            child.write_value(start+i,&value)?;actual+=1;
+        }
+        if actual!=len{return Err("sequence length mismatch");}
+        if self.shape.kind==CVectorKind::List{
+            self.write(row,DuckListEntry{offset:start as u64,length:len as u64})?;
+            self.list_size=end;
+        }
+        self.mark(row,true)
+    }
+    fn write_nested(&mut self,row:usize,value:&nested::NestedValue)->VectorResult<()>{
+        use nested::NestedValue as V;
+        if matches!(value,V::Null){return self.set_null(row);}
+        if row>=self.capacity{return Err("vector row out of range");}
+        match (self.shape.kind,value){
+            (CVectorKind::Scalar,v)=>{
+                let value=match v{
+                    V::Boolean(v)=>Value::Boolean(*v),V::Text(v)=>Value::Text(v.as_str().into()),
+                    V::Blob(v)=>Value::Blob(v.as_slice().into()),V::FloatKey(k)=>if self.shape.ty==T::Float{
+                        Value::float(crate::numeric::float_from_key(*k) as f64)
+                    }else{Value::Float(*k)},
+                    V::Integer(n) if self.shape.ty.unsigned()=>Value::Unsigned(u128::try_from(*n).map_err(|_|"invalid unsigned value")?),
+                    V::Integer(n)=>Value::Integer(*n),
+                    V::Decimal(n)=>if let T::Decimal(d)=self.shape.ty{
+                        Value::Decimal(crate::numeric::Decimal::from_scaled(d,*n).map_err(|_|"invalid decimal value")?)
+                    }else{return Err("invalid decimal type");},
+                    _=>return Err("invalid nested scalar"),
+                };
+                self.write_scalar(row,&value)
+            }
+            (CVectorKind::Json,V::Json(text))=>self.assign_string(row,text.as_bytes()),
+            (CVectorKind::Enum,V::Enum(index))=>match self.shape.stride{
+                1=>self.write(row,u8::try_from(*index).map_err(|_|"enum index overflow")?),
+                2=>self.write(row,*index),4=>self.write(row,u32::from(*index)),_=>Err("invalid enum layout"),
+            },
+            (CVectorKind::Struct,V::Struct(values))|(CVectorKind::Struct,V::Sequence(values))=>{
+                if values.len()!=self.children.len(){return Err("struct cardinality mismatch");}
+                for (child,value) in self.children.iter_mut().zip(values){child.write_nested(row,value)?;}
+                self.mark(row,true)
+            }
+            (CVectorKind::Union,V::Union(tag,value))=>{
+                let selected=usize::from(*tag)+1;
+                if selected>=self.children.len(){return Err("union tag out of range");}
+                self.children[0].write(row,*tag)?;
+                for (index,child) in self.children.iter_mut().enumerate().skip(1){
+                    if index==selected{child.write_nested(row,value)?;}else{child.set_null(row)?;}
+                }
+                self.mark(row,true)
+            }
+            (CVectorKind::List,V::Sequence(values))|(CVectorKind::Array(_),V::Sequence(values))=>{
+                let start=match self.shape.kind{
+                    CVectorKind::Array(n) if n==values.len()=>row*n,
+                    CVectorKind::Array(_)=>return Err("array cardinality mismatch"),
+                    _=>self.list_size,
+                };
+                let end=start.checked_add(values.len()).ok_or("list capacity overflow")?;
+                self.children[0].grow(end)?;
+                for (i,value) in values.iter().enumerate(){self.children[0].write_nested(start+i,value)?;}
+                if self.shape.kind==CVectorKind::List{
+                    self.write(row,DuckListEntry{offset:start as u64,length:values.len() as u64})?;
+                    self.list_size=end;
+                }
+                self.mark(row,true)
+            }
+            (CVectorKind::Map,V::Map(values))=>{
+                let start=self.list_size;let end=start.checked_add(values.len()).ok_or("map capacity overflow")?;
+                self.children[0].grow(end)?;
+                for (i,(k,v)) in values.iter().enumerate(){
+                    let child=&mut self.children[0];child.mark(start+i,true)?;
+                    child.children[0].write_nested(start+i,k)?;child.children[1].write_nested(start+i,v)?;
+                }
+                self.write(row,DuckListEntry{offset:start as u64,length:values.len() as u64})?;
+                self.list_size=end;Ok(())
+            }
+            _=>Err("nested vector layout mismatch"),
+        }
+    }
+    fn write_value(&mut self,row:usize,v:&Value)->VectorResult<()>{
+        if matches!(v,Value::Null){return self.set_null(row);}
+        match v{
+            Value::Nested(schema,bytes)=>{
+                let schema=N::decode_schema(schema).map_err(|_|"invalid nested schema")?;
+                let value=schema.decode_value(bytes).map_err(|_|"invalid nested vector value")?;
+                self.write_nested(row,&value)
+            }
+            Value::Map(k,v,bytes)=>{
+                let schema=nested::catalog_map_schema(T::Map(*k,*v)).ok_or("invalid map schema")?;
+                let value=schema.decode_value(bytes).map_err(|_|"invalid map vector value")?;
+                self.write_nested(row,&value)
+            }
+            Value::BigIntList(v)=>self.write_sequence(row,v.iter().map(|v|v.map_or(Value::Null,|n|Value::Integer(n as i128))),v.len()),
+            Value::UBigIntList(v)=>self.write_sequence(row,v.iter().map(|v|v.map_or(Value::Null,|n|Value::Unsigned(n as u128))),v.len()),
+            Value::BoolList(v)=>self.write_sequence(row,v.iter().map(|v|v.map_or(Value::Null,Value::Boolean)),v.len()),
+            Value::TextList(v)=>self.write_sequence(row,v.iter().map(|v|v.as_ref().map_or(Value::Null,|s|Value::Text(s.clone()))),v.len()),
+            Value::FloatList(v)=>self.write_sequence(row,v.iter().map(|v|v.map_or(Value::Null,Value::Float)),v.len()),
+            Value::DecimalList(v)=>self.write_sequence(row,v.iter().map(|v|v.map_or(Value::Null,Value::Decimal)),v.len()),
+            _=>self.write_scalar(row,v),
+        }
+    }
+}
+pub struct DuckDataChunk{size:usize,vectors:Vec<Box<DuckVector>>}
+impl DuckDataChunk{
+    fn new(types:&[T])->VectorResult<Self>{
+        if types.len()>256{return Err("chunk column limit");}
+        let mut shapes=Vec::with_capacity(types.len());let mut bytes=0usize;
+        for &t in types{
+            let shape=VectorShape::new(t)?;
+            bytes=bytes.checked_add(shape.cost(C_VECTOR_SIZE)?).ok_or("chunk allocation overflow")?;
+            if bytes>C_VECTOR_MAX_BYTES{return Err("chunk allocation budget");}
+            shapes.push(shape);
+        }
+        let vectors=shapes.into_iter().map(|s|DuckVector::new(s,C_VECTOR_SIZE,false).map(Box::new))
+            .collect::<VectorResult<Vec<_>>>()?;
+        Ok(Self{size:0,vectors})
+    }
+    fn from_rows(types:&[T],rows:&[Vec<Value>])->VectorResult<Self>{
+        if rows.len()>C_VECTOR_SIZE{return Err("chunk row limit");}
+        let mut chunk=Self::new(types)?;
+        for (r,row) in rows.iter().enumerate(){
+            if row.len()!=types.len(){return Err("chunk schema mismatch");}
+            for (vector,value) in chunk.vectors.iter_mut().zip(row){vector.write_value(r,value)?;}
+        }
+        chunk.size=rows.len();Ok(chunk)
+    }
+}
+fn vector_failure(message:&str){LAST_ERROR.with(|v|*v.borrow_mut()=message.into());}
+unsafe fn vector_mut<'a>(p:*mut DuckVector)->Option<&'a mut DuckVector>{
+    if p.is_null()||!p.is_aligned(){None}else{unsafe{p.as_mut()}}
+}
+unsafe fn chunk_mut<'a>(p:*mut DuckDataChunk)->Option<&'a mut DuckDataChunk>{
+    if p.is_null()||!p.is_aligned(){None}else{unsafe{p.as_mut()}}
+}
+#[no_mangle]pub extern "C" fn duckdb_vector_size()->u64{C_VECTOR_SIZE as u64}
+#[no_mangle]pub unsafe extern "C" fn duckdb_create_data_chunk(types:*const *mut DuckHandle,n:u64)->*mut DuckDataChunk{
+    let Ok(n)=usize::try_from(n)else{return ptr::null_mut();};
+    if n>256||n!=0&&(types.is_null()||!types.is_aligned()){return ptr::null_mut();}
+    let mut native=Vec::with_capacity(n);
+    for i in 0..n{
+        let Some(t)=(unsafe{logical(*types.add(i))})else{return ptr::null_mut();};native.push(t);
+    }
+    match DuckDataChunk::new(&native){Ok(c)=>Box::into_raw(Box::new(c)),Err(e)=>{vector_failure(e);ptr::null_mut()}}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_destroy_data_chunk(p:*mut *mut DuckDataChunk){
+    if output(p).is_err(){return;}
+    let v=unsafe{ptr::replace(p,ptr::null_mut())};if !v.is_null(){drop(unsafe{Box::from_raw(v)});}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_data_chunk_reset(p:*mut DuckDataChunk){
+    if let Some(c)=unsafe{chunk_mut(p)}{c.size=0;for v in &mut c.vectors{v.reset();}}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_data_chunk_get_column_count(p:*mut DuckDataChunk)->u64{
+    unsafe{chunk_mut(p)}.map_or(0,|c|c.vectors.len() as u64)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_data_chunk_get_size(p:*mut DuckDataChunk)->u64{
+    unsafe{chunk_mut(p)}.map_or(0,|c|c.size as u64)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_data_chunk_set_size(p:*mut DuckDataChunk,n:u64){
+    if let Some(c)=unsafe{chunk_mut(p)}{
+        if n<=C_VECTOR_SIZE as u64{c.size=n as usize;}else{vector_failure("chunk size exceeds vector capacity");}
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_data_chunk_get_vector(p:*mut DuckDataChunk,i:u64)->*mut DuckVector{
+    let Ok(i)=usize::try_from(i)else{return ptr::null_mut();};
+    unsafe{chunk_mut(p)}.and_then(|c|c.vectors.get_mut(i)).map_or(ptr::null_mut(),|v|&mut **v)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_create_vector(t:*mut DuckHandle,capacity:u64)->*mut DuckVector{
+    let (Some(t),Ok(n))=(unsafe{logical(t)},usize::try_from(capacity))else{return ptr::null_mut();};
+    match VectorShape::new(t).and_then(|s|DuckVector::new(s,n,true)){
+        Ok(v)=>Box::into_raw(Box::new(v)),Err(e)=>{vector_failure(e);ptr::null_mut()}
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_destroy_vector(p:*mut *mut DuckVector){
+    if output(p).is_err(){return;}
+    let raw=unsafe{*p};
+    if unsafe{vector_mut(raw)}.is_some_and(|v|v.owned){
+        unsafe{*p=ptr::null_mut();drop(Box::from_raw(raw));}
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_vector_get_column_type(p:*mut DuckVector)->*mut DuckHandle{
+    logical_handle(unsafe{vector_mut(p)}.map(|v|v.shape.ty))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_vector_get_data(p:*mut DuckVector)->*mut c_void{
+    unsafe{vector_mut(p)}.filter(|v|!v.data.is_empty()).map_or(ptr::null_mut(),|v|v.data.as_mut_ptr().cast())
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_vector_get_validity(p:*mut DuckVector)->*mut u64{
+    unsafe{vector_mut(p)}.and_then(|v|v.validity.as_mut()).map_or(ptr::null_mut(),|v|v.as_mut_ptr())
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_vector_ensure_validity_writable(p:*mut DuckVector){
+    if let Some(v)=unsafe{vector_mut(p)}{v.ensure_validity();}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_validity_row_is_valid(p:*mut u64,row:u64)->bool{
+    if p.is_null(){return true;}
+    let Ok(row)=usize::try_from(row)else{return false;};
+    if !p.is_aligned(){return false;}
+    unsafe{*p.add(row/64)&(1u64<<(row%64))!=0}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_validity_set_row_validity(p:*mut u64,row:u64,valid:bool){
+    let Ok(row)=usize::try_from(row)else{return;};
+    if p.is_null()||!p.is_aligned(){return;}
+    let entry=unsafe{&mut *p.add(row/64)};let mask=1u64<<(row%64);
+    if valid{*entry|=mask;}else{*entry&=!mask;}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_validity_set_row_invalid(p:*mut u64,row:u64){unsafe{duckdb_validity_set_row_validity(p,row,false)}}
+#[no_mangle]pub unsafe extern "C" fn duckdb_validity_set_row_valid(p:*mut u64,row:u64){unsafe{duckdb_validity_set_row_validity(p,row,true)}}
+#[no_mangle]pub unsafe extern "C" fn duckdb_vector_assign_string_element_len(p:*mut DuckVector,i:u64,s:*const c_char,len:u64){
+    let (Ok(i),Ok(len),Some(v))=(usize::try_from(i),usize::try_from(len),unsafe{vector_mut(p)})else{return;};
+    if len>crate::text::MAX_BYTES||s.is_null()&&len!=0{vector_failure("invalid vector string length");return;}
+    let bytes=if len==0{&[][..]}else{unsafe{std::slice::from_raw_parts(s.cast::<u8>(),len)}};
+    // Copy first, since the source can refer into the same vector.
+    let bytes=bytes.to_vec();
+    if let Err(e)=v.assign_string(i,&bytes){vector_failure(e);}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_vector_assign_string_element(p:*mut DuckVector,i:u64,s:*const c_char){
+    let Ok(bytes)=(unsafe{c_input(s,crate::text::MAX_BYTES)})else{return;};
+    unsafe{duckdb_vector_assign_string_element_len(p,i,s,bytes.len() as u64)}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_list_vector_get_child(p:*mut DuckVector)->*mut DuckVector{
+    unsafe{vector_mut(p)}.filter(|v|matches!(v.shape.kind,CVectorKind::List|CVectorKind::Map))
+        .and_then(|v|v.children.get_mut(0)).map_or(ptr::null_mut(),|v|&mut **v)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_list_vector_get_size(p:*mut DuckVector)->u64{
+    unsafe{vector_mut(p)}.filter(|v|matches!(v.shape.kind,CVectorKind::List|CVectorKind::Map)).map_or(0,|v|v.list_size as u64)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_list_vector_reserve(p:*mut DuckVector,n:u64)->u32{
+    let (Some(v),Ok(n))=(unsafe{vector_mut(p)},usize::try_from(n))else{return 1;};
+    if !matches!(v.shape.kind,CVectorKind::List|CVectorKind::Map){return 1;}
+    match v.children[0].grow(n){Ok(())=>0,Err(e)=>{vector_failure(e);1}}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_list_vector_set_size(p:*mut DuckVector,n:u64)->u32{
+    let (Some(v),Ok(n))=(unsafe{vector_mut(p)},usize::try_from(n))else{return 1;};
+    if !matches!(v.shape.kind,CVectorKind::List|CVectorKind::Map)||n>v.children[0].capacity{return 1;}
+    v.list_size=n;0
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_struct_vector_get_child(p:*mut DuckVector,i:u64)->*mut DuckVector{
+    let Ok(i)=usize::try_from(i)else{return ptr::null_mut();};
+    unsafe{vector_mut(p)}.filter(|v|matches!(v.shape.kind,CVectorKind::Struct|CVectorKind::Union))
+        .and_then(|v|v.children.get_mut(i)).map_or(ptr::null_mut(),|v|&mut **v)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_array_vector_get_child(p:*mut DuckVector)->*mut DuckVector{
+    unsafe{vector_mut(p)}.filter(|v|matches!(v.shape.kind,CVectorKind::Array(_)))
+        .and_then(|v|v.children.get_mut(0)).map_or(ptr::null_mut(),|v|&mut **v)
+}
+fn result_chunk_count(r:&OwnedResult)->usize{
+    match r.rows.as_deref(){Some(ResultSet::Rows{rows,..})=>rows.len().div_ceil(C_VECTOR_SIZE),_=>0}
+}
+fn result_chunk(r:&OwnedResult,i:usize)->*mut DuckDataChunk{
+    if r.error.is_some()||r.chunk_error.get().is_some(){return ptr::null_mut();}
+    let Some(ResultSet::Rows{rows,..})=r.rows.as_deref()else{return ptr::null_mut();};
+    let Some(start)=i.checked_mul(C_VECTOR_SIZE)else{return ptr::null_mut();};
+    if start>=rows.len(){return ptr::null_mut();}
+    let end=start.saturating_add(C_VECTOR_SIZE).min(rows.len());
+    match DuckDataChunk::from_rows(&r.types,&rows[start..end]){
+        Ok(c)=>Box::into_raw(Box::new(c)),
+        Err(e)=>{let _=r.chunk_error.set(cstring(e));ptr::null_mut()}
+    }
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_result_chunk_count(r:DuckResult)->u64{
+    unsafe{result_state(&r)}.map_or(0,|r|result_chunk_count(r) as u64)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_result_get_chunk(r:DuckResult,i:u64)->*mut DuckDataChunk{
+    let (Some(r),Ok(i))=(unsafe{result_state(&r)},usize::try_from(i))else{return ptr::null_mut();};
+    result_chunk(r,i)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_fetch_chunk(r:DuckResult)->*mut DuckDataChunk{
+    let Some(r)=(unsafe{result_state(&r)})else{return ptr::null_mut();};
+    let Ok(mut next)=r.next_chunk.lock()else{return ptr::null_mut();};
+    let c=result_chunk(r,*next);
+    if !c.is_null(){*next+=1;}c
+}
+#[no_mangle]pub extern "C" fn duckdb_result_is_streaming(_:DuckResult)->bool{false}
+
+#[cfg(test)]
+mod c_chunk_tests{
+    use super::*;
+    #[test]fn result_chunk_has_native_physical_layout_and_owns_its_strings(){
+        unsafe{
+            let mut r=DuckResult::default();
+            let types=Arc::new(vec![T::Integer,T::Varchar,T::BigIntList]);
+            let rows=vec![
+                vec![Value::Integer(-7),Value::Text("a short".into()),Value::BigIntList(vec![Some(2),None].into())],
+                vec![Value::Null,Value::Text("long value longer than twelve".into()),Value::BigIntList(vec![Some(9)].into())],
+            ];
+            let result=ResultSet::Rows{columns:vec!["id".into(),"name".into(),"items".into()],rows};
+            publish_result(&mut r,OwnedResult{rows:Some(Arc::new(result)),types,names:vec![cstring("id"),cstring("name"),cstring("items")],
+                error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new()});
+            assert_eq!(duckdb_result_chunk_count(r),1);
+            let mut chunk=duckdb_fetch_chunk(r);assert!(!chunk.is_null());
+            assert!(duckdb_fetch_chunk(r).is_null());duckdb_destroy_result(&mut r);
+            assert_eq!(duckdb_data_chunk_get_size(chunk),2);
+            let id=duckdb_data_chunk_get_vector(chunk,0);
+            assert_eq!(*duckdb_vector_get_data(id).cast::<i32>(),-7);
+            assert!(!duckdb_validity_row_is_valid(duckdb_vector_get_validity(id),1));
+            let names=duckdb_vector_get_data(duckdb_data_chunk_get_vector(chunk,1)).cast::<DuckStringT>();
+            let long=*names.add(1);assert!(!duckdb_string_is_inlined(long));
+            let bytes=std::slice::from_raw_parts(duckdb_string_t_data(names.add(1)).cast::<u8>(),duckdb_string_t_length(long) as usize);
+            assert_eq!(bytes,b"long value longer than twelve");
+            let list=duckdb_data_chunk_get_vector(chunk,2);
+            assert_eq!(duckdb_list_vector_get_size(list),3);
+            let child=duckdb_list_vector_get_child(list);
+            assert_eq!(*duckdb_vector_get_data(child).cast::<i64>().add(2),9);
+            assert!(!duckdb_validity_row_is_valid(duckdb_vector_get_validity(child),1));
+            duckdb_data_chunk_reset(chunk);assert_eq!(duckdb_data_chunk_get_size(chunk),0);
+            assert_eq!(duckdb_list_vector_get_size(list),0);
+            duckdb_destroy_data_chunk(&mut chunk);assert!(chunk.is_null());
         }
     }
 }
