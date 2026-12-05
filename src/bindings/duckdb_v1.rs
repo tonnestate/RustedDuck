@@ -3320,6 +3320,38 @@ mod tests{
             duckdb_destroy_result(&mut r);duckdb_disconnect(&mut conn);duckdb_close(&mut db);
         }
     }
+    #[test]fn parameter_metadata_uses_join_scopes_and_database_local_scalar_signatures(){
+        use crate::bindings::foreign_scalar::ScalarSpec;
+        unsafe{
+            let(mut db,mut a,mut other,mut isolated)=(ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),ptr::null_mut());
+            assert_eq!(duckdb_open(ptr::null(),&mut db),0);
+            assert_eq!(duckdb_connect(db,&mut a),0);
+            assert_eq!(duckdb_open(ptr::null(),&mut other),0);
+            assert_eq!(duckdb_connect(other,&mut isolated),0);
+            assert_eq!(duckdb_query(a,b"CREATE TABLE t(id BIGINT); CREATE TABLE u(id INTEGER,v DATE)\0".as_ptr().cast(),ptr::null_mut()),0);
+            let mut stmt=ptr::null_mut();
+            let sql=b"SELECT t.id FROM t JOIN u ON t.id=u.id WHERE t.id=? AND u.v=?\0";
+            assert_eq!(duckdb_prepare(a,sql.as_ptr().cast(),&mut stmt),0);
+            assert_eq!((duckdb_param_type(stmt,1),duckdb_param_type(stmt,2)),(5,13));
+            duckdb_destroy_prepare(&mut stmt);
+            {
+                let c=connection(handle_id(a,1).unwrap()).unwrap();
+                c.lock().unwrap().register_foreign_scalars(vec![ScalarSpec{
+                    name:"rd_metadata_c_unique".into(),parameters:vec![T::BigInt,T::Date],varargs:None,result:T::BigInt,
+                    prepare:Arc::new(|_,_|panic!("metadata must never invoke bind callbacks")),
+                }]).unwrap();
+            }
+            let sql=b"SELECT rd_metadata_c_unique(?,?)\0";
+            assert_eq!(duckdb_prepare(a,sql.as_ptr().cast(),&mut stmt),0);
+            assert_eq!((duckdb_param_type(stmt,1),duckdb_param_type(stmt,2)),(5,13));
+            duckdb_destroy_prepare(&mut stmt);
+            assert_eq!(duckdb_prepare(isolated,sql.as_ptr().cast(),&mut stmt),0);
+            assert_eq!((duckdb_param_type(stmt,1),duckdb_param_type(stmt,2)),(0,0));
+            duckdb_destroy_prepare(&mut stmt);
+            duckdb_disconnect(&mut isolated);duckdb_close(&mut other);
+            duckdb_disconnect(&mut a);duckdb_close(&mut db);
+        }
+    }
     #[test]fn parameter_metadata_infers_snapshot_types_without_running_sql(){
         unsafe{
             let(mut db,mut a,mut b)=(ptr::null_mut(),ptr::null_mut(),ptr::null_mut());
