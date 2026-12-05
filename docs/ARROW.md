@@ -189,16 +189,71 @@ SQL three-valued logic. Safe top-level conjunctions may push only their
 supported parts. OR and NOT require exact supported children; native
 residual evaluation always checks the complete filter.
 
-These new stateful operators are opt-in through the existing explicit
+These stateful operators are opt-in through the existing explicit
 streaming interfaces (Rust, C, Python, Node). Ordinary SQL retains its
 native execution path for these plans pending runtime differential
-validation. JOIN, set operations, windows, grouping sets, HAVING,
-DISTINCT ON, nonprojected sort keys, volatile expressions and subqueries
-remain outside this streaming implementation.
+validation. The additional operator coverage and limits are listed below.
 
 Source regression fixtures cover cross-batch grouping, aggregate
 DISTINCT, AVG, empty groups, decimal values, global ordering and safe
 partial predicates, plus comparison with native typed query results.
+
+## Compound plans, joins, windows and external sorting
+
+The explicit streaming planner composes UNION [ALL], INTERSECT [ALL]
+and EXCEPT [ALL] with native lossless schema alignment, including
+UNION [ALL] BY NAME, missing-column NULLs and deterministic scalar
+SELECT/VALUES operands. UNION ALL concatenates branches without a
+growing set state; other forms retain bounded canonical key sets or
+right-side multiplicities. Global ORDER BY, LIMIT and OFFSET apply
+after the compound operator. A compound stream is bounded to 64 set
+nodes and 64 levels; CTE-scoped and other unsupported branch shapes
+remain on the general executor.
+
+Two-relation INNER, LEFT, RIGHT, FULL OUTER, SEMI and ANTI JOINs with
+admitted equality and comparison conditions stream probe blocks
+against an immutable build-side snapshot. RIGHT is lowered to LEFT
+while preserving projection order. FULL retains a matched bit per
+build occurrence and emits unmatched build rows only after all probe
+blocks are consumed; WHERE does not determine ON match membership.
+Self-joins use distinct internal relation keys. Join fanout controls
+the probe block size and remains subject to native resource limits.
+Build sources may be materialized; the implementation is not a
+partitioned external hash join. The join path currently reads complete
+probe schemas rather than pushing a join-specific projection.
+
+Unordered windows support ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK,
+CUME_DIST and admitted constant-offset LAG, including PARTITION BY.
+Partition counters and LAG buffers survive across source batches.
+An internal window ORDER BY, LEAD, explicit frames, FILTER, dynamic
+offset/default and IGNORE NULLS need additional execution machinery.
+
+Global ORDER BY over admitted projected outputs uses bounded top-K
+for small limits, and switches to external sorted runs under memory
+pressure. Unbounded sorts can spill instead of accumulating their
+entire result in RAM. The temporary IPC sorter uses private random
+directories, exclusive file creation, a nominal 8 MiB run memory
+target, at most 128 runs and 1 GiB of encoded spill data. The k-way
+merge retains bounded input batches and restores native integer
+value variants. The reader owns its temporary files and removes
+them on drop, completion or a reported iterator error. Unix private
+directory/file permissions are applied; abnormal process termination
+can leave temporary files for system cleanup.
+
+These additions cover the explicit Rust reader and the existing
+C, Python and Node streaming adapters without new dependencies.
+GROUP BY/DISTINCT/set hash states and join build snapshots do not
+yet spill. General multi-relation plans, ordered/framed windows,
+grouping sets, HAVING, DISTINCT ON, hidden sort keys, CTEs and subqueries
+remain outside the admitted streaming subset. Complete DuckDB ABI
+and language API compatibility is not established.
+
+Native differential regression fixtures cover duplicate and NULL bag
+multiplicities, BY NAME alignment, all six two-way join kinds,
+unmatched FULL JOIN occurrences, partitioned windows and scalar
+operands. A separate forced-spill test covers merging, exact COUNT
+value variants and temporary-file cleanup. Build and execution are
+not yet verified.
 
 ## Type scope
 
@@ -243,8 +298,8 @@ not retained by the native UTC domain.
 
 Untyped Arrow Null imports as nullable INTEGER; its original Null
 schema is not retained. Remaining gaps include other physical encodings
-and logical domains, streaming for joins, set operations, windows and other remaining plans,
-external spill for stateful operators and repeatable one-shot sources,
+and logical domains, streaming for remaining complex joins, compound scopes and ordered/framed windows,
+external spill for hash states and join builds, and repeatable one-shot sources,
 full provider pushdown coverage and complete DuckDB registration semantics,
 DuckDB-specific Arrow C ABI and remaining language-binding parity,
 zero-copy support for additional physical types and native word-mask normalization,
