@@ -6,6 +6,7 @@ use std::collections::{BTreeMap,BTreeSet,VecDeque};
 mod normal;
 use normal::NormalCache;
 pub mod incremental;
+mod quotient;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Gf3Error{InvalidShape,WorkBudget,StateBudget,Invariant}
@@ -144,6 +145,10 @@ pub struct ReachStats{
     pub indexed_target_cache_hits:usize,
     /// Exact target results admitted to that index's current-state cache.
     pub indexed_target_cache_entries:usize,
+    pub quotient_prefix_reused:usize,
+    pub quotient_columns_reused:usize,
+    pub quotient_plan_hits:usize,
+    pub quotient_plan_builds:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
