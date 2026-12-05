@@ -447,6 +447,67 @@ slot remapping, and sparse quotient projection across a retained
 elimination sequence. Native execution and performance measurements
 remain outstanding.
 
+### Delta lifting and adaptive execution
+
+Keep the last verified saturated-pair choices and the exact missing
+vector m that they represent. Given a new residual witness, let m'
+be its remaining original-coordinate target. The pair witness need
+only repair the difference d=m'-m. Compute the triangular trace T(d),
+using sparse unit responses when fewer ambient coordinates changed
+than there are saturated directions. The unit traces and quotient
+unit projections are computed together in one preparation pass.
+
+For the highest nonzero trace coordinate i, the new pair contribution
+must equal the old contribution plus T(d)_i modulo three. Choose one
+of the four Boolean pair assignments attaining that residue. Subtract
+the difference of the chosen original columns and their precomputed
+traces. Because a consumed pair has zero trace in all later
+coordinates, this repair cannot reintroduce an already cleared
+higher coordinate. Continue until the trace vanishes. The original
+difference must also vanish before publishing the new lifting state.
+Infeasible queries and lifting budget failures do not replace the
+last exact pair witness. Reuse across edits requires an unchanged
+complete elimination sequence and unchanged consumed original
+columns. The public API still verifies the returned witness against
+current stable IDs and original values.
+
+For s changed ambient coordinates and h affected pair decisions,
+admitted sparse algebraic repair costs O(s+h) charged bitplane
+operations. h can exceed s when directions are nonorthogonal.
+Returning a full witness, cloning pair choices and independent
+verification still require scans; the full query is not claimed to
+have this sparse complexity. Dense differences use the ordinary
+linear trace calculation.
+
+IncrementalReach::solve_adaptive(target) now shares a single work
+counter between planning and execution. Cached targets, out-of-span
+targets, Boolean basis representations and independent systems use
+the existing affine path. Otherwise a valid prepared nonempty
+quotient is preferred. Without a prepared plan, an optional
+projective-pair probe is admitted when nullity is at least eight and
+the column scan fits one eighth of remaining work. Collinearity in
+the maintained basis is equivalent to collinearity in the original
+span. A discovered pair selects saturation; no pair selects the
+affine path. The already computed target reduction is passed to the
+affine solver rather than charged twice. The threshold is a
+conservative heuristic, not a measured cost model. Resource errors
+are returned as errors; the planner does not retry another route
+with a fresh budget. Existing explicit solve and solve_saturated
+entry points remain available.
+
+Diagnostics include quotient_lift_delta_coordinates,
+quotient_lift_full_trace_steps, quotient_lift_pairs_changed,
+quotient_lift_pairs_reused, quotient_lift_delta_hits,
+adaptive_basis_queries, adaptive_saturation_queries,
+adaptive_plan_probes and adaptive_prepared_hits.
+
+Prepared regressions cover one changed direction among 32 independent
+saturated pairs, all 81 ordered target transitions in a two-direction
+nonorthogonal example, state retention after infeasible targets and
+stable-ID edits, exact adaptive routing, and a three-unit budget
+that detects duplicate initial reduction. Native execution has not
+been performed.
+
 ## Structural consequences and validation scope
 
 Basis-independent normal forms have prepared regressions for all
