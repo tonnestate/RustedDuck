@@ -202,6 +202,8 @@ pub enum UnifiedCommand<'a>{
     Knowledge(&'a str),
     /// Capture one staged SQL SELECT as immutable historical evidence.
     CaptureSql{sql:&'a str,branch:&'a str,expected:CommitId},
+    /// Explicit source refresh request using the native JSON revision schema.
+    RefreshSql(&'a str),
 }
 #[derive(Debug)]
 pub enum UnifiedReply{SqlAffected(usize),Knowledge(String)}
@@ -334,7 +336,7 @@ impl UnifiedDatabase{
         let mut request_bytes=0usize;
         for cmd in commands{
             let text=match cmd{
-                UnifiedCommand::Sql(s)|UnifiedCommand::Knowledge(s)=>s,
+                UnifiedCommand::Sql(s)|UnifiedCommand::Knowledge(s)|UnifiedCommand::RefreshSql(s)=>s,
                 UnifiedCommand::CaptureSql{sql,branch,..}=>{
                     charge(&mut request_bytes,branch.len(),b.max_request_bytes,"unified request bytes")?;
                     if branch.len()>l.archive.max_string_bytes{return Err(UnifiedError::Limit("branch name"));}
@@ -345,8 +347,8 @@ impl UnifiedDatabase{
             if text.len()>b.json.max_request_bytes{return Err(UnifiedError::Limit("unified member bytes"));}
         }
         let sequence=expected.sequence.checked_add(1).ok_or(UnifiedError::Limit("unified sequence"))?;
-        let has_sql=commands.iter().any(|c|matches!(c,UnifiedCommand::Sql(_)|UnifiedCommand::CaptureSql{..}));
-        let has_knowledge=commands.iter().any(|c|matches!(c,UnifiedCommand::Knowledge(_)|UnifiedCommand::CaptureSql{..}));
+        let has_sql=commands.iter().any(|c|matches!(c,UnifiedCommand::Sql(_)|UnifiedCommand::CaptureSql{..}|UnifiedCommand::RefreshSql(_)));
+        let has_knowledge=commands.iter().any(|c|matches!(c,UnifiedCommand::Knowledge(_)|UnifiedCommand::CaptureSql{..}|UnifiedCommand::RefreshSql(_)));
         let mut db=if has_sql{Some(load_sql(&self.root,self.head,l)?)}else{None};
         let mut store=if has_knowledge{Some(load_knowledge(&self.root,self.head,l)?)}else{None};
         let point=store.as_ref().map(VersionStore::savepoint);
@@ -367,6 +369,13 @@ impl UnifiedDatabase{
                 UnifiedCommand::CaptureSql{sql,branch,expected}=>{
                     let response=bridge::capture(db.as_mut().expect("SQL staging"),store.as_mut().expect("knowledge staging"),
                         branch,*expected,sql,l,b.max_new_payload_bytes-payload_bytes,
+                        b.json.max_response_bytes.min(b.max_response_bytes-response_bytes))?;
+                    charge(&mut response_bytes,response.len(),b.max_response_bytes,"unified response bytes")?;
+                    UnifiedReply::Knowledge(response)
+                }
+                UnifiedCommand::RefreshSql(request)=>{
+                    let response=freshness::refresh(db.as_mut().expect("SQL staging"),store.as_mut().expect("knowledge staging"),
+                        request,l,b.max_new_payload_bytes-payload_bytes,
                         b.json.max_response_bytes.min(b.max_response_bytes-response_bytes))?;
                     charge(&mut response_bytes,response.len(),b.max_response_bytes,"unified response bytes")?;
                     UnifiedReply::Knowledge(response)
