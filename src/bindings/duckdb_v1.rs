@@ -1220,7 +1220,7 @@ impl VectorShape{
             Interval=>std::mem::size_of::<DuckInterval>(),
             Varchar|Blob=>std::mem::size_of::<DuckStringT>(),
             Decimal(d)=>match d.width(){1..=4=>2,5..=9=>4,10..=18=>8,_=>16},
-            BitString=>return Err("BIT physical layout is not supported"),
+            BitString=>std::mem::size_of::<DuckStringT>(),
             _=>{
                 let schema=nested::catalog_schema(t).map_err(|_|"invalid vector schema")?;
                 return Self::from_schema(t,&schema);
@@ -1304,7 +1304,7 @@ impl DuckVector{
     }
     fn assign_string(&mut self,row:usize,bytes:&[u8])->VectorResult<()>{
         if row>=self.capacity||self.shape.stride!=std::mem::size_of::<DuckStringT>()||
-            !(matches!(self.shape.ty,T::Varchar|T::Blob)||self.shape.kind==CVectorKind::Json){
+            !(matches!(self.shape.ty,T::Varchar|T::Blob|T::BitString)||self.shape.kind==CVectorKind::Json){
             return Err("not a string vector");
         }
         let length=u32::try_from(bytes.len()).map_err(|_|"string length overflow")?;
@@ -1387,6 +1387,7 @@ impl DuckVector{
             Uuid=>if let Value::Uuid(n)=v{self.write(row,huge((*n^(1u128<<127)) as i128))}else{Err("invalid UUID vector cell")},
             Varchar=>if let Value::Text(s)=v{self.assign_string(row,s.as_bytes())}else{Err("invalid VARCHAR vector cell")},
             Blob=>if let Value::Blob(b)=v{self.assign_string(row,b)}else{Err("invalid BLOB vector cell")},
+            BitString=>if let Value::BitString(b)=v{self.assign_string(row,&export_bit(b).ok_or("invalid native BIT value")?)}else{Err("invalid BIT vector cell")},
             _=>Err("unsupported physical scalar vector type"),
         }
     }
@@ -1762,6 +1763,7 @@ impl DuckVector{
             Uuid=>Value::Uuid((signed(self.read::<DuckHugeInt>(row)?) as u128)^(1u128<<127)),
             Varchar=>Value::Text(String::from_utf8(self.read_bytes(row)?).map_err(|_|"invalid VARCHAR UTF-8")?.into()),
             Blob=>Value::Blob(self.read_bytes(row)?.into()),
+            BitString=>Value::BitString(import_bit(&self.read_bytes(row)?).ok_or("invalid C BIT value")?.into_bytes().into()),
             _=>return Err("unsupported physical scalar vector type"),
         })
     }
@@ -2315,6 +2317,67 @@ mod c_pending_catalog_tests{
             let name=duckdb_table_description_get_column_name(d,0);assert_eq!(CStr::from_ptr(name).to_bytes(),b"id");duckdb_free(name.cast());
             duckdb_table_description_destroy(&mut d);assert!(d.is_null());
         }
+    }
+}
+
+// DuckDB BIT uses a one-byte leading padding count followed by MSB-first
+// payload bytes with one-filled leading padding. The native codec uses
+// a four-byte length and zero-filled trailing padding instead.
+#[repr(C)]pub struct DuckBit{pub data:*mut u8,pub size:u64}
+fn import_bit(bytes:&[u8])->Option<crate::bitstring::BitString>{
+    let (&padding,payload)=bytes.split_first()?;
+    if padding>7||payload.is_empty(){return None;}
+    let n=payload.len().checked_mul(8)?.checked_sub(padding as usize)?;
+    if n==0||n>crate::bitstring::MAX_BITS{return None;}
+    let mask=if padding==0{0}else{0xffu8<<(8-padding)};
+    if payload[0]&mask!=mask{return None;}
+    let mut value=crate::bitstring::BitString::zeroed(n).ok()?;
+    for i in 0..n{
+        let at=i+padding as usize;
+        if payload[at/8]&(0x80>>(at%8))!=0{value.set(i,true).ok()?;}
+    }
+    Some(value)
+}
+fn export_bit(bytes:&[u8])->Option<Vec<u8>>{
+    let value=crate::bitstring::BitString::from_bytes(bytes).ok()?;
+    let n=value.len();let padding=(8-n%8)%8;
+    let mut out=vec![0;1+n.div_ceil(8)];out[0]=padding as u8;
+    if padding!=0{out[1]=0xffu8<<(8-padding);}
+    for i in 0..n{
+        if value.get(i)==Some(true){let at=i+padding;out[1+at/8]|=0x80>>(at%8);}
+    }
+    Some(out)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_create_bit(input:DuckBit)->*mut DuckValue{
+    let Ok(n)=usize::try_from(input.size)else{return ptr::null_mut();};
+    if input.data.is_null()||n==0||n>crate::text::MAX_BYTES{return ptr::null_mut();}
+    let bytes=unsafe{std::slice::from_raw_parts(input.data,n)};
+    import_bit(bytes).map_or(ptr::null_mut(),|v|make_value(Some(T::BitString),Value::BitString(v.into_bytes().into())))
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_get_bit(value:*mut DuckValue)->DuckBit{
+    let bytes=match unsafe{owned_value(value)}.map(|v|&v.value){
+        Some(Value::BitString(bytes))=>export_bit(bytes),
+        Some(Value::Text(s))=>crate::bitstring::BitString::parse(s).ok().and_then(|v|export_bit(v.as_bytes())),
+        _=>None,
+    };
+    let Some(bytes)=bytes else{return DuckBit{data:ptr::null_mut(),size:0};};
+    let data=allocated(&bytes,false).cast::<u8>();
+    DuckBit{data,size:if data.is_null(){0}else{bytes.len() as u64}}
+}
+#[cfg(test)]
+mod c_bit_tests{
+    use super::*;
+    #[test]fn bit_wire_and_vector_roundtrip(){
+        for n in 1..=33{
+            let text=(0..n).map(|i|if i%3==0{'1'}else{'0'}).collect::<String>();
+            let native=crate::bitstring::BitString::parse(&text).unwrap();
+            let wire=export_bit(native.as_bytes()).unwrap();
+            assert_eq!(import_bit(&wire).unwrap(),native);
+            let mut vector=DuckVector::new(VectorShape::new(T::BitString).unwrap(),1,true).unwrap();
+            let value=Value::BitString(native.into_bytes().into());
+            vector.write_value(0,&value).unwrap();assert_eq!(vector.read_value(0).unwrap(),value);
+        }
+        assert!(import_bit(&[3,0x01]).is_none());
     }
 }
 
