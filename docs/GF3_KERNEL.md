@@ -562,6 +562,78 @@ requiring ten local solves rather than fifty. Feasibility-only
 batches perform zero lifting steps. These are structural expectations;
 native execution and performance measurements remain outstanding.
 
+### Symbolic reachable target spaces
+
+`IncrementalReach::compile_target_space()` returns an immutable
+`gf3::symbolic::TargetSpace` snapshot and compilation statistics.
+The snapshot supports exact membership and exact distinct-target
+cardinality, independently of later edits to the source index.
+
+Let H be the saturated subspace of dimension k and let Q denote
+the quotient projection. The residual affine basis decomposes
+into independent coordinate factors. In a factor of rank r, the
+independent pivot variables contribute the Boolean cube B={0,1}^r.
+For every remaining free column c, the reachable set updates by
+
+    S <- S union (S+c), initially S=B.
+
+Dependent factors use reduced ordered ternary decision diagrams.
+A node tests one ternary coordinate with three outgoing branches.
+Identical children eliminate that node; equal full node records
+are interned. Translation rotates the appropriate branches and
+recursively translates the children; Boolean union uses a memoized
+ordered apply operation. Both are exact. Missing levels allow all
+three coordinate values. Independent Boolean factors remain implicit,
+and a full ternary factor becomes an implicit full-space factor.
+Compilation stops with StateBudget or WorkBudget if a cap is
+exceeded; it never exposes a partially compiled target space as exact.
+
+Within one compilation, the exact key (rank, sorted multiset of
+densely renumbered free columns) identifies reusable local diagrams.
+Duplicate column occurrences remain in the multiset. The immutable
+diagram and its cardinality are shared via Arc while each factor
+retains its own coordinate map. This covers identical ordered
+coordinate patterns, not arbitrary graph isomorphisms or basis changes.
+The aggregate max_states bound counts all distinct nonterminal nodes
+allocated during compilation, including intermediate nodes.
+Unreachable intermediate nodes are discarded on finishing a diagram.
+The per-operation memo tables are also bounded. Fully independent
+Boolean cubes and already saturated quotient directions require no
+decision nodes and work with max_states=0.
+
+For distinct local factor cardinalities N_i (one per independent
+factor occurrence), the original reachable target cardinality is
+
+    |R| = 3^k * product_i N_i.
+
+A shared diagram still contributes its count once per independent
+factor occurrence. Counts are evaluated on the diagram DAG,
+multiplying each edge contribution by 3 for each skipped level.
+A checked four-limb unsigned TargetCount covers every possible
+width-128 cardinality, since 3^128 < 2^203. Its decimal Display,
+limbs and checked as_u128 conversion expose the exact count without
+a floating-point approximation. These are counts of distinct
+reachable targets, NOT counts of Boolean assignments, bag rows or
+witnesses. Membership projects a supplied target, reduces it in the
+prepared residual bases, and checks its factor diagrams. It does
+not rerun the Boolean solver or enumerate the target space.
+
+Diagnostics: symbolic_factors, symbolic_boolean_dimensions,
+symbolic_full_dimensions, symbolic_nodes_built,
+symbolic_nodes_retained and symbolic_shared_factors. Node diagnostics
+count distinct allocated or retained nonterminal records, not the
+number of represented target vectors or allocator bytes.
+
+Prepared tests cover full-width 3^128 and 2^128 spaces with zero
+decision nodes; a mixed 128-dimensional fixture with 32 saturated
+directions, 32 independent Boolean directions and 32 seven-element
+rank-two factors, representing 3^32 * 2^32 * 7^32 distinct targets
+using one shared three-node dependent diagram; exact count and
+membership checks on all 729 three-column width-two systems
+(6,561 targets); 729 factor-level translation comparisons; snapshot
+isolation and compilation budget rejection. Native execution and
+runtime or memory benchmarks remain outstanding.
+
 ## Structural consequences and validation scope
 
 Basis-independent normal forms have prepared regressions for all
