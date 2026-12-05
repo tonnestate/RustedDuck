@@ -329,25 +329,42 @@ impl ArrowSqlScan{
             // The residual proved that every row survives. Reuse
             // original Arrow buffers for a contiguous output slice when
             // native logical normalization leaves physical values intact.
-            let shared=if export&&all{self.shared_output(&block,skip,rows.len())}else{None};
+            let shared=if export&&all{Some(self.shared_output(&block,skip,&rows)?)}else{None};
             return Ok(Some((rows,shared)));
         }
     }
-    fn shared_output(&self,block:&RecordBatch,start:usize,len:usize)->Option<RecordBatch>{
-        let mut arrays=Vec::with_capacity(self.types.len());
+    fn shared_output(&self,block:&RecordBatch,start:usize,rows:&[Vec<Value>])->Result<RecordBatch,DatabaseError>{
+        let len=rows.len();
+        if len.saturating_mul(self.types.len())>MAX_CELLS{return Err(error("Arrow result cell limit"));}
+        let mut arrays=Vec::with_capacity(self.types.len());let mut bytes=0usize;let mut payload=0usize;
         for (i,&j) in self.output_indices.iter().enumerate(){
             let a=block.column(j);
-            if a.data_type()!=self.output.field(i).data_type(){return None;}
-            // Nested and special codecs can normalize payloads. Share
-            // only the exact scalar domains whose logical values are
-            // known to match the producer after native validation.
-            if !matches!(self.types[i],T::TinyInt|T::SmallInt|T::Integer|T::BigInt|T::UTinyInt|T::USmallInt|T::UInteger|T::UBigInt|
-                T::Boolean|T::Date|T::Time|T::Timestamp|T::TimestampS|T::TimestampMs|T::TimestampNs|T::TimestampTz|T::Varchar|T::Blob|T::Decimal(_)|T::HugeInt|T::UHugeInt|T::Uuid|T::Interval){
-                return None;
-            }
-            arrays.push(a.slice(start,len));
+            // Share only exact public scalar representations after
+            // validation and proof that all block rows survived.
+            // Every other output is independently converted, not a
+            // reason to copy the entire mixed record batch.
+            let exact=a.data_type()==self.output.field(i).data_type()&&matches!(self.types[i],
+                T::TinyInt|T::SmallInt|T::Integer|T::BigInt|T::UTinyInt|T::USmallInt|T::UInteger|T::UBigInt|
+                T::Boolean|T::Date|T::Time|T::Timestamp|T::TimestampS|T::TimestampMs|T::TimestampNs|T::TimestampTz|
+                T::Varchar|T::Blob|T::Decimal(_)|T::HugeInt|T::UHugeInt|T::Uuid|T::Interval);
+            let float_exact=a.data_type()==self.output.field(i).data_type()&&match self.types[i]{
+                T::Float=>a.as_any().downcast_ref::<Float32Array>().is_some_and(|f|(start..start+len).all(|r|f.is_null(r)||
+                    f.value(r).to_bits()==crate::numeric::float_from_key(crate::numeric::float_key(f.value(r))).to_bits())),
+                T::Double=>a.as_any().downcast_ref::<Float64Array>().is_some_and(|f|(start..start+len).all(|r|f.is_null(r)||
+                    f.value(r).to_bits()==crate::numeric::double_from_key(crate::numeric::double_key(f.value(r))).to_bits())),
+                _=>false,
+            };
+            let output=if exact||float_exact{a.slice(start,len)}else{
+                let values=rows.iter().map(|r|r[i].clone()).collect::<Vec<_>>();
+                payload=values.iter().map(payload_bytes).fold(payload,usize::saturating_add);
+                if payload>MAX_BATCH_BYTES{return Err(error("Arrow batch payload limit"));}
+                array(self.types[i],&values).map_err(arrow_error)?
+            };
+            bytes=bytes.saturating_add(output.get_array_memory_size());
+            if bytes>MAX_BATCH_BYTES{return Err(error("Arrow batch byte limit"));}
+            arrays.push(output);
         }
-        RecordBatch::try_new(self.output.clone(),arrays).ok()
+        RecordBatch::try_new(self.output.clone(),arrays).map_err(arrow_error)
     }
     pub(in crate::database) fn collect_sql(mut self)->Result<(Vec<T>,ResultSet),DatabaseError>{
         let mut rows=Vec::new();
@@ -440,6 +457,20 @@ mod tests{
         // Complex aggregates still use the full independent snapshot.
         let ResultSet::Rows{rows,..}=c.execute("SELECT COUNT(*) FROM input").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Count(6)]]);
+    }
+    #[test]
+    fn mixed_stream_converts_only_noncanonical_columns(){
+        let x=Int64Array::from(vec![1,2,3]);let ptr=x.values().as_ptr();
+        let f=Float64Array::from(vec![-0.0,1.0,2.0]);
+        let schema=Arc::new(Schema::new(vec![Field::new("x",DataType::Int64,true),Field::new("f",DataType::Float64,true)]));
+        let batch=RecordBatch::try_new(schema.clone(),vec![Arc::new(x),Arc::new(f)]).unwrap();
+        let source=Arc::new(Source{schema,batches:vec![batch],requests:Arc::new(Mutex::new(Vec::new())),reads:Arc::new(AtomicUsize::new(0))});
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.register_arrow_source("input",source).unwrap();
+        let batch=c.query_arrow_stream("SELECT x,f FROM input").unwrap().next().unwrap().unwrap();
+        assert_eq!(batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ptr(),ptr);
+        let f=batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+        assert_eq!(f.value(0).to_bits(),0.0f64.to_bits());
     }
     #[test]
     fn streaming_scalar_output_retains_contiguous_producer_values(){
