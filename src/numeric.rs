@@ -693,7 +693,7 @@ pub(crate) enum MathFunction{
     Pow,Sqrt,Cbrt,Exp,Ln,Log2,Log10,Sin,Cos,Tan,Asin,Acos,Atan,Atan2,
     Sinh,Cosh,Tanh,Asinh,Acosh,Atanh,Cot,Degrees,Radians,Even,
     IsFinite,IsInf,IsNan,Signbit,
-    Divide,IntDivide,Fdiv,Fmod,NextAfter,Pi,Gamma,Lgamma,Greatest,Least,
+    Divide,IntDivide,Fdiv,Fmod,NextAfter,Pi,Gamma,Lgamma,Greatest,Least,BitCount,
 }
 impl MathFunction{
     pub(crate) fn parse(s:&str)->Option<Self>{
@@ -725,7 +725,7 @@ impl MathFunction{
             Cot=>"cot",Degrees=>"degrees",Radians=>"radians",Even=>"even",
             IsFinite=>"isfinite",IsInf=>"isinf",IsNan=>"isnan",Signbit=>"signbit",
             Divide=>"/",IntDivide=>"divide",Fdiv=>"fdiv",Fmod=>"fmod",NextAfter=>"nextafter",
-            Pi=>"pi",Gamma=>"gamma",Lgamma=>"lgamma",Greatest=>"greatest",Least=>"least",
+            Pi=>"pi",Gamma=>"gamma",Lgamma=>"lgamma",Greatest=>"greatest",Least=>"least",BitCount=>"bit_count",
         }
     }
     pub(crate) fn accepts_arity(self,n:usize)->bool{
@@ -881,5 +881,32 @@ mod extended_numeric_tests{
         assert_eq!(Lgamma.float_value(2.0,0.0,0),Ok(0.0));
         assert_eq!(NextAfter.float_value(1.0,2.0,0).unwrap().to_bits(),1.0f64.to_bits()+1);
         assert_eq!(libm::nextafterf(1.0,2.0).to_bits(),1.0f32.to_bits()+1);
+    }
+}
+
+/// Count set bits in the signed integer's fixed-width two's complement
+/// representation, rather than in its mathematical magnitude.
+pub(crate) fn signed_bit_count(value:i128,width:u32)->Option<u32>{
+    Some(match width{
+        8=>(i8::try_from(value).ok()? as u8).count_ones(),
+        16=>(i16::try_from(value).ok()? as u16).count_ones(),
+        32=>(i32::try_from(value).ok()? as u32).count_ones(),
+        64=>(i64::try_from(value).ok()? as u64).count_ones(),
+        _=>return None,
+    })
+}
+
+#[cfg(test)]
+mod integer_bit_count_tests{
+    use super::*;
+    #[test]
+    fn signed_width_is_not_magnitude(){
+        for width in [8,16,32,64]{
+            assert_eq!(signed_bit_count(-1,width),Some(width));
+            assert_eq!(signed_bit_count(0,width),Some(0));
+            assert_eq!(signed_bit_count(31,width),Some(5));
+            assert_eq!(signed_bit_count(-(1i128<<(width-1)),width),Some(1));
+        }
+        assert_eq!(signed_bit_count(128,8),None);
     }
 }
