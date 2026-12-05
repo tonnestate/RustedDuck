@@ -81,6 +81,12 @@ pub struct ReachStats{
     pub contracted_free_variables:usize,
     pub propagation_rows:usize,
     pub propagation_conflicts:usize,
+    /// Number of original affine components that split after propagation.
+    pub dynamic_splits:usize,
+    /// Number of child components produced by those splits.
+    pub dynamic_components:usize,
+    /// Largest remaining free dimension sent to a residual search.
+    pub peak_search_nullity:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
@@ -332,7 +338,23 @@ fn solve_affine_component(system:&AffineSystem,selected:&mut [bool],
     }
     if system.free_columns.is_empty(){return Ok(false);}
     let Some(reduced)=propagate(system,stats,l)?else{return Ok(false);};
-    if !solve_reduced_component(&reduced.system,selected,stats,l)?{return Ok(false);}
+    let remaining=&reduced.system;
+    if remaining.target.twos==0||remaining.free_columns.len()==system.free_columns.len(){
+        if !solve_reduced_component(remaining,selected,stats,l)?{return Ok(false);}
+    }else{
+        // Propagation has reached a fixed point. Partitioning does not
+        // change any row's incident variables, so no additional local
+        // propagation pass is necessary. Process each child separately
+        // and lift only after every child has an exact witness.
+        let groups=affine_partition(remaining,stats,l)?;
+        if groups.len()>1{
+            stats.dynamic_splits+=1;
+            stats.dynamic_components+=groups.len();
+        }
+        for group in &groups{
+            if !solve_reduced_component(group,selected,stats,l)?{return Ok(false);}
+        }
+    }
     reduced.lift(system,selected,stats,l)?;
     Ok(true)
 }
@@ -344,6 +366,7 @@ fn solve_reduced_component(system:&AffineSystem,selected:&mut [bool],
     }
     if system.free_columns.is_empty(){return Ok(false);}
     let nullity=system.free_columns.len();
+    stats.peak_search_nullity=stats.peak_search_nullity.max(nullity);
     let rank=system.pivot_columns.len();
     let assignments=u32::try_from(nullity).ok().and_then(|d|1usize.checked_shl(d));
     let state_bound=3usize.saturating_pow(rank as u32);
@@ -392,14 +415,11 @@ fn solve_reduced_component(system:&AffineSystem,selected:&mut [bool],
     Ok(true)
 }
 
-fn residual_search(columns:&[Column],target:TritVector,selected:&mut [bool],
-    stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
-    let Some(system)=linear(columns,target,stats,l)?else{return Ok(false);};
-    if system.target.twos==0{
-        install_pivots(&system,system.target,selected);
-        return Ok(true);
-    }
-    if system.free_columns.is_empty(){return Ok(false);}
+/// Partition the current affine support, never the pre-contraction
+/// graph. Coefficient cancellation and fixed substitutions can remove
+/// edges, so a previous connected component need not remain connected.
+fn affine_partition(system:&AffineSystem,stats:&mut ReachStats,l:ReachLimits)
+    ->Result<Vec<AffineSystem>,Gf3Error>{
     // In the independent column basis, each pivot variable appears
     // only in its own coordinate. A free column joins exactly the
     // coordinates in its fundamental circuit. Disjoint coordinate
@@ -434,8 +454,20 @@ fn residual_search(columns:&[Column],target:TritVector,selected:&mut [bool],
         let p=find(&mut parent,bits.trailing_zeros() as usize);
         groups.get_mut(&p).ok_or(Gf3Error::Invariant)?.free_columns.push((index,value));
     }
+    Ok(groups.into_values().collect())
+}
+
+fn residual_search(columns:&[Column],target:TritVector,selected:&mut [bool],
+    stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
+    let Some(system)=linear(columns,target,stats,l)?else{return Ok(false);};
+    if system.target.twos==0{
+        install_pivots(&system,system.target,selected);
+        return Ok(true);
+    }
+    if system.free_columns.is_empty(){return Ok(false);}
+    let groups=affine_partition(&system,stats,l)?;
     stats.affine_components+=groups.len();
-    for group in groups.values(){
+    for group in &groups{
         if !solve_affine_component(group,selected,stats,l)?{return Ok(false);}
     }
     Ok(true)
@@ -829,6 +861,56 @@ mod tests{
                 if actual{assert!(verify_boolean(2,&original,target,&selected));}
             }
         }}}
+    }
+    #[test]
+    fn forced_bridge_exposes_sixteen_independent_residuals(){
+        // Initially one free column touches every row. Its last coordinate
+        // forces it to one. The remaining 48 free choices split into 16
+        // independent triples, each of which can satisfy its own row.
+        let width=17;let mut original=Vec::new();
+        for p in 0..width{original.push(TritVector{ones:1u128<<p,twos:0});}
+        let mut free_columns=Vec::new();
+        for p in 0..16{
+            for _ in 0..3{
+                let value=TritVector{ones:1u128<<p,twos:0};
+                free_columns.push((original.len(),value));original.push(value);
+            }
+        }
+        let bridge=TritVector{ones:(1u128<<width)-1,twos:0};
+        free_columns.push((original.len(),bridge));original.push(bridge);
+        let target=TritVector{ones:0,twos:1u128<<16};
+        let system=AffineSystem{pivot_columns:(0..width).map(|p|(p,p)).collect(),free_columns,target};
+        let mut selected=vec![false;original.len()];let mut stats=ReachStats::default();
+        assert_eq!(affine_partition(&system,&mut stats,ReachLimits::default()).unwrap().len(),1);
+        let l=ReachLimits{max_states:0,max_work:10000,..ReachLimits::default()};
+        assert!(solve_affine_component(&system,&mut selected,&mut stats,l).unwrap());
+        assert_eq!(stats.forced_free_variables,1);
+        assert_eq!(stats.dynamic_splits,1);
+        assert_eq!(stats.dynamic_components,17);
+        assert_eq!(stats.peak_search_nullity,3);
+        assert_eq!(stats.free_assignments,32);
+        assert_eq!(stats.retained_states,0);
+        assert!(verify_boolean(width,&original,target,&selected));
+    }
+    #[test]
+    fn coefficient_cancellation_splits_an_affine_component(){
+        // Row 0 enforces a=b. Rows 1 and 2 have opposite contributions
+        // from the two variables, so substituting a=b removes the bridge.
+        let mut original=vec![v(1,3),v(3,3),v(9,3),v(13,3),v(25,3)];
+        original.extend([v(3,3);3]);original.extend([v(9,3);3]);
+        let target=v(24,3);
+        let system=AffineSystem{pivot_columns:vec![(0,0),(1,1),(2,2)],
+            free_columns:original.iter().copied().enumerate().skip(3).collect(),target};
+        let mut selected=vec![false;original.len()];let mut stats=ReachStats::default();
+        assert_eq!(affine_partition(&system,&mut stats,ReachLimits::default()).unwrap().len(),1);
+        assert!(solve_affine_component(&system,&mut selected,&mut stats,
+            ReachLimits{max_states:0,..ReachLimits::default()}).unwrap());
+        assert_eq!(stats.contracted_free_variables,1);
+        assert_eq!(stats.dynamic_splits,1);assert_eq!(stats.dynamic_components,3);
+        assert_eq!(stats.peak_search_nullity,3);
+        assert_eq!(stats.free_assignments,4);
+        assert_eq!(selected[3],selected[4]);
+        assert!(verify_boolean(3,&original,target,&selected));
     }
     #[test]
     fn full_width_saturated_basis_needs_no_exponential_table(){
