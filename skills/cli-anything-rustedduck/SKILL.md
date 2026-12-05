@@ -205,15 +205,31 @@ Within a unified execute batch, `capture_sql` evaluates one SELECT against the s
 {"capture_sql":{"sql":"SELECT id FROM evidence ORDER BY id","branch":"main","expected":"0"}}
 ```
 
-The example commit is illustrative. A capture creates a content-addressed Source object under `sql-observation:<digest>`. Its bounded UTF-8 JSON record contains the exact SQL text, canonical SQL snapshot digest, column names and ordered typed result rows. Repeating an identical capture is idempotent on the same branch. The reply returns the exact source revision; callers may use that revision as a premise in explicit knowledge derivations. Capture and other batch mutations publish together or not at all. The source is historical evidence of a captured result, not a proof of SQL semantics, an automatically maintained live fact, or a retained copy of the complete SQL snapshot. Later relational mutations do not automatically invalidate historical captures. Use ORDER BY where deterministic row order matters.
+The example commit is illustrative. A capture creates a content-addressed Source object under `sql-observation:<digest>`. Its bounded UTF-8 JSON record contains the exact SQL text, canonical SQL snapshot digest, column names and ordered typed result rows. Repeating an identical capture is idempotent on the same branch. The reply returns the exact source revision; callers may use that revision as a premise in explicit knowledge derivations. Capture and other batch mutations publish together or not at all. The source is historical evidence of a captured result, not a proof of SQL semantics, an automatically maintained live fact, or a retained copy of the complete SQL snapshot. Later relational mutations do not invalidate historical captures; the cross-domain freshness overlay requests review when the recorded SQL snapshot differs. Use ORDER BY where deterministic row order matters.
 
-`query_federated_sql` attaches the five native knowledge projection tables to a detached copy of the active relational catalog, at an explicit knowledge commit:
+`query_federated_sql` attaches the native knowledge projection tables and the SQL freshness overlay to a detached copy of the active relational catalog, at an explicit knowledge commit:
 
 ```json
 {"op":"query_federated_sql","at":"1","sql":"SELECT object_kind, COUNT(*) AS n FROM knowledge_objects GROUP BY object_kind"}
 ```
 
 Ordinary relational tables can participate in the same supported SELECT and JOIN expressions. Existing table-name collisions fail without replacement. Payloads are absent unless explicitly requested with `include_payload:true`. The response identifies the paired generation and selected knowledge commit, and reports projection row/byte counts. This operation is read-only and never persists the projected tables. Projection sizes and capture bytes remain bounded by existing server limits.
+
+## Cross-domain SQL freshness and explicit recheck
+
+The unified store distinguishes historical SQL evidence from the freshness of its underlying relational snapshot. Use:
+
+```json
+{"op":"audit_sql_freshness","at":"1","max_entries":"1024"}
+```
+
+The report binds the current paired generation, the requested knowledge commit, the canonical SQL snapshot digest, and each content-addressed observation revision. A differing SQL snapshot conservatively marks the source and its declared downstream dependency closure for SQL review. This does not change the underlying knowledge audit state, declare refutation, or prove that a particular result differs. Unknown or malformed observation records fail closed. No recorded query executes during the audit.
+
+Federated SELECTs automatically include a sixth detached table, `knowledge_sql_freshness`, with columns `object_kind`, `object_name`, `review_state`, `needs_sql_review`, `snapshot_matches`, and `captured_snapshot`. It includes observation sources and affected downstream objects; NULL snapshot fields indicate downstream objects. Join by kind and name to the ordinary knowledge relations. Its logical rows and cell bytes count against the same projection budget. It is not persisted and never changes historical facts or declared dependencies.
+
+For a specific captured source, invoke `recheck_sql_observation` with `at`, the exact `source` revision object returned by capture/audit, and an explicit `sql` string identical to the captured query. This compares the exact ordered typed-result encoding against a new execution on the current SQL snapshot. A matching result does not clear unrelated stale sources, rewrite the capture, or prove future equivalence. Volatile expressions and unordered rows can legitimately produce different results; no stored SQL is automatically dispatched.
+
+The snapshot comparison covers the entire relational snapshot, not per-table dependencies. Unrelated SQL changes can request review. Use explicit recheck to distinguish these cases. No automatic knowledge refresh, historical SQL reconstruction, or authentication of arbitrary externally imported evidence is implied.
 
 ## Error handling
 
