@@ -6789,15 +6789,7 @@ fn bind_math(f:numeric::MathFunction,args:&[Scalar],types:&[LogicalType],
         let domains=bound.iter().enumerate()
             .filter(|(i,_)|!matches!(&args[*i],Scalar::Literal(None)))
             .map(|(_,b)|b.ty).collect::<Vec<_>>();
-        let first=domains[0];
-        let target=if domains.iter().all(|&t|t==first){first}
-            else if domains.iter().all(|&t|t==Date||t.timestamp_units().is_some()||t==TimestampTz){
-                if domains.contains(&TimestampTz){TimestampTz}
-                else if domains.contains(&TimestampNs){TimestampNs}
-                else if domains.contains(&Timestamp)||domains.contains(&Date){Timestamp}
-                else if domains.contains(&TimestampMs){TimestampMs}
-                else{TimestampS}
-            }else{return Err(error("incompatible temporal extrema arguments"));};
+        let target=temporal_common_domain(&domains).ok_or_else(||error("incompatible temporal extrema arguments"))?;
         for (i,b) in bound.iter_mut().enumerate(){
             if matches!(&args[i],Scalar::Literal(None)){*b=conditional_null(target);}
             else if b.ty!=target{
@@ -7129,10 +7121,29 @@ fn conditional_value(e:&Scalar,types:&[LogicalType],
 fn conditional_null(ty:LogicalType)->Bound{
     Bound{ty,kind:Kind::Constant(vec![None;wide::width(&[ty])])}
 }
+// Shared common domain for ordered temporal expressions. Clock-only
+// values remain separate from calendar timestamps.
+fn temporal_common_domain(domains:&[LogicalType])->Option<LogicalType>{
+    use LogicalType::*;
+    let first=*domains.first()?;
+    if first==Time&&domains.iter().all(|&t|t==Time){return Some(Time);}
+    if !domains.iter().all(|&t|t==Date||t.timestamp_units().is_some()||t==TimestampTz){return None;}
+    if domains.iter().all(|&t|t==first){return Some(first);}
+    Some(if domains.contains(&TimestampTz){TimestampTz}
+        else if domains.contains(&TimestampNs){TimestampNs}
+        else if domains.contains(&Timestamp)||domains.contains(&Date){Timestamp}
+        else if domains.contains(&TimestampMs){TimestampMs}
+        else{TimestampS})
+}
+fn temporal_equality_domain(ty:LogicalType)->bool{
+    ty==LogicalType::Date||ty==LogicalType::Time||
+        ty==LogicalType::TimestampTz||ty.timestamp_units().is_some()
+}
 fn conditional_domain(domains:&[LogicalType])->Result<LogicalType,DatabaseError>{
     let Some(&first)=domains.first()else{return Ok(LogicalType::Integer);};
     if domains.iter().all(|&t|t==first){return Ok(first);}
     if domains.iter().all(|&t|integer_type(t)||numeric_type(t)){return math_common_domain(domains);}
+    if let Some(ty)=temporal_common_domain(domains){return Ok(ty);}
     Err(error("conditional branches require a common type or explicit cast"))
 }
 fn conditional_cast(b:Bound,e:&Scalar,target:LogicalType,types:&[LogicalType],
@@ -7166,7 +7177,7 @@ fn bind_conditional(f:crate::blob::Function,args:&[Scalar],types:&[LogicalType],
             bound.push(b);
         }
         let kt=conditional_domain(&keys)?;let ty=conditional_domain(&results)?;
-        if !(integer_type(kt)||numeric_type(kt)||matches!(kt,LogicalType::Boolean|LogicalType::Varchar|LogicalType::Blob|LogicalType::Uuid)){
+        if !(integer_type(kt)||numeric_type(kt)||temporal_equality_domain(kt)||matches!(kt,LogicalType::Boolean|LogicalType::Varchar|LogicalType::Blob|LogicalType::Uuid)){
             return Err(error("simple CASE equality unsupported for this domain"));
         }
         let mut cast=Vec::with_capacity(args.len());
@@ -7192,7 +7203,7 @@ fn bind_conditional(f:crate::blob::Function,args:&[Scalar],types:&[LogicalType],
         // rather than silently change its output type or round RHS.
         let left=if matches!(args[0],Scalar::Literal(None)){ty}else{bound[0].ty};
         if left!=ty{return Err(error("NULLIF comparison requires an explicit common cast"));}
-        if !(integer_type(ty)||numeric_type(ty)||matches!(ty,LogicalType::Boolean|LogicalType::Varchar|LogicalType::Blob|LogicalType::Uuid)){
+        if !(integer_type(ty)||numeric_type(ty)||temporal_equality_domain(ty)||matches!(ty,LogicalType::Boolean|LogicalType::Varchar|LogicalType::Blob|LogicalType::Uuid)){
             return Err(error("NULLIF equality unsupported for this domain"));
         }
     }
@@ -7973,5 +7984,27 @@ mod temporal_extrema_and_infinity_sql_tests{
         db.execute("INSERT INTO temporal_bounds VALUES (1,DATE '2024-02-29',DATE '2024-03-01'),(2,NULL,DATE '2024-01-01'),(3,DATE 'infinity',NULL)").unwrap();
         let ResultSet::Rows{rows,..}=db.execute("SELECT date_part('YR',least(a,b)),date_part('mon',least(a,b)),date_diff('d',a,b),isinf(greatest(a,b)) FROM temporal_bounds ORDER BY id").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Integer(2024),Value::Integer(2),Value::Integer(1),Value::Boolean(false)],vec![Value::Integer(2024),Value::Integer(1),Value::Null,Value::Boolean(false)],vec![Value::Null,Value::Null,Value::Null,Value::Boolean(true)]]);
+    }
+}
+
+#[cfg(test)]
+mod temporal_conditional_compatibility_tests{
+    use super::*;
+    #[test]
+    fn temporal_common_domain_preserves_precision_and_disallows_unrelated_types(){
+        use LogicalType::*;
+        assert_eq!(temporal_common_domain(&[Date,Timestamp]),Some(Timestamp));
+        assert_eq!(temporal_common_domain(&[TimestampMs,TimestampNs]),Some(TimestampNs));
+        assert_eq!(temporal_common_domain(&[Date,TimestampTz]),Some(TimestampTz));
+        assert_eq!(temporal_common_domain(&[Time,Time]),Some(Time));
+        assert_eq!(temporal_common_domain(&[Date,Time]),None);
+        assert_eq!(temporal_common_domain(&[Integer,Date]),None);
+    }
+    #[test]
+    fn temporal_case_coalesce_and_nullif(){
+        let mut db=Database::default();
+        let ResultSet::Rows{rows,..}=db.execute("SELECT epoch_us(coalesce(NULL::DATE,TIMESTAMP '1970-01-01 00:00:01')),epoch_us(CASE WHEN true THEN DATE '1970-01-02' ELSE TIMESTAMP '1970-01-01' END),CASE DATE '2024-01-01' WHEN TIMESTAMP '2024-01-01' THEN 1 ELSE 0 END,nullif(DATE '2024-01-01',DATE '2024-01-01'),epoch_ns(coalesce(NULL::TIMESTAMP_MS,make_timestamp_ns(7)))").unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(1000000),Value::Integer(86400000000),Value::Integer(1),Value::Null,Value::Integer(7)]]);
+        assert!(db.execute("SELECT coalesce(DATE '2024-01-01',TIME '12:00:00')").is_err());
     }
 }
