@@ -890,9 +890,18 @@ impl SqlConnection{
     /// snapshots and ordinary stored tables are supported.
     #[cfg(feature="arrow")]
     pub fn query_arrow_stream(&mut self,query:&str)->Result<super::arrow::ArrowSqlScan,DatabaseError>{
-        fn open(view:&Database,registered:&mut BTreeMap<String,RegisteredArrow>,query:&str)->Result<super::arrow::ArrowSqlScan,DatabaseError>{
+        self.query_arrow_stream_parsed(|aliases|sql::parse_with_types(query,aliases))
+    }
+    /// Stream a bound SELECT without text substitution. Parameter binding
+    /// uses the active transaction's named-type and catalog snapshot.
+    #[cfg(feature="arrow")]
+    pub fn query_prepared_arrow_stream(&mut self,template:&sql::PreparedSql,values:&[sql::ParameterValue])->Result<super::arrow::ArrowSqlScan,DatabaseError>{
+        self.query_arrow_stream_parsed(|aliases|template.parse(values,aliases))
+    }
+    #[cfg(feature="arrow")]
+    fn query_arrow_stream_parsed(&mut self,parse:impl FnOnce(&BTreeMap<String,super::LogicalType>)->Result<Statement,String>)->Result<super::arrow::ArrowSqlScan,DatabaseError>{
+        fn open(view:&Database,registered:&mut BTreeMap<String,RegisteredArrow>,stmt:Statement)->Result<super::arrow::ArrowSqlScan,DatabaseError>{
             use super::arrow::{ArrowScanSource,ArrowSqlScan,scan::NativeScanSource};
-            let stmt=sql::parse_with_types(query,&view.type_aliases).map_err(DatabaseError::Sql)?;
             let Statement::Select(source)=stmt else{return Err(error("Arrow stream requires SELECT"));};
             if let Some(scan)=try_arrow_scan(view,registered,&source)?{return Ok(scan);}
             let unsupported=||error("query requires general materialized SQL execution");
@@ -911,12 +920,13 @@ impl SqlConnection{
         }
         if let Some(tx)=self.active.as_mut(){
             if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
-            let result=open(&tx.view,&mut self.registered_arrow,query);
+            let result=parse(&tx.view.type_aliases).map_err(DatabaseError::Sql).and_then(|stmt|open(&tx.view,&mut self.registered_arrow,stmt));
             if result.is_err(){tx.failed=true;}
             result
         }else{
             let tx=self.shared.start(self.random.clone())?;
-            open(&tx.view,&mut self.registered_arrow,query)
+            let stmt=parse(&tx.view.type_aliases).map_err(DatabaseError::Sql)?;
+            open(&tx.view,&mut self.registered_arrow,stmt)
         }
     }
     #[cfg(feature="arrow")]
@@ -2064,6 +2074,18 @@ mod arrow_mvcc_tests{
         let batch=reader.next().unwrap().unwrap();
         let x=batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
         assert_eq!(x.values().as_ref(),&[2,3]);assert!(reader.next().is_none());
+    }
+    #[test]
+    fn prepared_arrow_stream_binds_on_snapshot_and_rejects_mutations(){
+        let db=MvccDatabase::default();let mut a=db.connect();
+        a.execute("CREATE TABLE t(x BIGINT); INSERT INTO t VALUES (1),(2),(3)").unwrap();
+        let p=sql::PreparedSql::new("SELECT x FROM t WHERE x >= $min LIMIT 2").unwrap();
+        let batches=a.query_prepared_arrow_stream(&p,&[sql::ParameterValue::Signed(2)]).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(batches[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(),&[2,3]);
+        assert!(a.query_prepared_arrow_stream(&p,&[]).is_err());
+        let p=sql::PreparedSql::new("DELETE FROM t WHERE x=?").unwrap();
+        assert!(a.query_prepared_arrow_stream(&p,&[sql::ParameterValue::Signed(1)]).is_err());
+        assert_eq!(a.query_arrow("SELECT x FROM t").unwrap().num_rows(),3);
     }
     #[test]
     fn native_registered_arrow_stream_is_independent_of_unregistration(){
