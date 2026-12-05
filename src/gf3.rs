@@ -205,6 +205,12 @@ pub struct ReachStats{
     /// Affine span generator insertions and resulting rank.
     pub symbolic_hull_vectors:usize,
     pub symbolic_hull_rank:usize,
+    /// Exact translation-transporter subproblems and equation work.
+    pub symbolic_transport_pairs:usize,
+    pub symbolic_transport_memo_hits:usize,
+    pub symbolic_transport_equations:usize,
+    pub symbolic_stabilizer_rank:usize,
+    pub symbolic_quotient_dimensions:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
