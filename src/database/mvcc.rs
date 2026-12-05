@@ -1228,6 +1228,23 @@ impl SqlConnection{
         }
     }
 
+    /// Metadata-only parameter inference in the connection's current
+    /// catalog snapshot, never by executing a speculative query.
+    pub(crate) fn infer_prepared_parameters(&self,template:&sql::PreparedSql)
+        ->Result<Vec<Option<super::LogicalType>>,DatabaseError>{
+        fn infer(db:&Database,template:&sql::PreparedSql)->Vec<Option<super::LogicalType>>{
+            template.infer_parameter_types(&db.type_aliases,|name|{
+                db.catalog.get(name).map(|e|e.names.iter().cloned().zip(e.types.iter().copied()).collect())
+            })
+        }
+        if let Some(tx)=&self.active{
+            if tx.failed{return Err(error("transaction aborted; ROLLBACK required"));}
+            return Ok(infer(&tx.view,template));
+        }
+        let state=self.shared.lock()?;
+        Ok(infer(state.backend.committed()?,template))
+    }
+
     /// Snapshot-only table description for native foreign interfaces.
     /// The stored default coordinate is returned as presence, not a
     /// fabricated SQL expression. Explicit DEFAULT NULL and absence are
