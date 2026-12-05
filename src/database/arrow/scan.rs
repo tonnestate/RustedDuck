@@ -1,0 +1,207 @@
+//! Streaming scans for repeatable Arrow providers. The provider can
+//! prune columns and apply a conservative filter. Native SQL always
+//! evaluates the full residual predicate on the returned rows.
+use super::*;
+use crate::predicate::Compare;
+use crate::database::Limits;
+use sql::{Condition,Item,Name,Select};
+use crate::types::LogicalType as T;
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum ArrowScanPredicate{
+    Integer{column:usize,op:Compare,value:Option<i128>},
+    IsNull{column:usize},
+    Constant(bool),
+    And(Box<Self>,Box<Self>),
+    Or(Box<Self>,Box<Self>),
+    Not(Box<Self>),
+}
+#[derive(Clone,Debug)]
+pub struct ArrowScanRequest{
+    /// Original source column indices, unique and in ascending order.
+    pub projection:Vec<usize>,
+    /// Optional exact SQL three-valued predicate in original coordinates.
+    /// Providers may ignore it. If used, they must preserve every TRUE
+    /// row in original order; false positives are checked by the engine.
+    pub predicate:Option<ArrowScanPredicate>,
+}
+/// A stable repeatable relation. Each call opens an independent scan
+/// of the same logical snapshot. Return exactly the requested projected
+/// schema and preserve row order and multiplicity. Producer callbacks
+/// must not re-enter the consuming connection.
+pub trait ArrowScanSource:Send+Sync{
+    fn schema(&self)->SchemaRef;
+    fn scan(&self,request:&ArrowScanRequest)->Result<Box<dyn RecordBatchReader+Send>,ArrowError>;
+}
+
+pub(super) fn all_columns(schema:&Schema)->ArrowScanRequest{
+    ArrowScanRequest{projection:(0..schema.fields().len()).collect(),predicate:None}
+}
+pub(super) fn project_schema(schema:&Schema,indices:&[usize])->SchemaRef{
+    Arc::new(Schema::new_with_metadata(indices.iter().map(|&i|schema.fields()[i].clone()).collect::<Vec<_>>(),schema.metadata().clone()))
+}
+pub(super) fn relation_name(q:&Select)->Option<&str>{
+    if q.relations.len()!=1||!q.ctes.is_empty()||!q.set_ops.is_empty()||
+        q.distinct.is_some()||!q.groups.is_empty()||q.grouping_sets.is_some()||q.having.is_some()||
+        q.qualify.is_some()||!q.order.is_empty()||!q.joins.is_empty()||
+        !q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.join_expressions.is_empty()||
+        !q.join_predicates.is_empty()||q.asof||q.positional||q.using_join.is_some()||
+        q.items.iter().any(|i|!matches!(i,Item::Star|Item::Column(_))){return None;}
+    let r=&q.relations[0];
+    if r.derived.is_some()||r.json_source.is_some()||r.series_source.is_some()||
+        r.unnest_source.is_some()||r.ppr_source.is_some(){return None;}
+    Some(sql::base_relation_name(&r.table))
+}
+fn bind_name(n:&Name,schema:&Schema,alias:&str)->Result<usize,DatabaseError>{
+    if n.qualifier.as_deref().is_some_and(|q|q!=alias){return Err(error("unknown Arrow scan qualifier"));}
+    schema.fields().iter().position(|f|f.name().eq_ignore_ascii_case(&n.column))
+        .ok_or_else(||error(format!("unknown Arrow scan column {}",n.column)))
+}
+fn integer_type(t:T)->bool{
+    matches!(t,T::TinyInt|T::SmallInt|T::Integer|T::BigInt|T::UTinyInt|T::USmallInt|T::UInteger|T::UBigInt)
+}
+fn dependencies(c:&Condition,schema:&Schema,alias:&str,needed:&mut BTreeSet<usize>)
+    ->Result<Option<ArrowScanPredicate>,DatabaseError>{
+    use Condition::*;
+    let mut add=|n:&Name|{
+        let i=bind_name(n,schema,alias)?;
+        needed.insert(i);Ok::<usize,DatabaseError>(i)
+    };
+    Ok(match c{
+        Compare(n,op,v)=>{
+            let i=add(n)?;
+            let t=logical_type(schema.field(i)).map_err(arrow_error)?;
+            if integer_type(t)&&v.map_or(true,|x|x.as_i128().is_some()){
+                Some(ArrowScanPredicate::Integer{column:i,op:*op,value:v.and_then(|x|x.as_i128())})
+            }else{None}
+        }
+        IsNull(n)=>{
+            let i=add(n)?;
+            // Dictionary and run-end NULLs can differ from the physical
+            // parent bitmap; leave those residual-only.
+            if matches!(schema.field(i).data_type(),DataType::Dictionary(..)|DataType::RunEndEncoded(..)|DataType::Union(..)){None}
+            else{Some(ArrowScanPredicate::IsNull{column:i})}
+        }
+        Constant(v)=>Some(ArrowScanPredicate::Constant(*v)),
+        RealCompare(n,..)|TextCompare(n,..)|Truth(n)=>{add(n)?;None}
+        Regex(r)=>{add(&r.column)?;None}
+        Pattern(p)=>{add(&p.column)?;None}
+        ColumnCompare(a,_,b)=>{add(a)?;add(b)?;None}
+        And(a,b)|Or(a,b)=>{
+            let a=dependencies(a,schema,alias,needed)?;
+            let b=dependencies(b,schema,alias,needed)?;
+            match (a,b){
+                (Some(a),Some(b)) if matches!(c,And(..))=>Some(ArrowScanPredicate::And(Box::new(a),Box::new(b))),
+                (Some(a),Some(b))=>Some(ArrowScanPredicate::Or(Box::new(a),Box::new(b))),
+                _=>None,
+            }
+        }
+        Not(a)=>dependencies(a,schema,alias,needed)?.map(|p|ArrowScanPredicate::Not(Box::new(p))),
+        SubqueryExists(..)|SubqueryCompare(..)=>return Err(error("subquery requires general Arrow scan")),
+    })
+}
+fn has_subquery(c:&Condition)->bool{
+    match c{
+        Condition::SubqueryExists(..)|Condition::SubqueryCompare(..)=>true,
+        Condition::And(a,b)|Condition::Or(a,b)=>has_subquery(a)||has_subquery(b),
+        Condition::Not(a)=>has_subquery(a),_=>false,
+    }
+}
+/// An owned SQL scan; only one projected source batch and one native
+/// block are live during iteration. Errors end the stream.
+pub struct ArrowSqlScan{
+    reader:Option<Box<dyn RecordBatchReader+Send>>,
+    input:SchemaRef,output:SchemaRef,types:Vec<T>,columns:Vec<String>,
+    query:Select,table:String,limits:Limits,
+    pending:Option<RecordBatch>,at:usize,skip:usize,remaining:Option<usize>,
+    batches:usize,failed:bool,
+}
+impl ArrowSqlScan{
+    pub(super) fn open(source:&dyn ArrowScanSource,schema:SchemaRef,table:&str,q:&Select,limits:Limits)
+        ->Result<Option<Self>,DatabaseError>{
+        if relation_name(q)!=Some(table)||q.filter.as_ref().is_some_and(has_subquery){return Ok(None);}
+        let alias=&q.relations[0].alias;
+        let mut needed=BTreeSet::new();
+        for item in &q.items{
+            match item{
+                Item::Star=>needed.extend(0..schema.fields().len()),
+                Item::Column(n)=>{needed.insert(bind_name(n,schema.as_ref(),alias)?);}
+                _=>return Ok(None),
+            }
+        }
+        let predicate=if let Some(c)=&q.filter{dependencies(c,schema.as_ref(),alias,&mut needed)?}else{None};
+        if needed.is_empty(){return Ok(None);}
+        let request=ArrowScanRequest{projection:needed.into_iter().collect(),predicate};
+        let input=project_schema(schema.as_ref(),&request.projection);
+        let mut query=q.clone();query.limit=None;query.offset=0;
+        // Bind before opening the source, including empty and LIMIT 0
+        // queries. The native binder controls all result names and types.
+        let mut db=Database::new(limits);
+        db.import_arrow("main",table,RecordBatchIterator::new(std::iter::empty::<Result<RecordBatch,ArrowError>>(),input.clone()),ImportMode::Create)?;
+        let (types,result)=db.select_typed(query.clone())?;
+        let ResultSet::Rows{columns,..}=result else{return Err(error("Arrow scan requires rows"));};
+        let output=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
+        let reader=if q.limit==Some(0){None}else{
+            if source.schema().as_ref()!=schema.as_ref(){return Err(error("Arrow scan source schema changed"));}
+            let reader=source.scan(&request).map_err(arrow_error)?;
+            if reader.schema().as_ref()!=input.as_ref(){return Err(error("Arrow scan projection schema mismatch"));}
+            Some(reader)
+        };
+        Ok(Some(Self{reader,input,output,types,columns,query,table:table.into(),limits,pending:None,at:0,
+            skip:q.offset,remaining:q.limit,batches:0,failed:false}))
+    }
+    fn next_rows_inner(&mut self)->Result<Option<Vec<Vec<Value>>>,DatabaseError>{
+        loop{
+            if self.remaining==Some(0){self.reader=None;self.pending=None;return Ok(None);}
+            if self.pending.as_ref().map_or(true,|b|self.at==b.num_rows()){
+                self.pending=None;self.at=0;
+                let Some(reader)=self.reader.as_mut()else{return Ok(None);};
+                let Some(batch)=reader.next()else{self.reader=None;return Ok(None);};
+                self.batches=self.batches.checked_add(1).ok_or_else(||error("Arrow scan batch count overflow"))?;
+                if self.batches>MAX_BATCHES{return Err(error("Arrow scan batch count limit"));}
+                let batch=batch.map_err(arrow_error)?;
+                if batch.schema().as_ref()!=self.input.as_ref(){return Err(error("Arrow scan schema changed"));}
+                if batch.num_rows().saturating_mul(batch.num_columns())>MAX_CELLS||batch.get_array_memory_size()>MAX_BATCH_BYTES{
+                    return Err(error("Arrow scan batch resource limit"));
+                }
+                if batch.num_rows()==0{continue;}
+                self.pending=Some(batch);
+            }
+            let batch=self.pending.as_ref().expect("pending batch");
+            let chunk=crate::query::BLOCK_ROWS.min(self.limits.max_table_rows.max(1)).min(self.limits.max_result_rows.max(1));
+            let len=chunk.min(batch.num_rows()-self.at);
+            let block=batch.slice(self.at,len);self.at+=len;
+            let mut db=Database::new(self.limits);
+            db.import_arrow("main",&self.table,RecordBatchIterator::new(vec![Ok(block)],self.input.clone()),ImportMode::Create)?;
+            let (types,result)=db.select_typed(self.query.clone())?;
+            let ResultSet::Rows{columns,mut rows}=result else{return Err(error("Arrow scan requires rows"));};
+            if types!=self.types||columns!=self.columns{return Err(error("Arrow scan result schema changed"));}
+            let skip=self.skip.min(rows.len());self.skip-=skip;
+            if skip!=0{rows.drain(..skip);}
+            if let Some(left)=self.remaining.as_mut(){rows.truncate(*left);*left-=rows.len();}
+            if rows.is_empty(){continue;}
+            return Ok(Some(rows));
+        }
+    }
+    pub(super) fn collect_sql(mut self)->Result<(Vec<T>,ResultSet),DatabaseError>{
+        let mut rows=Vec::new();
+        while let Some(batch)=self.next_rows_inner()?{
+            if rows.len().saturating_add(batch.len())>self.limits.max_result_rows{return Err(error("result row limit"));}
+            rows.extend(batch);
+        }
+        Ok((self.types,ResultSet::Rows{columns:self.columns,rows}))
+    }
+}
+impl Iterator for ArrowSqlScan{
+    type Item=Result<RecordBatch,ArrowError>;
+    fn next(&mut self)->Option<Self::Item>{
+        if self.failed{return None;}
+        let result=match self.next_rows_inner(){
+            Ok(Some(rows))=>batch_from_rows(self.output.clone(),&self.types,&rows),
+            Ok(None)=>return None,Err(e)=>Err(db_error(e)),
+        };
+        if result.is_err(){self.failed=true;self.reader=None;self.pending=None;}
+        Some(result)
+    }
+}
+impl RecordBatchReader for ArrowSqlScan{fn schema(&self)->SchemaRef{self.output.clone()}}
