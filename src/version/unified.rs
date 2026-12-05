@@ -1306,4 +1306,128 @@ mod tests{
         assert_eq!(cold.observations[0].dependencies_match,report.observations[0].dependencies_match);
     }
 
+
+    #[test]
+    fn incremental_results_match_native_aggregates_groups_and_ordered_rows(){
+        let t=Temp::new();let l=UnifiedLimits::default();
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let rows=(0..crate::query::BLOCK_ROWS*2+1).map(|i|{
+            let x=if i%17==0{"NULL".to_owned()}else{format!("{}",i as i64-1000)};
+            let g=if i%11==0{"NULL".to_owned()}else{format!("{}",i%5)};
+            format!("({i},{x},{g})")
+        }).collect::<Vec<_>>().join(",");
+        let insert=format!("INSERT INTO t VALUES {rows}");
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE t(id BIGINT, x BIGINT, g BIGINT)"),
+            UnifiedCommand::Sql(&insert)
+        ]).unwrap();
+        let queries=[
+            "SELECT COUNT(*), COUNT(x), SUM(x), MIN(x), MAX(x), AVG(x) FROM t WHERE id >= 0",
+            "SELECT g, COUNT(*), SUM(x), MIN(x), MAX(x), AVG(x) FROM t GROUP BY g ORDER BY g NULLS FIRST",
+            "SELECT id,x FROM t WHERE id >= 0 ORDER BY id DESC,x NULLS LAST LIMIT 20 OFFSET 7",
+            "SELECT COUNT(*) FROM t",
+            "SELECT COUNT(x), SUM(x), MIN(x), MAX(x), AVG(x) FROM t WHERE id < 0",
+        ];
+        for sql in queries{
+            let expected=db.read_sql().unwrap().execute(sql).unwrap();
+            let (result,cold)=db.query_incremental_sql(sql).unwrap();
+            assert_eq!(result,expected,"{sql}");
+            assert!(cold.incremental,"{sql}");
+            assert_eq!(cold.executed_blocks,3,"{sql}");
+            let (result,warm)=db.query_incremental_sql(sql).unwrap();
+            assert_eq!(result,expected,"{sql}");
+            assert_eq!(warm.executed_blocks,0,"{sql}");
+            assert_eq!(warm.reused_blocks,3,"{sql}");
+        }
+        let update=format!("UPDATE t SET x = NULL WHERE id = {}",crate::query::BLOCK_ROWS);
+        let second=db.execute(first.revision,&[UnifiedCommand::Sql(&update)]).unwrap();
+        for sql in queries{
+            let expected=db.read_sql().unwrap().execute(sql).unwrap();
+            let (result,stats)=db.query_incremental_sql(sql).unwrap();
+            assert_eq!(result,expected,"{sql}");
+            assert!(stats.incremental,"{sql}");
+            assert_eq!(stats.executed_blocks+stats.reused_blocks,3,"{sql}");
+            assert!(stats.reused_blocks>=2,"{sql}");
+        }
+        let third=db.execute(second.revision,&[UnifiedCommand::Sql("INSERT INTO t VALUES (9000,9,7)")]).unwrap();
+        for sql in queries{
+            let expected=db.read_sql().unwrap().execute(sql).unwrap();
+            let (result,stats)=db.query_incremental_sql(sql).unwrap();
+            assert_eq!(result,expected,"{sql}");
+            assert!(stats.incremental&&stats.reused_blocks>=2,"{sql}");
+        }
+        let fallback="SELECT id,x FROM t ORDER BY x LIMIT 5";
+        let expected=db.read_sql().unwrap().execute(fallback).unwrap();
+        let (actual,stats)=db.query_incremental_sql(fallback).unwrap();
+        assert_eq!(actual,expected);
+        assert!(!stats.incremental);
+        assert_eq!(db.revision().unwrap(),third.revision);
+    }
+
+    #[test]
+    fn incremental_capture_refresh_and_failed_batch_preserve_result_provenance(){
+        let t=Temp::new();let mut db=UnifiedDatabase::open(&t.0,UnifiedLimits::default()).unwrap();
+        let sql="SELECT COUNT(x), SUM(x), AVG(x) FROM t";
+        let first=db.execute(db.revision().unwrap(),&[
+            UnifiedCommand::Sql("CREATE TABLE t(x BIGINT, ignored BIGINT)"),
+            UnifiedCommand::Sql("INSERT INTO t VALUES (1,9),(NULL,8),(3,7)"),
+            UnifiedCommand::CaptureSql{sql,branch:"main",expected:CommitId(0)}
+        ]).unwrap();
+        let UnifiedReply::Knowledge(receipt)=&first.replies[2]else{panic!("capture reply")};
+        assert!(receipt.contains(r#""incremental":true"#));
+        let at=CommitId(1);let source=db.audit_sql_freshness(at,10).unwrap().observations[0].source.clone();
+        let (baseline,stats)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(stats.executed_blocks,0);
+        let request=format!(r#"{{"branch":"main","expected":"1","sql":"{sql}","source":{{"key":{{"kind":"source","name":"{}"}},"digest":"{}"}},"targets":[]}}"#,source.key.name,hex(&source.digest));
+        assert!(db.execute(first.revision,&[
+            UnifiedCommand::Sql("UPDATE t SET x = 20"),
+            UnifiedCommand::RefreshSql(&request),
+            UnifiedCommand::Sql("INSERT INTO absent VALUES (1)")
+        ]).is_err());
+        let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,baseline);
+        assert_eq!(stats.executed_blocks,0);
+        let second=db.execute(first.revision,&[
+            UnifiedCommand::Sql("UPDATE t SET ignored = 77"),
+            UnifiedCommand::RefreshSql(&request)
+        ]).unwrap();
+        let UnifiedReply::Knowledge(receipt)=&second.replies[1]else{panic!("refresh reply")};
+        assert!(receipt.contains(r#""result_matches":true"#));
+        assert!(receipt.contains(r#""executed_blocks":"0""#));
+        let check=db.recheck_sql_observation(at,&source,sql).unwrap();
+        assert!(check.result_matches&&check.result_stats.incremental);
+        assert_eq!(check.result_stats.executed_blocks,0);
+        let third=db.execute(second.revision,&[UnifiedCommand::Sql("UPDATE t SET x = 7 WHERE x = 1")]).unwrap();
+        let check=db.recheck_sql_observation(at,&source,sql).unwrap();
+        assert!(!check.result_matches);
+        assert!(check.result_stats.incremental&&check.result_stats.executed_blocks>0);
+        assert_eq!(db.revision().unwrap(),third.revision);
+    }
+
+    #[test]
+    fn incremental_empty_input_and_bounded_fallback_preserve_native_sql(){
+        let t=Temp::new();
+        let mut l=UnifiedLimits::default();l.sql.max_result_rows=2;
+        let mut db=UnifiedDatabase::open(&t.0,l).unwrap();
+        let first=db.execute(db.revision().unwrap(),&[UnifiedCommand::Sql("CREATE TABLE t(x BIGINT)")]).unwrap();
+        for sql in [
+            "SELECT COUNT(*), SUM(x), AVG(x) FROM t",
+            "SELECT x, SUM(x) FROM t GROUP BY x ORDER BY x",
+            "SELECT x FROM t ORDER BY x LIMIT 0",
+        ]{
+            let expected=db.read_sql().unwrap().execute(sql).unwrap();
+            let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+            assert_eq!(actual,expected,"{sql}");
+            assert!(stats.incremental,"{sql}");
+            assert_eq!(stats.executed_blocks,0);
+        }
+        db.execute(first.revision,&[UnifiedCommand::Sql("INSERT INTO t VALUES (1),(2),(3),(4)")]).unwrap();
+        let sql="SELECT x FROM t ORDER BY x DESC LIMIT 2";
+        let expected=db.read_sql().unwrap().execute(sql).unwrap();
+        let (actual,stats)=db.query_incremental_sql(sql).unwrap();
+        assert_eq!(actual,expected);
+        assert!(!stats.incremental); // complete per-block projection exceeds max_result_rows
+        assert!(db.query_sql("SELECT x FROM t ORDER BY x").is_err());
+    }
+
 }
