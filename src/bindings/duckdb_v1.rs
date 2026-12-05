@@ -132,7 +132,34 @@ impl Default for DuckResult{
     fn default()->Self{Self{deprecated_column_count:0,deprecated_row_count:0,deprecated_rows_changed:0,
         deprecated_columns:ptr::null_mut(),deprecated_error_message:ptr::null_mut(),internal_data:ptr::null_mut()}}
 }
+#[cfg(feature="arrow")]
+struct LogicalCursor{
+    scan:crate::database::arrow::ArrowSqlScan,
+    pending:std::vec::IntoIter<Vec<Value>>,finished:bool,
+}
+#[cfg(feature="arrow")]
+impl LogicalCursor{
+    fn new(scan:crate::database::arrow::ArrowSqlScan)->Self{
+        Self{scan,pending:Vec::new().into_iter(),finished:false}
+    }
+    fn next_chunk(&mut self,types:&[T])->Result<Option<DuckDataChunk>,String>{
+        if self.finished{return Ok(None);}
+        let mut rows=Vec::with_capacity(C_VECTOR_SIZE);
+        while rows.len()<C_VECTOR_SIZE{
+            rows.extend(self.pending.by_ref().take(C_VECTOR_SIZE-rows.len()));
+            if rows.len()==C_VECTOR_SIZE{break;}
+            match self.scan.next_logical_batch().map_err(|e|format!("{e:?}"))?{
+                Some(batch)=>self.pending=batch.into_iter(),
+                None=>{self.finished=true;break;}
+            }
+        }
+        if rows.is_empty(){return Ok(None);}
+        DuckDataChunk::from_rows(types,&rows).map(Some).map_err(str::to_owned)
+    }
+}
 struct OwnedResult{
+    #[cfg(feature="arrow")]
+    stream:Option<Mutex<Option<LogicalCursor>>>,
     rows:Option<Arc<ResultSet>>,types:Arc<Vec<T>>,names:Vec<CString>,error:Option<CString>,
     next_chunk:Mutex<usize>,chunk_error:OnceLock<CString>,
     borrowed_strings:Mutex<BorrowedStrings>,
@@ -162,6 +189,7 @@ fn publish_result(out:*mut DuckResult,owned:OwnedResult)->u32{
     let status=u32::from(owned.error.is_some());
     if out.is_null(){return status;}
     let mut result=DuckResult::default();
+    result.deprecated_column_count=owned.names.len() as u64;
     if let Some(rows)=&owned.rows{
         match rows.as_ref(){
             ResultSet::Affected(n)=>result.deprecated_rows_changed=*n as u64,
@@ -176,13 +204,13 @@ fn publish_result(out:*mut DuckResult,owned:OwnedResult)->u32{
     unsafe{out.write(result);}status
 }
 fn query_failure(out:*mut DuckResult,message:CString)->u32{
-    publish_result(out,OwnedResult{rows:None,types:Arc::new(Vec::new()),names:Vec::new(),error:Some(message),next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind:None})
+    publish_result(out,OwnedResult{#[cfg(feature="arrow")]stream:None,rows:None,types:Arc::new(Vec::new()),names:Vec::new(),error:Some(message),next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind:None})
 }
 fn query_success(out:*mut DuckResult,id:u64,statement_kind:Option<crate::sql::StatementKind>)->u32{
     match consume_typed(id){
         Ok((rows,types))=>{
             let names=match rows.as_ref(){ResultSet::Rows{columns,..}=>columns.iter().map(|s|cstring(s)).collect(),_=>Vec::new()};
-            publish_result(out,OwnedResult{rows:Some(rows),types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind})
+            publish_result(out,OwnedResult{#[cfg(feature="arrow")]stream:None,rows:Some(rows),types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind})
         }
         Err((_,message))=>query_failure(out,cstring(&message)),
     }
@@ -217,6 +245,8 @@ pub unsafe extern "C" fn duckdb_result_error_type(result:*mut DuckResult)->u32{
 pub unsafe extern "C" fn duckdb_result_return_type(result:DuckResult)->u32{
     let Some(r)=(unsafe{result_state(&result)})else{return 0;};
     if r.error.is_some()||r.chunk_error.get().is_some(){return 0;}
+    #[cfg(feature="arrow")]
+    if r.stream.is_some(){return 3;}
     match r.rows.as_deref(){
         Some(ResultSet::Affected(n)) if *n!=0||r.statement_kind.is_some_and(|k|k.is_mutation())=>1,
         Some(ResultSet::Affected(_))=>2,
@@ -801,6 +831,38 @@ pub unsafe extern "C" fn duckdb_execute_prepared(p:*mut DuckHandle,out:*mut Duck
     if unsafe{rd_execute_prepared_typed(id,&mut result)}!=OK{return query_failure(out,last_error_text());}
     query_success(out,result,statement_kind)
 }
+#[cfg(feature="arrow")]
+fn publish_stream(out:*mut DuckResult,scan:crate::database::arrow::ArrowSqlScan,kind:Option<crate::sql::StatementKind>)->u32{
+    let (columns,types)=scan.logical_schema();
+    let names=columns.iter().map(|s|cstring(s)).collect();let types=Arc::new(types.to_vec());
+    publish_result(out,OwnedResult{stream:Some(Mutex::new(Some(LogicalCursor::new(scan)))),rows:None,
+        types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),
+        borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind:kind})
+}
+/// Direct prepared streaming. Non-SELECT statements retain the normal
+/// materialized execution contract. Unsupported SELECT plans report an
+/// explicit error instead of executing a query twice.
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_execute_prepared_streaming(p:*mut DuckHandle,out:*mut DuckResult)->u32{
+    #[cfg(not(feature="arrow"))]{unsafe{duckdb_execute_prepared(p,out)}}
+    #[cfg(feature="arrow")]{
+        if !out.is_null()&&output(out).is_err(){return 1;}
+        if !out.is_null(){unsafe{out.write(DuckResult::default());}}
+        let Some(id)=(unsafe{handle_id(p,2)})else{return query_failure(out,cstring("invalid prepared statement"));};
+        let kind=match prepared::statement_kind(id){Ok(k)=>k,Err((_,e))=>return query_failure(out,cstring(&e))};
+        if kind!=crate::sql::StatementKind::Select{return unsafe{duckdb_execute_prepared(p,out)};}
+        let result=catch_unwind(AssertUnwindSafe(||->Outcome<crate::database::arrow::ArrowSqlScan>{
+            let (id,template,values)=prepared::pending_snapshot(id)?;
+            let conn=connection(id)?;let mut c=conn.lock().map_err(|_|poisoned())?;
+            c.query_prepared_arrow_stream(&template,&values).map_err(db_fault)
+        }));
+        match result{
+            Ok(Ok(scan))=>publish_stream(out,scan,Some(kind)),
+            Ok(Err((_,e)))=>query_failure(out,cstring(&e)),
+            Err(_)=>query_failure(out,cstring("native streaming operation panicked")),
+        }
+    }
+}
 unsafe fn cell_value<'a>(result:*mut DuckResult,col:u64,row:u64)->Option<&'a Value>{
     let (Ok(col),Ok(row))=(usize::try_from(col),usize::try_from(row))else{return None;};
     let ResultSet::Rows{rows,..}=(unsafe{result_state(result)})?.rows.as_deref()?else{return None;};
@@ -886,7 +948,10 @@ pub unsafe extern "C" fn duckdb_value_decimal(result:*mut DuckResult,col:u64,row
     let n=d.coefficient();DuckDecimal{width:d.ty().width(),scale:d.ty().scale(),value:DuckHugeInt{lower:n as u64,upper:(n>>64) as i64}}
 }
 #[no_mangle]
-pub unsafe extern "C" fn duckdb_result_is_streaming(_result:DuckResult)->bool{false}
+pub unsafe extern "C" fn duckdb_result_is_streaming(result:DuckResult)->bool{
+    #[cfg(feature="arrow")]{return unsafe{result_state(&result)}.is_some_and(|r|r.stream.is_some());}
+    #[cfg(not(feature="arrow"))]{let _=result;false}
+}
 #[no_mangle]
 pub unsafe extern "C" fn duckdb_value_is_null(result:*mut DuckResult,col:u64,row:u64)->bool{
     unsafe{cell_value(result,col,row)}.map_or(true,|v|matches!(v,Value::Null))
@@ -1854,11 +1919,32 @@ fn result_chunk(r:&OwnedResult,i:usize)->*mut DuckDataChunk{
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_fetch_chunk(r:DuckResult)->*mut DuckDataChunk{
     let Some(r)=(unsafe{result_state(&r)})else{return ptr::null_mut();};
+    #[cfg(feature="arrow")]
+    if let Some(stream)=&r.stream{
+        if r.chunk_error.get().is_some(){return ptr::null_mut();}
+        let result=catch_unwind(AssertUnwindSafe(||->Result<Option<DuckDataChunk>,String>{
+            let mut cursor=stream.lock().map_err(|_|"native streaming cursor poisoned".to_owned())?;
+            let Some(active)=cursor.as_mut()else{return Ok(None);};
+            let result=active.next_chunk(&r.types);
+            if !matches!(&result,Ok(Some(_))){*cursor=None;}
+            result
+        }));
+        return match result{
+            Ok(Ok(Some(chunk)))=>Box::into_raw(Box::new(chunk)),
+            Ok(Ok(None))=>ptr::null_mut(),
+            Ok(Err(e))=>{let _=r.chunk_error.set(cstring(&e));ptr::null_mut()},
+            Err(_)=>{let _=r.chunk_error.set(cstring("native streaming fetch panicked"));ptr::null_mut()},
+        };
+    }
     let Ok(mut next)=r.next_chunk.lock()else{return ptr::null_mut();};
     let c=result_chunk(r,*next);
     if !c.is_null(){*next+=1;}c
 }
 
+#[no_mangle]pub unsafe extern "C" fn duckdb_stream_fetch_chunk(r:DuckResult)->*mut DuckDataChunk{
+    if !unsafe{duckdb_result_is_streaming(r)}{return ptr::null_mut();}
+    unsafe{duckdb_fetch_chunk(r)}
+}
 
 #[cfg(test)]
 mod c_chunk_tests{
@@ -1872,7 +1958,7 @@ mod c_chunk_tests{
                 vec![Value::Null,Value::Text("long value longer than twelve".into()),Value::BigIntList(vec![Some(9)].into())],
             ];
             let result=ResultSet::Rows{columns:vec!["id".into(),"name".into(),"items".into()],rows};
-            publish_result(&mut r,OwnedResult{rows:Some(Arc::new(result)),types,names:vec![cstring("id"),cstring("name"),cstring("items")],
+            publish_result(&mut r,OwnedResult{#[cfg(feature="arrow")]stream:None,rows:Some(Arc::new(result)),types,names:vec![cstring("id"),cstring("name"),cstring("items")],
                 error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind:None});
             assert_eq!(duckdb_result_chunk_count(r),1);
             let mut chunk=duckdb_fetch_chunk(r);assert!(!chunk.is_null());
@@ -2348,17 +2434,34 @@ mod c_appender_tests{
 enum PendingExecution{
     Waiting(u64,crate::database::PreparedSql,Vec<crate::database::ParameterValue>),
     Ready(Option<(Arc<ResultSet>,Arc<Vec<T>>)>),
+    #[cfg(feature="arrow")]
+    ReadyStream(Option<crate::database::arrow::ArrowSqlScan>),
     Failed(CString),
     Taken,
 }
-pub struct DuckPending{state:PendingExecution,statement_kind:Option<crate::sql::StatementKind>}
+pub struct DuckPending{state:PendingExecution,statement_kind:Option<crate::sql::StatementKind>,allow_streaming:bool}
 impl DuckPending{
     fn status(&self)->u32{
-        match &self.state{PendingExecution::Waiting(..)=>1,PendingExecution::Ready(Some(_))=>0,_=>2}
+        match &self.state{PendingExecution::Waiting(..)=>1,PendingExecution::Ready(Some(_))=>0,
+            #[cfg(feature="arrow")]
+            PendingExecution::ReadyStream(Some(_))=>0,_=>2}
     }
     fn execute_task(&mut self)->u32{
         if !matches!(&self.state,PendingExecution::Waiting(..)){return self.status();}
         let PendingExecution::Waiting(id,template,values)=std::mem::replace(&mut self.state,PendingExecution::Taken)else{unreachable!()};
+        #[cfg(feature="arrow")]
+        if self.allow_streaming&&template.statement_kind()==crate::sql::StatementKind::Select{
+            let result=catch_unwind(AssertUnwindSafe(||->Outcome<crate::database::arrow::ArrowSqlScan>{
+                let conn=connection(id)?;let mut c=conn.lock().map_err(|_|poisoned())?;
+                c.query_prepared_arrow_stream(&template,&values).map_err(db_fault)
+            }));
+            self.state=match result{
+                Ok(Ok(scan))=>PendingExecution::ReadyStream(Some(scan)),
+                Ok(Err((_,e)))=>PendingExecution::Failed(cstring(&e)),
+                Err(_)=>PendingExecution::Failed(cstring("native pending stream panicked")),
+            };
+            return self.status();
+        }
         let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->Outcome<(Arc<ResultSet>,Arc<Vec<T>>)>{
             let conn=connection(id)?;let mut c=conn.lock().map_err(|_|poisoned())?;
             let (types,result)=c.execute_prepared_typed(&template,&values).map_err(db_fault)?;
@@ -2373,12 +2476,18 @@ impl DuckPending{
     }
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_pending_prepared(p:*mut DuckHandle,out:*mut *mut DuckPending)->u32{
+    unsafe{pending_prepared_impl(p,out,false)}
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_pending_prepared_streaming(p:*mut DuckHandle,out:*mut *mut DuckPending)->u32{
+    unsafe{pending_prepared_impl(p,out,true)}
+}
+unsafe fn pending_prepared_impl(p:*mut DuckHandle,out:*mut *mut DuckPending,allow_streaming:bool)->u32{
     if output(out).is_err(){return 1;}unsafe{*out=ptr::null_mut();}
     let result=unsafe{handle_id(p,2)}.ok_or_else(invalid).and_then(prepared::pending_snapshot);
     let state=match result{Ok((id,template,values))=>PendingExecution::Waiting(id,template,values),Err((_,e))=>PendingExecution::Failed(cstring(&e))};
     let status=u32::from(matches!(&state,PendingExecution::Failed(_)));
     let statement_kind=match &state{PendingExecution::Waiting(_,template,_)=>Some(template.statement_kind()),_=>None};
-    unsafe{*out=Box::into_raw(Box::new(DuckPending{state,statement_kind}));}status
+    unsafe{*out=Box::into_raw(Box::new(DuckPending{state,statement_kind,allow_streaming}));}status
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_destroy_pending(p:*mut *mut DuckPending){
     if output(p).is_err(){return;}let raw=unsafe{ptr::replace(p,ptr::null_mut())};if !raw.is_null(){drop(unsafe{Box::from_raw(raw)});}
@@ -2402,8 +2511,10 @@ impl DuckPending{
         PendingExecution::Ready(result)=>{
             let Some((rows,types))=result.take()else{return query_failure(out,cstring("pending result already consumed"));};
             let names=match rows.as_ref(){ResultSet::Rows{columns,..}=>columns.iter().map(|s|cstring(s)).collect(),_=>Vec::new()};
-            publish_result(out,OwnedResult{rows:Some(rows),types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind:p.statement_kind})
+            publish_result(out,OwnedResult{#[cfg(feature="arrow")]stream:None,rows:Some(rows),types,names,error:None,next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind:p.statement_kind})
         }
+        #[cfg(feature="arrow")]
+        PendingExecution::ReadyStream(scan)=>match scan.take(){Some(scan)=>publish_stream(out,scan,p.statement_kind),None=>query_failure(out,cstring("pending result already consumed"))},
         PendingExecution::Failed(e)=>query_failure(out,e.clone()),
         _=>query_failure(out,cstring("pending query is not ready")),
     }
@@ -3248,7 +3359,7 @@ mod tests{
                 vec![Value::Text("a\0b".into()),Value::Integer(2)],
                 vec![Value::Text("".into()),Value::Null],
                 vec![Value::Null,Value::Integer(3)]];
-            publish_result(&mut r,OwnedResult{rows:Some(Arc::new(ResultSet::Rows{columns:vec!["s".into(),"i".into()],rows})),
+            publish_result(&mut r,OwnedResult{#[cfg(feature="arrow")]stream:None,rows:Some(Arc::new(ResultSet::Rows{columns:vec!["s".into(),"i".into()],rows})),
                 types:Arc::new(vec![T::Varchar,T::Integer]),names:vec![cstring("s"),cstring("i")],error:None,
                 next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind:None});
             let first=duckdb_value_string_internal(&mut r,0,0);
