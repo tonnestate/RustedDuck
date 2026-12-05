@@ -146,6 +146,39 @@ impl TargetSpace{
     }
 }
 
+impl TargetSpace{
+    /// For a Boolean-column image R, R+R is exactly the F3 span
+    /// of its columns: every coefficient 0,1,2 is the sum of two
+    /// Boolean coefficients. The saturation rows and independent
+    /// projected residual rows span that same original subspace.
+    /// No ambient decision diagram is required.
+    pub fn additive_closure(&self,l:ReachLimits)->Result<(AffineHull,ReachStats),Gf3Error>{
+        let mut stats=ReachStats::default();let mut hull=HullBuilder::new();
+        for &(row,_) in &self.rows{hull.insert(row,&mut stats,l)?;}
+        for component in &self.components{
+            for &(_,row) in &component.basis{hull.insert(row.value,&mut stats,l)?;}
+        }
+        let result=hull.finish(self.width,TritVector::ZERO,&mut stats,l)?;
+        Ok((result,stats))
+    }
+    pub fn is_additively_closed(&self,l:ReachLimits)->Result<bool,Gf3Error>{
+        Ok(self.additive_closure(l)?.0.cardinality()==self.count)
+    }
+    /// Exact n-fold sum. For n>=2 the answer is the entire span.
+    /// Prefer additive_closure when a compact linear basis suffices.
+    pub fn sum_power(&self,n:u64,l:ReachLimits)->Result<(SymbolicSet,ReachStats),Gf3Error>{
+        let mut stats=ReachStats::default();let mut builder=Builder::new(l.max_states);
+        if n==0{
+            let root=zero_point(&mut builder,self.width,&mut stats,l)?;
+            return SymbolicSet::finish(self.width,builder,root,stats,l);
+        }
+        if n==1{return self.to_set(l);}
+        // Carry preparation work into conversion, not a new budget.
+        let (hull,mut stats)=self.additive_closure(l)?;
+        stats.symbolic_sum_fixed_points=1;
+        hull.to_set_with_stats(stats,l)
+    }
+}
 /// Compact affine space origin + H. The rows are an independent
 /// echelon basis of H, ordered by decreasing highest pivot.
 #[derive(Clone,Debug,Eq,PartialEq)]
@@ -237,7 +270,10 @@ impl AffineHull{
     /// Optional conversion to the ambient diagram. The compact
     /// affine representation itself does not need such conversion.
     pub fn to_set(&self,l:ReachLimits)->Result<(SymbolicSet,ReachStats),Gf3Error>{
-        let mut stats=ReachStats::default();let mut builder=Builder::new(l.max_states);
+        self.to_set_with_stats(ReachStats::default(),l)
+    }
+    fn to_set_with_stats(&self,mut stats:ReachStats,l:ReachLimits)->Result<(SymbolicSet,ReachStats),Gf3Error>{
+        let mut builder=Builder::new(l.max_states);
         if self.dimension()==self.width{
             return SymbolicSet::finish(self.width,builder,TRUE,stats,l);
         }
@@ -355,6 +391,58 @@ mod tests{
         assert!(empty.affine_hull(l).unwrap().0.is_none());
         assert_eq!(empty.additive_closure(l).unwrap().0.cardinality(),TargetCount::ONE);
     }
+    #[test]
+    fn boolean_target_space_doubles_to_span_without_ambient_intermediate(){
+        let l=ReachLimits::default();
+        for a in 0..9{for b in 0..9{for c in 0..9{
+            let mut i=IncrementalReach::new(2,l).unwrap();
+            for (id,column) in [v(a),v(b),v(c)].into_iter().enumerate(){i.insert(id as u64,column).unwrap();}
+            let (space,_)=i.compile_target_space().unwrap();
+            let (hull,_)=space.additive_closure(l).unwrap();
+            let (actual,_)=space.sum_power(2,l).unwrap();
+            let (source,_)=space.to_set(l).unwrap();
+            let (expected,_)=source.minkowski_sum(&source,l).unwrap();
+            assert_eq!(hull.cardinality(),expected.cardinality());
+            assert!(actual.relation(&expected,l).unwrap().0.equal());
+            assert_eq!(space.is_additively_closed(l).unwrap(),source.is_additively_closed(l).unwrap());
+            for n in 0..9{assert_eq!(hull.contains(v(n)).unwrap(),expected.contains(v(n)).unwrap());}
+        }}}
+    }
+    #[test]
+    fn all_small_ambient_subsets_have_exact_affine_and_additive_hulls(){
+        let l=ReachLimits::default();
+        for mask in 0..512u16{
+            let mut stats=ReachStats::default();let mut builder=Builder::new(l.max_states);
+            let mut branches=[FALSE;3];
+            for x in 0..3{
+                let children=std::array::from_fn(|y|usize::from(mask&(1u16<<(x+3*y))!=0));
+                branches[x]=builder.intern(1,children,&mut stats,l).unwrap();
+            }
+            let root=builder.intern(0,branches,&mut stats,l).unwrap();
+            let (set,_)=SymbolicSet::finish(2,builder,root,stats,l).unwrap();
+            let members:Vec<_>=(0..9).filter(|&n|mask&(1u16<<n)!=0).map(v).collect();
+            let explicit_span=|vectors:Vec<TritVector>|{
+                let mut span=BTreeSet::from([TritVector::ZERO]);
+                for vector in vectors{
+                    let old:Vec<_>=span.iter().copied().collect();
+                    for t in old{span.insert(t.add(vector));span.insert(t.sub(vector));}
+                }
+                span
+            };
+            let (linear,_)=set.additive_closure(l).unwrap();
+            let expected=explicit_span(members.clone());
+            assert_eq!(linear.cardinality().as_u128(),Some(expected.len() as u128));
+            for n in 0..9{assert_eq!(linear.contains(v(n)).unwrap(),expected.contains(&v(n)));}
+            let (affine,_)=set.affine_hull(l).unwrap();
+            if let Some(&origin)=members.first(){
+                let affine=affine.unwrap();
+                let expected=explicit_span(members.iter().map(|&x|x.sub(origin)).collect());
+                assert_eq!(affine.cardinality().as_u128(),Some(expected.len() as u128));
+                for n in 0..9{assert_eq!(affine.contains(v(n)).unwrap(),expected.contains(&v(n).sub(origin)));}
+            }else{assert!(affine.is_none());}
+        }
+    }
+
     #[test]
     fn full_width_closure_needs_no_decision_nodes(){
         let l=ReachLimits::default();
