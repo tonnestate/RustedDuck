@@ -89,6 +89,7 @@ impl VersionStore{
         for output in allowed{
             knowledge::check_key(output)?;
             if output.kind!=ObjectKind::State{return Err(RefreshError::Invalid("graph output must be state"));}
+            if output.name.starts_with("mvc:materialized:v1:"){return Err(RefreshError::Invalid("immutable materialization; rebind and materialize a new key"));}
         }
         let mut index=self.knowledge_index(baseline,limits.impact)?;
         let mut impact=index.advance(self,expected)?;
@@ -289,5 +290,178 @@ mod tests{
         let edge=s.refutation_edit(b,&k("z"),&k("x")).unwrap();
         let d=s.commit("review",b,vec![edge],"refute").unwrap();
         assert!(matches!(s.refresh_affected_graphs("review",d,b,&BTreeSet::from([k("z")]),l),Err(RefreshError::Refutation(_))));
+    }
+}
+
+
+/// Demand roots are separate from the caller's write allowlist. Only graph
+/// ancestors reachable from those roots can be selected for refresh.
+#[derive(Debug)]
+pub struct DemandRefreshReceipt{
+    pub requested:BTreeSet<ObjectKey>,
+    pub dependency_graphs:BTreeSet<ObjectKey>,
+    pub scanned_nodes:usize,
+    pub scanned_recipe_bytes:usize,
+    pub refresh:RefreshReceipt,
+}
+#[derive(Debug)]
+pub struct DemandRefreshPlan{
+    pub baseline:CommitId,
+    pub at:CommitId,
+    pub requested:BTreeSet<ObjectKey>,
+    pub dependency_graphs:BTreeSet<ObjectKey>,
+    pub scanned_nodes:usize,
+    pub scanned_recipe_bytes:usize,
+}
+impl VersionStore{
+    /// Discover a bounded upstream graph closure using the baseline's
+    /// exact recipes. No arithmetic or mutation takes place here. The
+    /// allowlist is an explicit write boundary, not a discovery heuristic.
+    /// Unsupported intermediaries are not silently traversed or rewritten.
+    pub fn plan_demanded_graphs(&self,at:CommitId,baseline:CommitId,requested:&BTreeSet<ObjectKey>,
+        allowed:&BTreeSet<ObjectKey>,limits:RefreshLimits)->Result<DemandRefreshPlan,RefreshError>{
+        if requested.len()>limits.max_graphs||allowed.len()>limits.max_graphs{
+            return Err(RefreshError::Limit("demand graphs"));
+        }
+        if !self.ancestors(at)?.contains(&baseline){
+            return Err(RefreshError::Invalid("baseline is not an ancestor"));
+        }
+        for key in allowed{
+            knowledge::check_key(key)?;
+            if key.kind!=ObjectKind::State{return Err(RefreshError::Invalid("graph output must be state"));}
+            if key.name.starts_with("mvc:materialized:v1:"){
+                return Err(RefreshError::Invalid("immutable materialization; rebind and materialize a new key"));
+            }
+        }
+        if !requested.is_subset(allowed){return Err(RefreshError::Invalid("demand outside allowlist"));}
+        let owners:BTreeMap<_,_>=allowed.iter().map(|key|(graph_recipe_key(key),key.clone())).collect();
+        let mut seen=requested.clone();
+        let mut pending=requested.clone();
+        let mut nodes=0usize;
+        let mut recipe_bytes=0usize;
+        while let Some(key)=pending.pop_first(){
+            let recipe=graph_recipe_key(&key);
+            let meta=knowledge::metadata_key(0,&key);
+            let payload=self.get(baseline,&key)?.ok_or(RefreshError::Invalid("missing demand baseline result"))?;
+            let encoded=self.get(baseline,&recipe)?.ok_or(RefreshError::Invalid("missing demand baseline recipe"))?;
+            charge(&mut recipe_bytes,encoded.len(),limits.max_total_recipe_bytes,"demand recipe bytes")?;
+            if payload.len()>limits.graph.max_result_bytes||payload.len()>limits.graph.reason.max_output_bytes{
+                return Err(RefreshError::Limit("demand baseline output bytes"));
+            }
+            for item in [&key,&recipe,&meta]{
+                if self.get(baseline,item)?!=self.get(at,item)?{return Err(RefreshError::Changed(item.clone()));}
+            }
+            for commit in [baseline,at]{
+                for item in [&key,&recipe]{
+                    if self.get(commit,&knowledge::metadata_key(1,item))?.is_some(){
+                        return Err(RefreshError::Refutation(item.clone()));
+                    }
+                }
+            }
+            let graph=ReasonGraph::decode_recipe(encoded,limits.graph)?;
+            charge(&mut nodes,graph.nodes.len(),limits.max_total_nodes,"demand graph nodes")?;
+            let Edit::Put(_,edge)=derivation(&graph,&key,payload,&recipe,encoded)?else{unreachable!()};
+            if self.get(baseline,&meta)?!=Some(edge.as_slice()){
+                return Err(RefreshError::Changed(meta));
+            }
+            for node in &graph.nodes{
+                if let GraphNode::Input(r)=node{
+                    let parent=if allowed.contains(&r.key){Some(&r.key)}else{owners.get(&r.key)};
+                    if let Some(parent)=parent{
+                        if seen.insert(parent.clone()){
+                            if seen.len()>limits.max_graphs{return Err(RefreshError::Limit("demand closure"));}
+                            pending.insert(parent.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(DemandRefreshPlan{baseline,at,requested:requested.clone(),dependency_graphs:seen,
+            scanned_nodes:nodes,scanned_recipe_bytes:recipe_bytes})
+    }
+
+    /// Refresh only impacted graph ancestors of requested roots. The
+    /// existing refresh engine orders writes, replays baseline arithmetic
+    /// and preserves atomicity. A final freshness check also covers demand
+    /// roots which did not themselves require arithmetic. No model or
+    /// external procedure runs implicitly.
+    pub fn refresh_demanded_graphs(&mut self,branch:&str,expected:CommitId,baseline:CommitId,
+        requested:&BTreeSet<ObjectKey>,allowed:&BTreeSet<ObjectKey>,limits:RefreshLimits)
+        ->Result<DemandRefreshReceipt,RefreshError>{
+        self.check_head(branch,expected)?;
+        let plan=self.plan_demanded_graphs(expected,baseline,requested,allowed,limits)?;
+        let point=self.savepoint();
+        let result=(||->Result<DemandRefreshReceipt,RefreshError>{
+            let refresh=self.refresh_affected_graphs(branch,expected,baseline,&plan.dependency_graphs,limits)?;
+            let audit=self.audit_knowledge(refresh.commit,limits.graph.reason.knowledge)?;
+            for key in &plan.dependency_graphs{
+                let state=audit.states.get(key).copied().unwrap_or(ReviewState::Missing);
+                if state!=ReviewState::Current{
+                    return Err(ReasonError::ReviewRequired(key.clone(),state).into());
+                }
+            }
+            Ok(DemandRefreshReceipt{requested:plan.requested,dependency_graphs:plan.dependency_graphs,
+                scanned_nodes:plan.scanned_nodes,scanned_recipe_bytes:plan.scanned_recipe_bytes,refresh})
+        })();
+        if result.is_err(){self.rollback_to(point);}
+        result
+    }
+}
+
+#[cfg(test)]
+mod demand_tests{
+    use super::*;
+    fn k(s:&str)->ObjectKey{ObjectKey::new(ObjectKind::State,s)}
+    fn graph(s:&VersionStore,at:CommitId,input:&str,n:i128)->ReasonGraph{
+        ReasonGraph{nodes:vec![GraphNode::Input(s.revision(at,&k(input)).unwrap()),GraphNode::Integer(n),
+            GraphNode::Apply{operation:GraphOp::IntegerAdd,operands:vec![0,1]}],outputs:vec![2]}
+    }
+    fn fixture()->(VersionStore,CommitId,CommitId){
+        let mut s=VersionStore::new();let l=GraphLimits::default();
+        let a=s.commit("main",s.genesis(),vec![Edit::Put(k("x"),ReasonValue::Integer(1).to_payload())],"input").unwrap();
+        let z=graph(&s,a,"x",2);
+        let b=s.reason_graph_commit("main",a,&z,k("z"),"first",l).unwrap();
+        let g=graph(&s,b,"z",3);
+        let c=s.reason_graph_commit("main",b,&g,k("a"),"second",l).unwrap();
+        let other=graph(&s,c,"x",100);
+        let d=s.reason_graph_commit("main",c,&other,k("unrequested"),"other",l).unwrap();
+        let e=s.commit("main",d,vec![Edit::Put(k("x"),ReasonValue::Integer(10).to_payload())],"change").unwrap();
+        (s,d,e)
+    }
+    #[test]
+    fn demand_closure_excludes_unrequested_descendants(){
+        let (mut s,b,c)=fixture();let l=RefreshLimits::default();
+        let requested=BTreeSet::from([k("a")]);
+        let allowed=BTreeSet::from([k("a"),k("z"),k("unrequested")]);
+        let plan=s.plan_demanded_graphs(c,b,&requested,&allowed,l).unwrap();
+        assert_eq!(plan.dependency_graphs,BTreeSet::from([k("a"),k("z")]));
+        let r=s.refresh_demanded_graphs("main",c,b,&requested,&allowed,l).unwrap();
+        assert_eq!(r.refresh.refreshed.iter().map(|e|e.key.clone()).collect::<Vec<_>>(),vec![k("z"),k("a")]);
+        let head=r.refresh.commit;
+        assert_eq!(s.get(head,&k("a")).unwrap(),Some(ReasonValue::Integer(15).to_payload().as_slice()));
+        assert_eq!(s.get(head,&k("unrequested")).unwrap(),s.get(c,&k("unrequested")).unwrap());
+        assert_eq!(s.audit_knowledge(head,l.graph.reason.knowledge).unwrap().states[&k("unrequested")],ReviewState::NeedsReview);
+        let again=s.refresh_demanded_graphs("main",head,head,&requested,&allowed,l).unwrap();
+        assert_eq!(again.refresh.commit,head);
+        assert!(again.refresh.refreshed.is_empty());
+    }
+    #[test]
+    fn demand_boundary_and_budget_are_atomic(){
+        let (mut s,b,c)=fixture();let l=RefreshLimits::default();
+        let requested=BTreeSet::from([k("a")]);
+        let original=s.to_archive().unwrap();
+        assert!(s.refresh_demanded_graphs("main",c,b,&requested,&requested,l).is_err());
+        assert_eq!(s.to_archive().unwrap(),original);
+        let allowed=BTreeSet::from([k("a"),k("z")]);
+        let tiny=RefreshLimits{max_total_nodes:3,..l};
+        assert!(matches!(s.refresh_demanded_graphs("main",c,b,&requested,&allowed,tiny),Err(RefreshError::Limit(_))));
+        assert_eq!(s.to_archive().unwrap(),original);
+    }
+    #[test]
+    fn immutable_content_addressed_result_cannot_be_refreshed_in_place(){
+        let (mut s,b,c)=fixture();let l=RefreshLimits::default();
+        let fake=BTreeSet::from([k("mvc:materialized:v1:abc")]);
+        assert!(matches!(s.refresh_affected_graphs("main",c,b,&fake,l),Err(RefreshError::Invalid(_))));
+        assert_eq!(s.head("main").unwrap(),c);
     }
 }
