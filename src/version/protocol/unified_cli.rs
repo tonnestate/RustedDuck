@@ -31,6 +31,11 @@ fn begin(w:&mut Writer,r:UnifiedRevision)->Result<()>{
 fn number(w:&mut Writer,key:&str,n:impl ToString)->Result<()>{
     w.raw(",")?;w.string(key)?;w.raw(":")?;w.string(&n.to_string())?;Ok(())
 }
+fn review_name(state:crate::version::ReviewState)->&'static str{
+    use crate::version::ReviewState::*;
+    match state{Untracked=>"untracked",Current=>"current",NeedsReview=>"needs_review",
+        DeclaredRefuted=>"declared_refuted",Missing=>"missing"}
+}
 impl UnifiedError{
     /// Stable coarse codes, without exposing SQL, file paths or payloads.
     pub fn json_code(&self)->&'static str{
@@ -147,6 +152,42 @@ impl UnifiedDatabase{
                 number(&mut w,"knowledge_written_bytes",receipt.writes.knowledge_written_bytes)?;
                 number(&mut w,"sql_reused_bytes",receipt.writes.sql_reused_bytes)?;
                 number(&mut w,"knowledge_reused_bytes",receipt.writes.knowledge_reused_bytes)?;
+            }
+            "audit_sql_freshness"=>{
+                f.allow(&["op","at","max_entries"])?;
+                let cap=f.text("max_entries")?.parse::<usize>().map_err(|_|invalid("max_entries"))?;
+                if cap>l.batch.json.context.knowledge.max_objects{return Err(limit("freshness entries"));}
+                let report=self.audit_sql_freshness(f.id("at")?,cap)?;
+                begin(&mut w,report.revision)?;
+                number(&mut w,"knowledge_commit",report.knowledge_commit.0)?;
+                w.raw(",\"sql_snapshot_digest\":")?;w.hex(&report.sql_snapshot)?;
+                number(&mut w,"scanned_observation_bytes",report.scanned_observation_bytes)?;
+                w.raw(",\"observations\":[")?;
+                for (i,o) in report.observations.iter().enumerate(){
+                    if i>0{w.raw(",")?;}
+                    w.raw("{\"source\":")?;w.revision(&o.source)?;
+                    w.raw(",\"captured_snapshot\":")?;w.hex(&o.captured_snapshot)?;
+                    w.raw(",\"snapshot_matches\":")?;w.raw(if o.snapshot_matches{"true"}else{"false"})?;
+                    w.raw(",\"review_state\":")?;w.string(review_name(o.review_state))?;w.raw("}")?;
+                }
+                w.raw("],\"affected\":[")?;
+                for (i,o) in report.affected.iter().enumerate(){
+                    if i>0{w.raw(",")?;}
+                    w.raw("{\"key\":")?;w.key(&o.key)?;
+                    w.raw(",\"review_state\":")?;w.string(review_name(o.review_state))?;w.raw("}")?;
+                }
+                w.raw("]")?;
+            }
+            "recheck_sql_observation"=>{
+                f.allow(&["op","at","source","sql"])?;
+                let source=super::revision(f.required("source")?)?;
+                let check=self.recheck_sql_observation(f.id("at")?,&source,f.text("sql")?)?;
+                begin(&mut w,check.revision)?;
+                number(&mut w,"knowledge_commit",check.knowledge_commit.0)?;
+                w.raw(",\"source\":")?;w.revision(&check.source)?;
+                w.raw(",\"captured_snapshot\":")?;w.hex(&check.captured_snapshot)?;
+                w.raw(",\"current_snapshot\":")?;w.hex(&check.current_snapshot)?;
+                w.raw(",\"result_matches\":")?;w.raw(if check.result_matches{"true"}else{"false"})?;
             }
             "storage_stats"=>{
                 f.allow(&["op","max_entries"])?;
