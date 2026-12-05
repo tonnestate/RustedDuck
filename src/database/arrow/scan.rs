@@ -587,7 +587,7 @@ pub struct ArrowSqlScan{
 }
 pub(in crate::database) fn join_sources(q:&Select)->Option<(&str,&str)>{
     use sql::JoinType;
-    if q.relations.len()!=2||q.joins.len()!=1||!matches!(q.joins[0],JoinType::Inner|JoinType::Left|JoinType::Right|JoinType::Semi|JoinType::Anti)||
+    if q.relations.len()!=2||q.joins.len()!=1||!matches!(q.joins[0],JoinType::Inner|JoinType::Left|JoinType::Right|JoinType::Full|JoinType::Semi|JoinType::Anti)||
         !q.ctes.is_empty()||!q.set_ops.is_empty()||q.distinct.as_ref().is_some_and(|on|!on.is_empty())||
         grouped(q)||q.grouping_sets.is_some()||q.having.is_some()||q.qualify.is_some()||q.asof||q.positional||q.using_join.is_some()||
         !q.join_expressions.is_empty()||!q.join_predicates.is_empty()||q.filter.as_ref().is_some_and(has_subquery)||
@@ -598,13 +598,70 @@ pub(in crate::database) fn join_sources(q:&Select)->Option<(&str,&str)>{
 }
 const JOIN_PROBE:&str="rd_arrow_probe";
 const JOIN_BUILD:&str="\0.arrow.build";
-struct JoinPlan{build:Entry,chunk:usize}
+const JOIN_ORDINAL:&str="\0.arrow.ordinal";
+struct FullJoin{matched:Vec<bool>,matches:Select,tail:Select,block:usize,at:usize}
+struct JoinPlan{build:Entry,chunk:usize,full:Option<FullJoin>}
+fn build_ordinals(mut entry:Entry)->Result<Entry,DatabaseError>{
+    use crate::predicate::{Column,PredicateBlock};
+    if entry.table.column_count()>=256{return Err(error("FULL JOIN build ordinal width limit"));}
+    let mut blocks=Vec::new();let mut offset=0usize;
+    for i in 0..entry.table.block_count(){
+        let b=entry.table.block_at(i)?;
+        let mut cols=(0..b.column_count()).map(|i|b.column(i).expect("bound build lane").clone()).collect::<Vec<_>>();
+        let start=i64::try_from(offset).map_err(|_|error("FULL JOIN ordinal overflow"))?;
+        cols.push(Column::affine(start,1,b.row_count()).map_err(crate::query::QueryError::from)?);
+        blocks.push(PredicateBlock::from_columns(b.row_count(),cols,crate::database::cache_limit()).map_err(crate::query::QueryError::from)?);
+        offset=offset.checked_add(b.row_count()).ok_or_else(||error("FULL JOIN ordinal overflow"))?;
+    }
+    if offset!=entry.rows{return Err(error("FULL JOIN build row count mismatch"));}
+    entry.table=crate::query::Table::new(entry.table.column_count()+1,blocks)?;
+    entry.names.push(JOIN_ORDINAL.into());entry.types.push(T::BigInt);entry.not_null.push(true);entry.defaults.push(None);
+    Ok(entry)
+}
+impl JoinPlan{
+    fn mark(&mut self,db:&mut Database)->Result<(),DatabaseError>{
+        let Some(full)=self.full.as_mut()else{return Ok(());};
+        let ResultSet::Rows{rows,..}=db.select(full.matches.clone())?else{return Err(error("FULL JOIN match rows missing"));};
+        for row in rows{
+            let [Value::Integer(n)]=row.as_slice()else{return Err(error("FULL JOIN invalid match ordinal"));};
+            let i=usize::try_from(*n).map_err(|_|error("FULL JOIN invalid match ordinal"))?;
+            *full.matched.get_mut(i).ok_or_else(||error("FULL JOIN ordinal out of range"))?=true;
+        }
+        Ok(())
+    }
+    fn tail(&mut self,input:SchemaRef,limits:Limits)->Result<Option<(Vec<T>,Vec<String>,Vec<Vec<Value>>)>,DatabaseError>{
+        let Some(full)=self.full.as_mut()else{return Ok(None);};
+        while full.block<self.build.table.block_count(){
+            let b=self.build.table.block_at(full.block)?;
+            let ordinal=b.column(b.column_count()-1).expect("build ordinal");
+            let mut selected=Vec::new();
+            while full.at<b.row_count()&&selected.len()<limits.max_result_rows.max(1){
+                let row=full.at;full.at+=1;
+                let id=ordinal.get(row).and_then(|n|usize::try_from(n).ok()).ok_or_else(||error("FULL JOIN missing ordinal"))?;
+                if !*full.matched.get(id).ok_or_else(||error("FULL JOIN ordinal out of range"))?{selected.push(row);}
+            }
+            if full.at==b.row_count(){full.block+=1;full.at=0;}
+            if selected.is_empty(){continue;}
+            let cols=(0..b.column_count()).map(|i|b.column(i).expect("bound build lane").take(&selected)).collect::<Result<Vec<_>,_>>().map_err(crate::query::QueryError::from)?;
+            let block=crate::predicate::PredicateBlock::from_columns(selected.len(),cols,crate::database::cache_limit()).map_err(crate::query::QueryError::from)?;
+            let mut build=crate::database::mvcc::copy_entry(&self.build)?;
+            build.rows=selected.len();build.table=crate::query::Table::new(b.column_count(),vec![block])?;
+            let mut db=Database::new(limits);
+            import_scan_table(&mut db,JOIN_PROBE,RecordBatchIterator::new(std::iter::empty::<Result<RecordBatch,ArrowError>>(),input.clone()))?;
+            db.catalog.insert(JOIN_BUILD.into(),build);
+            let (types,result)=db.select_typed(full.tail.clone())?;
+            let ResultSet::Rows{columns,rows}=result else{return Err(error("FULL JOIN tail requires rows"));};
+            return Ok(Some((types,columns,rows)));
+        }
+        Ok(None)
+    }
+}
 impl ArrowSqlScan{
     /// Stream probe blocks through the native two-relation join kernel.
     /// The build side is an immutable bounded snapshot, never replayed
     /// from a mutable catalog. Right joins are lowered to left joins
     /// after expanding STAR in original relation order.
-    pub(in crate::database) fn open_join(source:&dyn ArrowScanSource,build:Entry,q:&Select,limits:Limits)->Result<Self,DatabaseError>{
+    pub(in crate::database) fn open_join(source:&dyn ArrowScanSource,mut build:Entry,q:&Select,limits:Limits)->Result<Self,DatabaseError>{
         use sql::JoinType;
         if join_sources(q).is_none(){return Err(error("unsupported streaming JOIN shape"));}
         let schema=source.schema();
@@ -628,6 +685,19 @@ impl ArrowSqlScan{
         if swap{query.relations.swap(0,1);query.joins[0]=JoinType::Left;}
         query.relations[0].table=JOIN_PROBE.into();query.relations[1].table=JOIN_BUILD.into();
         query.main_tables.clear();query.order.clear();query.limit=None;query.offset=0;query.distinct=None;
+        let full=if q.joins[0]==JoinType::Full{
+            // Match membership depends on ON, never on a later WHERE.
+            // Every build occurrence has its own ordinal, including
+            // duplicate keys and duplicate complete rows.
+            if build.rows>limits.max_table_rows{return Err(error("FULL JOIN build row limit"));}
+            let mut matches=query.clone();matches.joins[0]=JoinType::Inner;matches.filter=None;
+            matches.items=vec![Item::Column(Name{qualifier:Some(query.relations[1].alias.clone()),column:JOIN_ORDINAL.into()})];
+            matches.aliases=vec![None];matches.distinct_args=vec![false];
+            let mut tail=query.clone();tail.joins[0]=JoinType::Right;
+            query.joins[0]=JoinType::Left;
+            build=build_ordinals(build)?;
+            Some(FullJoin{matched:vec![false;build.rows],matches,tail,block:0,at:0})
+        }else{None};
         let mut db=Database::new(limits);
         import_scan_table(&mut db,JOIN_PROBE,RecordBatchIterator::new(std::iter::empty::<Result<RecordBatch,ArrowError>>(),schema.clone()))?;
         db.catalog.insert(JOIN_BUILD.into(),crate::database::mvcc::copy_entry(&build)?);
@@ -648,7 +718,7 @@ impl ArrowSqlScan{
             Some(reader)
         };
         let untyped=query.items.iter().map(|i|matches!(i,Item::Expression(sql::Scalar::Literal(None)))).collect();
-        Ok(Self{compound:None,join:Some(Box::new(JoinPlan{build,chunk})),untyped,reader,input:schema,output,types:types.clone(),columns:columns.clone(),
+        Ok(Self{compound:None,join:Some(Box::new(JoinPlan{build,chunk,full})),untyped,reader,input:schema,output,types:types.clone(),columns:columns.clone(),
             query,table:JOIN_PROBE.into(),limits,output_indices:Vec::new(),distinct:q.distinct.as_ref().map(|_|HashSet::new()),distinct_bytes:0,
             aggregate:None,window:None,scan_types:types,scan_columns:columns,sort,sorted:None,sort_cap,spill:None,pending:None,at:0,skip:q.offset,remaining:q.limit,batches:0,failed:false})
     }
@@ -756,9 +826,8 @@ impl ArrowSqlScan{
             if !rows.is_empty(){return Ok(Some((rows,None)));}
         }
     }
-    fn next_unsorted(&mut self,export:bool,slice:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
+    fn next_source_block(&mut self)->Result<Option<RecordBatch>,DatabaseError>{
         loop{
-            if slice&&self.remaining==Some(0){self.reader=None;self.pending=None;return Ok(None);}
             if self.pending.as_ref().map_or(true,|b|self.at==b.num_rows()){
                 self.pending=None;self.at=0;
                 let Some(reader)=self.reader.as_mut()else{return Ok(None);};
@@ -778,34 +847,53 @@ impl ArrowSqlScan{
             let chunk=self.join.as_ref().map_or(chunk,|j|chunk.min(j.chunk));
             let len=chunk.min(batch.num_rows()-self.at);
             let block=batch.slice(self.at,len);self.at+=len;
+            return Ok(Some(block));
+        }
+    }
+    fn modify_batch(&mut self,mut rows:Vec<Vec<Value>>,slice:bool)->Result<(Vec<Vec<Value>>,usize,bool),DatabaseError>{
+        if let Some(window)=self.window.as_mut(){rows=rows.into_iter().map(|r|window.apply(r,self.limits)).collect::<Result<Vec<_>,_>>()?;}
+        let original_len=rows.len();
+        if let Some(seen)=self.distinct.as_mut(){
+            let mut unique=Vec::new();
+            for row in rows{
+                let key=SetRowKey(row.clone());
+                if seen.contains(&key){continue;}
+                let charge=row.iter().map(row_charge).fold(64usize,usize::saturating_add);
+                self.distinct_bytes=self.distinct_bytes.saturating_add(charge);
+                if seen.len()>=self.limits.max_groups||self.distinct_bytes>MAX_BATCH_BYTES{return Err(error("Arrow DISTINCT state limit"));}
+                seen.insert(key);unique.push(row);
+            }
+            rows=unique;
+        }
+        let all=rows.len()==original_len;
+        let skip=if slice{self.skip.min(rows.len())}else{0};
+        if slice{self.skip-=skip;if skip!=0{rows.drain(..skip);}if let Some(left)=self.remaining.as_mut(){rows.truncate(*left);*left-=rows.len();}}
+        Ok((rows,skip,all))
+    }
+    fn next_unsorted(&mut self,export:bool,slice:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
+        loop{
+            if slice&&self.remaining==Some(0){self.reader=None;self.pending=None;self.join=None;return Ok(None);}
+            let Some(block)=self.next_source_block()?else{
+                let Some(join)=self.join.as_mut()else{return Ok(None);};
+                let Some((types,columns,rows))=join.tail(self.input.clone(),self.limits)?else{self.join=None;return Ok(None);};
+                if types!=self.scan_types||columns!=self.scan_columns{return Err(error("Arrow JOIN tail schema changed"));}
+                let (rows,_,_)=self.modify_batch(rows,slice)?;
+                if rows.is_empty(){continue;}
+                return Ok(Some((rows,None)));
+            };
             let mut db=Database::new(self.limits);
             import_scan_table(&mut db,&self.table,RecordBatchIterator::new(vec![Ok(block.clone())],self.input.clone()))?;
-            if let Some(join)=self.join.as_ref(){db.catalog.insert(JOIN_BUILD.into(),crate::database::mvcc::copy_entry(&join.build)?);}
-            let (types,result)=db.select_typed(self.query.clone())?;
-            let ResultSet::Rows{columns,mut rows}=result else{return Err(error("Arrow scan requires rows"));};
-            if types!=self.scan_types||columns!=self.scan_columns{return Err(error("Arrow scan result schema changed"));}
-            if let Some(window)=self.window.as_mut(){rows=rows.into_iter().map(|r|window.apply(r,self.limits)).collect::<Result<Vec<_>,_>>()?;}
-            let original_len=rows.len();
-            if let Some(seen)=self.distinct.as_mut(){
-                let mut unique=Vec::new();
-                for row in rows{
-                    let key=crate::database::set_ops::SetRowKey(row.clone());
-                    if seen.contains(&key){continue;}
-                    let charge=row.iter().map(payload_bytes).fold(row.len().saturating_mul(std::mem::size_of::<Value>())+64,usize::saturating_add);
-                    self.distinct_bytes=self.distinct_bytes.saturating_add(charge);
-                    if seen.len()>=self.limits.max_groups||self.distinct_bytes>MAX_BATCH_BYTES{return Err(error("Arrow DISTINCT state limit"));}
-                    seen.insert(key);unique.push(row);
-                }
-                rows=unique;
+            if let Some(join)=self.join.as_mut(){
+                db.catalog.insert(JOIN_BUILD.into(),crate::database::mvcc::copy_entry(&join.build)?);
+                join.mark(&mut db)?;
             }
-            let all=original_len==block.num_rows()&&rows.len()==original_len;
-            let skip=if slice{self.skip.min(rows.len())}else{0};
-            if slice{self.skip-=skip;if skip!=0{rows.drain(..skip);}if let Some(left)=self.remaining.as_mut(){rows.truncate(*left);*left-=rows.len();}}
+            let (types,result)=db.select_typed(self.query.clone())?;
+            let ResultSet::Rows{columns,rows}=result else{return Err(error("Arrow scan requires rows"));};
+            if types!=self.scan_types||columns!=self.scan_columns{return Err(error("Arrow scan result schema changed"));}
+            let all_rows=rows.len()==block.num_rows();
+            let (rows,skip,all)=self.modify_batch(rows,slice)?;
             if rows.is_empty(){continue;}
-            // The residual proved that every row survives. Reuse
-            // original Arrow buffers for a contiguous output slice when
-            // native logical normalization leaves physical values intact.
-            let shared=if export&&all&&self.join.is_none()&&self.window.is_none(){Some(self.shared_output(&block,skip,&rows)?)}else{None};
+            let shared=if export&&all&&all_rows&&self.join.is_none()&&self.window.is_none(){Some(self.shared_output(&block,skip,&rows)?)}else{None};
             return Ok(Some((rows,shared)));
         }
     }
