@@ -77,7 +77,7 @@ impl UnifiedDatabase{
             }
             "query_sql"|"query_federated_sql"=>{
                 let federated=f.text("op")?=="query_federated_sql";
-                if federated{f.allow(&["op","sql","at","include_payload"])?;}
+                if federated{f.allow(&["op","sql","at","before","include_payload"])?;}
                 else{f.allow(&["op","sql"])?;}
                 let sql=f.text("sql")?;
                 if sql.len()>b.json.max_request_bytes{return Err(limit("SQL request bytes"));}
@@ -89,7 +89,8 @@ impl UnifiedDatabase{
                         _=>return Err(invalid("include_payload boolean")),
                     };
                     let commit=f.id("at")?;
-                    let (result,stats)=self.query_federated_sql(commit,include,sql)?;
+                    let before=f.optional("before").map(|n|super::commit_id(super::text(n)?)).transpose()?;
+                    let (result,stats)=self.query_federated_sql_between(commit,before,include,sql)?;
                     (result,Some((commit,stats)),None)
                 }else{let (result,stats)=self.query_incremental_sql(sql)?;(result,None,Some(stats))};
                 let ResultSet::Rows{columns,rows}=result else{return Err(invalid("SQL rows required"));};

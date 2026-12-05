@@ -6,10 +6,14 @@ use crate::version::protocol::{encode_sql_observation,decode_sql_observation,sql
 
 pub(super) fn project(db:&mut Database,store:&VersionStore,at:CommitId,
     include_payload:bool,l:UnifiedLimits)->Result<KnowledgeSqlStats>{
+    project_between(db,store,at,None,include_payload,l)
+}
+fn project_between(db:&mut Database,store:&VersionStore,at:CommitId,before:Option<CommitId>,
+    include_payload:bool,l:UnifiedLimits)->Result<KnowledgeSqlStats>{
     let d=KnowledgeSqlLimits::default();
     let caps=KnowledgeSqlLimits{sql:l.sql,knowledge:l.batch.json.context.knowledge,
         max_payload_bytes:d.max_payload_bytes.min(l.batch.json.context.max_logical_payload_bytes),..d};
-    let projection=store.knowledge_sql_view(at,include_payload,caps).map_err(|e|match e{
+    let projection=store.knowledge_sql_view_between(at,before,include_payload,caps).map_err(|e|match e{
         KnowledgeSqlError::Version(e)=>UnifiedError::Json(MemoryJsonError::Version(e)),
         KnowledgeSqlError::Knowledge(e)=>UnifiedError::Json(MemoryJsonError::Knowledge(e)),
         KnowledgeSqlError::Sql(e)=>UnifiedError::Sql(e),
@@ -109,9 +113,13 @@ impl UnifiedDatabase{
     /// detached from the same authoritative paired generation.
     pub fn query_federated_sql(&self,at:CommitId,include_payload:bool,sql:&str)
         ->Result<(ResultSet,KnowledgeSqlStats)>{
+        self.query_federated_sql_between(at,None,include_payload,sql)
+    }
+    pub fn query_federated_sql_between(&self,at:CommitId,before:Option<CommitId>,include_payload:bool,sql:&str)
+        ->Result<(ResultSet,KnowledgeSqlStats)>{
         let (mut db,store)=self.read_pair()?;
         let report=self.audit_verified_pair(&db,&store,at,KnowledgeSqlLimits::default().max_rows)?;
-        let mut stats=project(&mut db,&store,at,include_payload,self.limits)?;
+        let mut stats=project_between(&mut db,&store,at,before,include_payload,self.limits)?;
         install_freshness(&mut db,&report,&mut stats,self.limits)?;
         Ok((db.execute_snapshot_select(sql)?,stats))
     }
