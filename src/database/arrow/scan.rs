@@ -184,7 +184,7 @@ pub(in crate::database) fn relation_name(q:&Select)->Option<&str>{
         q.qualify.is_some()||!q.joins.is_empty()||
         !q.equalities.is_empty()||!q.range_comparisons.is_empty()||!q.join_expressions.is_empty()||
         !q.join_predicates.is_empty()||q.asof||q.positional||q.using_join.is_some()||
-        q.items.iter().any(|i|!stream_item(i)){return None;}
+        !stream_projection(q){return None;}
     let r=&q.relations[0];
     if r.derived.is_some()||r.json_source.is_some()||r.series_source.is_some()||
         r.unnest_source.is_some()||r.ppr_source.is_some(){return None;}
@@ -200,6 +200,11 @@ fn stream_scalar(e:&sql::Scalar)->bool{
         Binary(_,a,b)|Logic(_,a,b)=>stream_scalar(a)&&stream_scalar(b),
         _=>false,
     }
+}
+fn stream_projection(q:&Select)->bool{
+    if q.items.iter().all(stream_item){return true;}
+    q.distinct.is_none()&&!q.distinct_args.iter().any(|&v|v)&&q.items.iter().all(|i|matches!(i,
+        Item::Aggregate(sql::Agg::Count,_)|Item::Aggregate(sql::Agg::Sum|sql::Agg::Min|sql::Agg::Max,Some(_))))
 }
 fn stream_item(i:&Item)->bool{
     match i{
@@ -285,6 +290,7 @@ pub struct ArrowSqlScan{
     input:SchemaRef,output:SchemaRef,types:Vec<T>,columns:Vec<String>,
     query:Select,table:String,limits:Limits,output_indices:Vec<Option<usize>>,
     distinct:Option<std::collections::HashSet<crate::database::set_ops::SetRowKey>>,distinct_bytes:usize,
+    aggregate:Option<(Vec<sql::Agg>,Vec<Value>)>,
     sort:Vec<crate::database::SortKey>,sorted:Option<std::vec::IntoIter<Vec<Value>>>,sort_cap:usize,
     pending:Option<RecordBatch>,at:usize,skip:usize,remaining:Option<usize>,
     batches:usize,failed:bool,
@@ -294,7 +300,7 @@ impl ArrowSqlScan{
         ->Result<Option<Self>,DatabaseError>{
         if relation_name(q)!=Some(table)||q.filter.as_ref().is_some_and(has_subquery){return Ok(None);}
         let alias=&q.relations[0].alias;
-        let mut needed=BTreeSet::new();let mut outputs=Vec::new();
+        let mut needed=BTreeSet::new();let mut outputs=Vec::new();let mut aggregates=Vec::new();
         for item in &q.items{
             match item{
                 Item::Star=>{needed.extend(0..schema.fields().len());outputs.extend((0..schema.fields().len()).map(Some));}
@@ -303,6 +309,18 @@ impl ArrowSqlScan{
                 Item::Regex(r)=>{needed.insert(bind_name(&r.column,schema.as_ref(),alias)?);outputs.push(None);}
                 Item::TextTransform(r)=>{needed.insert(bind_name(&r.column,schema.as_ref(),alias)?);outputs.push(None);}
                 Item::Pattern(r)=>{needed.insert(bind_name(&r.column,schema.as_ref(),alias)?);outputs.push(None);}
+                Item::Aggregate(a,n)=>{
+                    if let Some(n)=n{
+                        let i=bind_name(n,schema.as_ref(),alias)?;needed.insert(i);
+                        let t=logical_type(schema.field(i)).map_err(arrow_error)?;
+                        // Exact signed/unsigned <=64-bit sums fit i128
+                        // under the finite input scan budget. Floating,
+                        // wide and decimal sums need their own accumulator.
+                        if *a==sql::Agg::Sum&&!integer_type(t){return Ok(None);}
+                        if matches!(a,sql::Agg::Min|sql::Agg::Max)&&!matches!(t,T::TinyInt|T::SmallInt|T::Integer|T::BigInt|T::UTinyInt|T::USmallInt|T::UInteger|T::UBigInt|T::HugeInt|T::UHugeInt|T::Boolean|T::Varchar|T::Date|T::Time|T::Timestamp|T::TimestampS|T::TimestampMs|T::TimestampNs|T::TimestampTz|T::Uuid|T::Decimal(_)){return Ok(None);}
+                    }
+                    aggregates.push(*a);outputs.push(None);
+                }
                 _=>return Ok(None),
             }
         }
@@ -317,7 +335,11 @@ impl ArrowSqlScan{
         let mut db=Database::new(limits);
         import_scan_table(&mut db,table,RecordBatchIterator::new(std::iter::empty::<Result<RecordBatch,ArrowError>>(),input.clone()))?;
         let (types,result)=db.select_typed(query.clone())?;
-        let ResultSet::Rows{columns,..}=result else{return Err(error("Arrow scan requires rows"));};
+        let ResultSet::Rows{columns,mut rows}=result else{return Err(error("Arrow scan requires rows"));};
+        let aggregate=if aggregates.is_empty(){None}else{
+            if rows.len()!=1||aggregates.len()!=types.len(){return Ok(None);}
+            Some((aggregates,rows.pop().expect("empty global group")))
+        };
         let output=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
         if output_indices.len()!=types.len(){return Ok(None);}
         // ORDER BY on output positions/names only. Hidden source keys
@@ -336,9 +358,10 @@ impl ArrowSqlScan{
         };
         Ok(Some(Self{reader,input,output,types,columns,query,table:table.into(),limits,output_indices,pending:None,at:0,
             skip:q.offset,remaining:q.limit,batches:0,failed:false,
-            distinct:q.distinct.as_ref().map(|_|std::collections::HashSet::new()),distinct_bytes:0,sort,sorted:None,sort_cap}))
+            distinct:q.distinct.as_ref().map(|_|std::collections::HashSet::new()),distinct_bytes:0,aggregate,sort,sorted:None,sort_cap}))
     }
     fn next_rows_inner(&mut self,export:bool)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
+        if self.aggregate.is_some(){return self.next_aggregate();}
         if !self.sort.is_empty(){return self.next_sorted();}
         self.next_unsorted(export,true)
     }
@@ -391,6 +414,40 @@ impl ArrowSqlScan{
             let shared=if export&&all{Some(self.shared_output(&block,skip,&rows)?)}else{None};
             return Ok(Some((rows,shared)));
         }
+    }
+    fn next_aggregate(&mut self)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
+        if self.remaining==Some(0){self.reader=None;self.pending=None;self.aggregate=None;return Ok(None);}
+        let Some((ops,mut state))=self.aggregate.take()else{return Ok(None);};
+        use sql::Agg;
+        while let Some((rows,_))=self.next_unsorted(false,false)?{
+            if rows.len()!=1{return Err(error("invalid partial aggregate row count"));}
+            let row=rows.into_iter().next().expect("partial group");
+            for ((dst,src),op) in state.iter_mut().zip(row).zip(&ops){
+                match op{
+                    Agg::Count=>{
+                        let (Value::Count(a),Value::Count(b))=(dst,src)else{return Err(error("invalid partial COUNT"));};
+                        *a=a.checked_add(b).ok_or_else(||error("streamed COUNT overflow"))?;
+                    }
+                    Agg::Sum=>{
+                        if src==Value::Null{continue;}
+                        let Value::Integer(b)=src else{return Err(error("invalid partial SUM"));};
+                        if *dst==Value::Null{*dst=Value::Integer(b);}
+                        else if let Value::Integer(a)=dst{*a=a.checked_add(b).ok_or_else(||error("streamed SUM overflow"))?;}
+                        else{return Err(error("invalid aggregate SUM state"));}
+                    }
+                    Agg::Min|Agg::Max=>{
+                        if src==Value::Null{continue;}
+                        if *dst==Value::Null||crate::database::compare_values(&src,dst,false,false)==
+                            if *op==Agg::Min{std::cmp::Ordering::Less}else{std::cmp::Ordering::Greater}{*dst=src;}
+                    }
+                    _=>return Err(error("unsupported streaming aggregate")),
+                }
+            }
+        }
+        // A global aggregate has one row, including empty inputs.
+        let skip=self.skip;self.skip=0;self.remaining=Some(0);
+        if skip!=0{return Ok(None);}
+        Ok(Some((vec![state],None)))
     }
     fn next_sorted(&mut self)->Result<Option<(Vec<Vec<Value>>,Option<RecordBatch>)>,DatabaseError>{
         if self.remaining==Some(0){self.reader=None;self.pending=None;return Ok(None);}
@@ -556,6 +613,29 @@ mod tests{
         // Complex aggregates still use the full independent snapshot.
         let ResultSet::Rows{rows,..}=c.execute("SELECT COUNT(*) FROM input").unwrap()else{panic!("rows");};
         assert_eq!(rows,vec![vec![Value::Count(6)]]);
+    }
+    #[test]
+    fn global_aggregate_reduces_all_input_batches_and_empty_group(){
+        let (schema,batches)=fixture();
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.register_arrow_source("input",Arc::new(Source{schema,batches,requests:Arc::new(Mutex::new(Vec::new())),reads:Arc::new(AtomicUsize::new(0))})).unwrap();
+        let stream=c.query_arrow_stream("SELECT COUNT(*),COUNT(x),SUM(x),MIN(x),MAX(x) FROM input").unwrap();
+        let (_,ResultSet::Rows{rows,..})=stream.collect_sql().unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Count(6),Value::Count(5),Value::Integer(19),Value::Integer(1),Value::Integer(6)]]);
+        let stream=c.query_arrow_stream("SELECT COUNT(*),SUM(x),MIN(x) FROM input WHERE x>99").unwrap();
+        let (_,ResultSet::Rows{rows,..})=stream.collect_sql().unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Count(0),Value::Null,Value::Null]]);
+    }
+    #[test]
+    fn deterministic_projection_global_distinct_and_sort_across_batches(){
+        let (schema,batches)=fixture();
+        let requests=Arc::new(Mutex::new(Vec::new()));
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.register_arrow_source("input",Arc::new(Source{schema,batches,requests:requests.clone(),reads:Arc::new(AtomicUsize::new(0))})).unwrap();
+        let stream=c.query_arrow_stream("SELECT DISTINCT x+1 AS y FROM input ORDER BY y DESC NULLS LAST LIMIT 2 OFFSET 1").unwrap();
+        let (_,ResultSet::Rows{rows,..})=stream.collect_sql().unwrap()else{panic!("rows");};
+        assert_eq!(rows,vec![vec![Value::Integer(6)],vec![Value::Integer(5)]]);
+        assert_eq!(requests.lock().unwrap()[0].projection,vec![0]);
     }
     #[test]
     fn mixed_stream_converts_only_noncanonical_columns(){
