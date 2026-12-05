@@ -1,6 +1,8 @@
 //! Boolean-support convolution and additive closure over F3.
 //! Multiplicities are deliberately not represented.
 use super::*;
+mod stabilizer;
+pub use stabilizer::TranslationQuotient;
 
 struct Convolution<'a>{
     builder:&'a mut Builder,
