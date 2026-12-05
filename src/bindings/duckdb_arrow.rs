@@ -275,6 +275,153 @@ pub unsafe extern "C" fn duckdb_data_chunk_from_arrow(c:*mut DuckHandle,array:*m
     }))
 }
 
+// Legacy scan functions borrow their input descriptors. The C
+// interface is public repr(C); mirror only those ABI records needed
+// to call foreign callbacks without moving the caller's stream.
+// Arrow 60.1.0 uses these same fields and order.
+use arrow_array::{RecordBatchIterator,RecordBatchReader};
+use arrow_array::ffi_stream::FFI_ArrowArrayStream;
+use std::collections::BTreeSet;
+#[repr(C)]
+#[derive(Clone,Copy)]
+struct StreamParts{
+    get_schema:Option<unsafe extern "C" fn(*mut FFI_ArrowArrayStream,*mut FFI_ArrowSchema)->std::ffi::c_int>,
+    get_next:Option<unsafe extern "C" fn(*mut FFI_ArrowArrayStream,*mut FFI_ArrowArray)->std::ffi::c_int>,
+    get_last_error:Option<unsafe extern "C" fn(*mut FFI_ArrowArrayStream)->*const c_char>,
+    release:Option<unsafe extern "C" fn(*mut FFI_ArrowArrayStream)>,private_data:*mut c_void,
+}
+#[repr(C)]
+#[derive(Clone,Copy)]
+struct ArrayParts{
+    length:i64,null_count:i64,offset:i64,n_buffers:i64,n_children:i64,
+    buffers:*mut *const c_void,children:*mut *mut FFI_ArrowArray,dictionary:*mut FFI_ArrowArray,
+    release:Option<unsafe extern "C" fn(*mut FFI_ArrowArray)>,private_data:*mut c_void,
+}
+const _:()={
+    assert!(std::mem::size_of::<StreamParts>()==std::mem::size_of::<FFI_ArrowArrayStream>());
+    assert!(std::mem::align_of::<StreamParts>()==std::mem::align_of::<FFI_ArrowArrayStream>());
+    assert!(std::mem::size_of::<ArrayParts>()==std::mem::size_of::<FFI_ArrowArray>());
+    assert!(std::mem::align_of::<ArrayParts>()==std::mem::align_of::<FFI_ArrowArray>());
+};
+unsafe extern "C" fn borrowed_array_release(_array:*mut FFI_ArrowArray){}
+const COPY_ROWS:usize=1_000_000;
+const COPY_BYTES:usize=256*1024*1024;
+const COPY_BATCHES:usize=65_536;
+struct OwnedArrowInput{schema:SchemaRef,source:DataType,types:Vec<T>,batches:Vec<RecordBatch>,rows:usize,bytes:usize}
+impl OwnedArrowInput{
+    fn new(schema:&FFI_ArrowSchema)->Result<Self,String>{
+        let schema=Schema::try_from(schema).map_err(fail)?;
+        if schema.fields().is_empty()||schema.fields().len()>256{return Err("Arrow legacy scan schema width limit".into());}
+        let types=schema.fields().iter().map(|f|logical_type(f).map_err(fail)).collect::<Result<Vec<_>,_>>()?;
+        let names=schema.fields().iter().map(|f|f.name().to_owned()).collect::<Vec<_>>();
+        let output=schema_for(&names,&types)?;
+        Ok(Self{schema:output,source:DataType::Struct(schema.fields().clone()),types,batches:Vec::new(),rows:0,bytes:0})
+    }
+    unsafe fn push(&mut self,array:FFI_ArrowArray)->Result<(),String>{
+        if array.len()>COPY_ROWS.saturating_sub(self.rows){return Err("Arrow legacy scan row limit".into());}
+        let root=StructArray::from(unsafe{from_ffi_and_data_type(array,self.source.clone())}.map_err(fail)?);
+        if root.null_count()!=0||root.num_columns()!=self.types.len()||root.get_array_memory_size()>COPY_BYTES{
+            return Err("invalid or oversized Arrow legacy scan struct".into());
+        }
+        let mut start=0;
+        while start<root.len(){
+            let end=(start+C_VECTOR_SIZE).min(root.len());
+            let mut rows=Vec::with_capacity(end-start);
+            for i in start..end{
+                rows.push(self.types.iter().zip(root.columns()).map(|(&t,a)|value(a.as_ref(),t,i).map_err(fail)).collect::<Result<Vec<_>,_>>()?);
+            }
+            let batch=batch_from_rows(self.schema.clone(),&self.types,&rows).map_err(fail)?;
+            self.bytes=self.bytes.checked_add(batch.get_array_memory_size()).ok_or("Arrow legacy scan byte overflow")?;
+            if self.bytes>COPY_BYTES||self.batches.len()>=COPY_BATCHES{return Err("Arrow legacy scan byte/batch limit".into());}
+            self.batches.push(batch);start=end;
+        }
+        self.rows+=root.len();
+        Ok(())
+    }
+    fn register(&self,id:u64,name:&str)->Result<(),String>{
+        // All foreign callbacks have completed before entering the
+        // connection lock. The copied Arrow buffers are Rust-owned.
+        let reader=RecordBatchIterator::new(self.batches.iter().cloned().map(Ok),self.schema.clone());
+        let conn=connection(id).map_err(|(_,e)|e)?;let mut c=conn.lock().map_err(|_|"native connection poisoned")?;
+        c.register_arrow(name,reader).map_err(|e|format!("{e:?}"))?;Ok(())
+    }
+}
+unsafe fn scan_arguments(c:*mut DuckHandle,name:*const c_char)->Result<(u64,String),String>{
+    let id=unsafe{handle_id(c,1)}.ok_or("invalid Arrow scan connection")?;
+    connection(id).map_err(|(_,e)|e)?;
+    let bytes=unsafe{c_input(name,MAX_SQL)}.map_err(|(_,e)|e)?;
+    Ok((id,std::str::from_utf8(bytes).map_err(fail)?.to_owned()))
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_arrow_scan(c:*mut DuckHandle,name:*const c_char,stream:*mut FFI_ArrowArrayStream)->u32{
+    status(guarded(||{
+        let (id,name)=unsafe{scan_arguments(c,name)}?;
+        output(stream).map_err(|(_,e)|e)?;
+        let parts=unsafe{*stream.cast::<StreamParts>()};
+        if parts.release.is_none(){return Err("Arrow scan stream is released".into());}
+        let get_schema=parts.get_schema.ok_or("Arrow stream schema callback missing")?;
+        let get_next=parts.get_next.ok_or("Arrow stream next callback missing")?;
+        let mut schema=FFI_ArrowSchema::empty();
+        if unsafe{get_schema(stream,&mut schema)}!=0{return Err("Arrow stream schema callback failed".into());}
+        let mut input=OwnedArrowInput::new(&schema)?;
+        // A bounded eager compatibility view. The foreign stream
+        // itself remains caller-owned and is never released here.
+        for _ in 0..COPY_BATCHES{
+            let mut array=FFI_ArrowArray::empty();
+            if unsafe{get_next(stream,&mut array)}!=0{return Err("Arrow stream next callback failed".into());}
+            if array.is_released(){return input.register(id,&name);}
+            unsafe{input.push(array)}?;
+        }
+        Err("Arrow stream callback count limit".into())
+    }))
+}
+fn streams()->&'static Mutex<BTreeSet<usize>>{
+    static STREAMS:OnceLock<Mutex<BTreeSet<usize>>>=OnceLock::new();
+    STREAMS.get_or_init(||Mutex::new(BTreeSet::new()))
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_arrow_array_scan(c:*mut DuckHandle,name:*const c_char,schema:*mut FFI_ArrowSchema,array:*mut FFI_ArrowArray,out:*mut *mut FFI_ArrowArrayStream)->u32{
+    status(guarded(||{
+        output(out).map_err(|(_,e)|e)?;unsafe{*out=ptr::null_mut();}
+        let (id,name)=unsafe{scan_arguments(c,name)}?;
+        output(schema).map_err(|(_,e)|e)?;output(array).map_err(|(_,e)|e)?;
+        let mut input=OwnedArrowInput::new(unsafe{&*schema})?;
+        let mut parts=unsafe{*array.cast::<ArrayParts>()};
+        if parts.release.is_none()||parts.length<0{return Err("invalid or released Arrow array".into());}
+        // Borrow the buffers using a temporary descriptor whose
+        // release callback does not own the original array. Copy
+        // every value while the caller's descriptors are still live.
+        parts.release=Some(borrowed_array_release);parts.private_data=ptr::null_mut();
+        let borrowed:FFI_ArrowArray=unsafe{std::mem::transmute(parts)};
+        unsafe{input.push(borrowed)}?;
+        let reader=RecordBatchIterator::new(input.batches.iter().cloned().map(Ok).collect::<Vec<_>>(),input.schema.clone());
+        let mut stream=Box::new(FFI_ArrowArrayStream::new(Box::new(reader)));
+        let pointer=&mut *stream as *mut FFI_ArrowArrayStream;
+        // Reserve registry capacity before publication; on failure
+        // no persistent view or foreign ownership has been changed.
+        let mut owned=streams().lock().map_err(|_|"Arrow stream registry poisoned")?;
+        if owned.len()>=4096{return Err("Arrow stream handle limit".into());}
+        input.register(id,&name)?;
+        owned.insert(pointer as usize);
+        unsafe{*out=Box::into_raw(stream);}Ok(())
+    }))
+}
+#[no_mangle]
+pub unsafe extern "C" fn duckdb_destroy_arrow_stream(out:*mut *mut FFI_ArrowArrayStream){
+    if output(out).is_err(){return;}
+    let p=unsafe{ptr::replace(out,ptr::null_mut())};
+    if p.is_null()||!p.is_aligned(){return;}
+    let owned=streams().lock().map(|mut set|set.remove(&(p as usize))).unwrap_or(false);
+    if owned{
+        drop(unsafe{Box::from_raw(p)});
+    }else{
+        // A foreign stream may use another allocator. Release its
+        // contents through its callback, never deallocate the record.
+        let parts=unsafe{*p.cast::<StreamParts>()};
+        if let Some(release)=parts.release{unsafe{release(p);}}
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
