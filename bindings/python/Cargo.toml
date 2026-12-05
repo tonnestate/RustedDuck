@@ -1,0 +1,13 @@
+[package]
+name = "rustedduck-python"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "rustedduck"
+crate-type = ["cdylib"]
+
+[dependencies]
+rd = { package = "rustedduck", path = "../.." }
+pyo3 = { version = "=0.27.2", features = ["auto-initialize"] }
