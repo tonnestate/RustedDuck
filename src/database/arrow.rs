@@ -509,6 +509,11 @@ fn shared_bigint(column:&crate::predicate::Column)->Option<Int64Array>{
 #[cfg(target_endian="little")]
 fn shared_physical(column:&crate::predicate::Column,ty:LogicalType)->Option<ArrayRef>{
     use arrow_array::types::*;
+    // The logical TIME domain may represent a boundary that Arrow
+    // Time64 cannot. Preserve the conversion path's rejection of 24:00.
+    if ty==LogicalType::Time&&column.range().is_some_and(|(lo,hi)|lo<0||hi>=crate::temporal::MICROS_PER_DAY){
+        return None;
+    }
     let a=shared_bigint(column)?;
     macro_rules! typed{($ty:ty)=>{Arc::new(PrimitiveArray::<$ty>::new(a.values().clone(),a.nulls().cloned()))};}
     Some(match ty{
@@ -846,6 +851,21 @@ mod tests{
         db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(b)],schema),ImportMode::Create).unwrap();
         assert_eq!(db.catalog["t"].table.blocks[0].column(0).unwrap().flat_values().unwrap().as_ptr(),ptr);
         assert_eq!(rows(&mut db,"SELECT x FROM t"),vec![vec![Value::Integer(-5)],vec![Value::Null],vec![Value::Integer(91)]]);
+    }
+    #[cfg(target_endian="little")]
+    #[test]
+    fn aligned_arrow_validity_words_share_producer_allocation(){
+        use arrow_buffer::{BooleanBuffer,Buffer};
+        let bits=Buffer::from_vec(vec![u64::MAX^2,u64::MAX]);
+        let ptr=bits.as_ptr();
+        let nulls=NullBuffer::new(BooleanBuffer::new(bits,0,128));
+        let values=ScalarBuffer::from((0..128i64).collect::<Vec<_>>());
+        let data=crate::predicate::Column::from_arrow_i64(values,Some(&nulls)).unwrap();
+        assert_eq!(data.validity_words().unwrap().as_ptr() as *const u8,ptr);
+        drop(nulls);
+        assert_eq!(data.get(0),Some(0));assert_eq!(data.get(1),None);assert_eq!(data.get(127),Some(127));
+        let a=shared_bigint(&data).unwrap();
+        assert_eq!(a.nulls().unwrap().inner().inner().as_ptr(),ptr);
     }
     #[test]
     fn mixed_create_and_append_retain_matching_buffers_and_check_constraints(){
