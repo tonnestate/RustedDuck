@@ -39,7 +39,7 @@ pub struct SqlObservationCheck{
     /// No assertion about semantic equivalence or future executions.
     pub result_matches:bool,
 }
-fn decode(store:&VersionStore,at:CommitId,key:&ObjectKey,l:UnifiedLimits)
+pub(super) fn decode(store:&VersionStore,at:CommitId,key:&ObjectKey,l:UnifiedLimits)
     ->Result<(Revision,VersionDigest,String)>{
     if key.kind!=ObjectKind::Source||!key.name.starts_with(PREFIX){
         return Err(UnifiedError::Json(MemoryJsonError::Invalid("SQL observation key")));
@@ -85,6 +85,107 @@ pub(super) fn audit(db:&Database,store:&VersionStore,revision:UnifiedRevision,at
         SqlAffectedObject{key,review_state}
     }).collect();
     Ok(SqlFreshnessReport{revision,knowledge_commit:at,sql_snapshot,observations,affected,scanned_observation_bytes})
+}
+
+
+/// Refresh only an explicitly selected source. Rebind selected ordinary
+/// facts only when the ordered, typed result is exactly unchanged.
+/// Historical sources are retained, and other dependency edges are untouched.
+pub(super) fn refresh(db:&mut Database,store:&mut VersionStore,input:&str,l:UnifiedLimits,
+    payload_budget:usize,reply_budget:usize)->Result<String>{
+    use crate::version::protocol::{decode_sql_refresh_request,sql_refresh_reply};
+    let request=decode_sql_refresh_request(input,l.batch.json)?;
+    let at=request.expected;
+    if request.branch.len()>l.archive.max_string_bytes{return Err(UnifiedError::Limit("branch name"));}
+    if store.head(&request.branch).map_err(MemoryJsonError::Version)?!=at{
+        return Err(UnifiedError::StaleRevision);
+    }
+    let (previous,captured_snapshot,recorded_sql)=decode(store,at,&request.source.key,l)?;
+    if previous!=request.source||recorded_sql!=request.sql{return Err(UnifiedError::StaleRevision);}
+    let knowledge_limits=l.batch.json.context.knowledge;
+    let review=store.audit_knowledge(at,knowledge_limits).map_err(MemoryJsonError::Knowledge)?;
+    // Historical observations are raw sources, not derived or refuted claims.
+    if review.states.get(&previous.key)!=Some(&ReviewState::Untracked){
+        return Err(UnifiedError::Json(MemoryJsonError::Invalid("SQL refresh source must be untracked")));
+    }
+    let current_snapshot=db.paired_snapshot_digest(l.max_sql_file_bytes)?;
+    let result=db.execute_snapshot_select(&request.sql)?;
+    let max=l.archive.max_payload_bytes.min(l.batch.json.context.max_logical_payload_bytes);
+    let comparison=encode_sql_observation(&request.sql,&captured_snapshot,&result,max)?;
+    let stored=store.get(at,&previous.key).map_err(MemoryJsonError::Version)?
+        .ok_or(UnifiedError::Invalid("SQL observation disappeared"))?;
+    let result_matches=comparison.as_slice()==stored;
+    drop(comparison);
+    // Never preserve the validity of a claim from changed evidence simply
+    // by substituting the source revision. A separate derivation is needed.
+    if !result_matches&&!request.targets.is_empty(){
+        return Err(UnifiedError::Json(MemoryJsonError::Invalid("changed SQL result cannot rebind facts")));
+    }
+    let bytes=encode_sql_observation(&request.sql,&current_snapshot,&result,max)?;
+    decode_sql_observation(&bytes)?;
+    let key=ObjectKey::new(ObjectKind::Source,format!("{PREFIX}{}",hex(&VersionStore::payload_digest(&bytes))));
+    let source=Revision::from_payload(key.clone(),&bytes).map_err(MemoryJsonError::Knowledge)?;
+    let created=match store.get(at,&key).map_err(MemoryJsonError::Version)?{
+        Some(existing)=>{
+            if existing!=bytes.as_slice(){return Err(UnifiedError::Invalid("SQL observation identity collision"));}
+            if review.states.get(&key)!=Some(&ReviewState::Untracked){
+                return Err(UnifiedError::Json(MemoryJsonError::Invalid("replacement source must be untracked")));
+            }
+            false
+        }
+        None=>true,
+    };
+    let mut edits=Vec::new();let mut rebound=Vec::new();let mut edit_bytes=0usize;
+    if created{
+        charge(&mut edit_bytes,bytes.len(),payload_budget,"SQL refresh payload bytes")?;
+        edits.push(Edit::Put(key,bytes));
+    }
+    for target in &request.targets{
+        if target.key.kind!=ObjectKind::Fact||target.key.name.starts_with("mvc:"){
+            return Err(UnifiedError::Json(MemoryJsonError::Invalid("SQL refresh target must be an ordinary fact")));
+        }
+        let actual=store.revision(at,&target.key).map_err(MemoryJsonError::Knowledge)?;
+        if actual!=*target||review.states.get(&target.key)!=Some(&ReviewState::Current){
+            return Err(UnifiedError::StaleRevision);
+        }
+        let meta=knowledge::metadata_key(0,&target.key);
+        let raw=store.get(at,&meta).map_err(MemoryJsonError::Version)?
+            .ok_or(UnifiedError::Invalid("SQL refresh missing derivation"))?;
+        let knowledge::Record::Derivation(mut derivation)=knowledge::decode(&meta,raw).map_err(MemoryJsonError::Knowledge)? else{
+            return Err(UnifiedError::Invalid("SQL refresh expected derivation"));
+        };
+        if derivation.target!=*target{
+            return Err(UnifiedError::StaleRevision);
+        }
+        let Some(index)=derivation.premises.iter().position(|p|p==&previous)else{
+            return Err(UnifiedError::Json(MemoryJsonError::Invalid("SQL refresh target lacks exact direct source premise")));
+        };
+        if previous==source{continue;}
+        if derivation.premises.iter().any(|p|p.key==source.key){
+            return Err(UnifiedError::Json(MemoryJsonError::Invalid("SQL refresh duplicate replacement premise")));
+        }
+        derivation.premises[index]=source.clone();
+        let edit=derivation.into_edit().map_err(MemoryJsonError::Knowledge)?;
+        if let Edit::Put(_,ref payload)=edit{
+            charge(&mut edit_bytes,payload.len(),payload_budget,"SQL refresh payload bytes")?;
+        }
+        edits.push(edit);rebound.push(target.clone());
+    }
+    if edits.len()>l.batch.json.max_edits{return Err(UnifiedError::Limit("SQL refresh edits"));}
+    let next=if edits.is_empty(){at}else{CommitId(store.commit_count())};
+    let reply=sql_refresh_reply(next,&previous,&source,result_matches,&rebound,created,reply_budget)?;
+    if edits.is_empty(){return Ok(reply);}
+    let committed=store.commit(&request.branch,at,edits,"refresh selected SQL observation")
+        .map_err(MemoryJsonError::Version)?;
+    if committed!=next{return Err(UnifiedError::Invalid("SQL refresh commit identity"));}
+    // The entire enclosing batch is still private. Fail closed if new
+    // metadata violates graph bounds or any rebound target is not current.
+    let after=store.audit_knowledge(committed,knowledge_limits).map_err(MemoryJsonError::Knowledge)?;
+    if after.states.get(&source.key)!=Some(&ReviewState::Untracked)||
+        rebound.iter().any(|r|after.states.get(&r.key)!=Some(&ReviewState::Current)){
+        return Err(UnifiedError::Invalid("SQL refresh postcondition"));
+    }
+    Ok(reply)
 }
 
 impl UnifiedDatabase{
