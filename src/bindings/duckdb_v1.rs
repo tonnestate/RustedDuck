@@ -173,9 +173,18 @@ struct OwnedResult{
 }
 /// The deprecated C accessors expose result-owned, NUL-terminated
 /// strings. Box allocations remain stable across cache insertions.
+#[derive(Clone,Copy,Default,PartialEq,Eq)]
+enum ResultAccess{#[default] Unused,Legacy,Chunk}
 #[derive(Default)]
 struct BorrowedStrings{
     entries:BTreeMap<(u64,u64),Box<[u8]>>,bytes:usize,
+    // These allocations are result-owned and never resized after publication.
+    columns:BTreeMap<usize,LegacyColumn>,access:ResultAccess,
+}
+fn claim_result_access(r:&OwnedResult,access:ResultAccess)->bool{
+    let Ok(mut cache)=r.borrowed_strings.lock()else{return false;};
+    if cache.access!=ResultAccess::Unused&&cache.access!=access{return false;}
+    cache.access=access;true
 }
 unsafe fn result_state<'a>(r:*const DuckResult)->Option<&'a OwnedResult>{
     if r.is_null()||!r.is_aligned(){return None;}
@@ -871,8 +880,11 @@ pub unsafe extern "C" fn duckdb_execute_prepared_streaming(p:*mut DuckHandle,out
 }
 unsafe fn cell_value<'a>(result:*mut DuckResult,col:u64,row:u64)->Option<&'a Value>{
     let (Ok(col),Ok(row))=(usize::try_from(col),usize::try_from(row))else{return None;};
-    let ResultSet::Rows{rows,..}=(unsafe{result_state(result)})?.rows.as_deref()?else{return None;};
-    rows.get(row)?.get(col)
+    let state=unsafe{result_state(result)}?;
+    let ResultSet::Rows{rows,..}=state.rows.as_deref()?else{return None;};
+    let value=rows.get(row)?.get(col)?;
+    if !claim_result_access(state,ResultAccess::Legacy){return None;}
+    Some(value)
 }
 fn integer(v:&Value)->Option<i128>{
     match v{
@@ -1902,7 +1914,126 @@ unsafe fn chunk_mut<'a>(p:*mut DuckDataChunk)->Option<&'a mut DuckDataChunk>{
     unsafe{vector_mut(p)}.filter(|v|matches!(v.shape.kind,CVectorKind::Array(_)))
         .and_then(|v|v.children.get_mut(0)).map_or(ptr::null_mut(),|v|&mut **v)
 }
+// Legacy column arrays differ from vector buffers: VARCHAR is char**,
+// BLOB is duckdb_blob[], DECIMAL is always hugeint, and precision-specific
+// timestamps are converted to microseconds. Never expose a vector buffer
+// with an incompatible layout as a deprecated result column.
+struct LegacyColumn{
+    data:Option<Vec<u64>>,nulls:Vec<bool>,_payloads:Vec<Box<[u8]>>,bytes:usize,
+}
+fn legacy_precise_timestamp(n:i64,ty:T)->Option<i64>{
+    if n==i64::MIN||n==i64::MAX{return export_timestamp(n);}
+    let micros=match ty{
+        T::TimestampS=>n.checked_mul(1_000_000)?,
+        T::TimestampMs=>n.checked_mul(1_000)?,
+        T::TimestampNs=>n/1_000,
+        _=>return None,
+    };
+    if micros==i64::MIN||micros==i64::MAX{return None;}
+    export_timestamp(micros)
+}
+impl LegacyColumn{
+    fn build(ty:T,rows:&[Vec<Value>],col:usize,budget:usize)->VectorResult<Self>{
+        use T::*;
+        if rows.len()>C_VECTOR_MAX_CAPACITY{return Err("legacy result row limit");}
+        let ordinary=matches!(ty,Boolean|TinyInt|SmallInt|Integer|BigInt|UTinyInt|USmallInt|UInteger|UBigInt|
+            HugeInt|UHugeInt|Float|Double|Date|Time|Timestamp|TimestampTz|Interval);
+        let shape=if ordinary{Some(VectorShape::new(ty)?)}else{None};
+        let stride=match ty{
+            Varchar=>std::mem::size_of::<*mut c_char>(),
+            Blob=>std::mem::size_of::<DuckBlob>(),
+            Decimal(_)=>std::mem::size_of::<DuckHugeInt>(),
+            TimestampS|TimestampMs|TimestampNs=>std::mem::size_of::<i64>(),
+            _=>shape.as_ref().map_or(0,|s|s.stride),
+        };
+        let raw=rows.len().checked_mul(stride).ok_or("legacy column overflow")?;
+        let words=raw.checked_add(7).ok_or("legacy column overflow")?/8;
+        let mut bytes=words.checked_mul(8).and_then(|b|b.checked_add(rows.len()))
+            .and_then(|b|b.checked_add(256)).ok_or("legacy column overflow")?;
+        // Reserve the temporary native vector's worst-case validity cost.
+        if let Some(shape)=&shape{
+            let temporary=shape.cost(rows.len())?;
+            if temporary.checked_add(rows.len()).and_then(|b|b.checked_add(256)).map_or(true,|b|b>budget){
+                return Err("legacy result allocation budget");
+            }
+        }
+        if bytes>budget{return Err("legacy result allocation budget");}
+        let mut out=Self{data:None,nulls:vec![false;rows.len()],_payloads:Vec::new(),bytes:0};
+        if stride==0{
+            // Upstream legacy API skips unsupported complex columns.
+            out.bytes=bytes;return Ok(out);
+        }
+        let mut vector=shape.map(|s|DuckVector::new(s,rows.len(),false)).transpose()?;
+        if vector.is_none(){out.data=Some(vec![0u64;words]);}
+        for (i,row) in rows.iter().enumerate(){
+            let v=row.get(col).ok_or("legacy result schema mismatch")?;
+            if matches!(v,Value::Null){out.nulls[i]=true;continue;}
+            if let Some(vector)=vector.as_mut(){vector.write_scalar(i,v)?;continue;}
+            // The destination is preallocated; write exactly the legacy stride.
+            let dst=unsafe{out.data.as_mut().expect("legacy storage").as_mut_ptr().cast::<u8>().add(i*stride)};
+            match (ty,v){
+                (Varchar,Value::Text(text))=>{
+                    bytes=bytes.checked_add(text.len()).and_then(|b|b.checked_add(65)).ok_or("legacy string overflow")?;
+                    if bytes>budget{return Err("legacy result allocation budget");}
+                    let mut payload=Vec::with_capacity(text.len()+1);
+                    payload.extend_from_slice(text.as_bytes());payload.push(0);
+                    let mut payload=payload.into_boxed_slice();
+                    unsafe{dst.cast::<*mut c_char>().write_unaligned(payload.as_mut_ptr().cast());}
+                    out._payloads.push(payload);
+                }
+                (Blob,Value::Blob(blob))=>{
+                    bytes=bytes.checked_add(blob.len().max(1)).and_then(|b|b.checked_add(64)).ok_or("legacy blob overflow")?;
+                    if bytes>budget{return Err("legacy result allocation budget");}
+                    let mut payload=if blob.is_empty(){vec![0]}else{blob.to_vec()}.into_boxed_slice();
+                    unsafe{dst.cast::<DuckBlob>().write_unaligned(DuckBlob{data:payload.as_mut_ptr().cast(),size:blob.len() as u64});}
+                    out._payloads.push(payload);
+                }
+                (Decimal(d),Value::Decimal(v)) if v.ty()==d=>{
+                    unsafe{dst.cast::<DuckHugeInt>().write_unaligned(huge(v.coefficient()));}
+                }
+                (TimestampS,Value::TimestampS(n))|(TimestampMs,Value::TimestampMs(n))|(TimestampNs,Value::TimestampNs(n))=>{
+                    let micros=legacy_precise_timestamp(*n,ty).ok_or("legacy timestamp out of range")?;
+                    unsafe{dst.cast::<i64>().write_unaligned(micros);}
+                }
+                _=>return Err("legacy result value/type mismatch"),
+            }
+        }
+        if let Some(vector)=vector{out.data=Some(vector.data);}
+        out.bytes=bytes;Ok(out)
+    }
+}
+unsafe fn legacy_column(result:*mut DuckResult,col:u64)->(*mut c_void,*mut bool){
+    let empty=(ptr::null_mut(),ptr::null_mut());
+    let (Some(r),Ok(col))=(unsafe{result_state(result)},usize::try_from(col))else{return empty;};
+    if r.error.is_some()||r.chunk_error.get().is_some(){return empty;}
+    let Some(&ty)=r.types.get(col)else{return empty;};
+    let Some(ResultSet::Rows{rows,..})=r.rows.as_deref()else{return empty;};
+    let Ok(mut cache)=r.borrowed_strings.lock()else{return empty;};
+    if cache.access==ResultAccess::Chunk{return empty;}
+    if !cache.columns.contains_key(&col){
+        let built=catch_unwind(AssertUnwindSafe(||LegacyColumn::build(ty,rows,col,C_VECTOR_MAX_BYTES.saturating_sub(cache.bytes))));
+        let column=match built{
+            Ok(Ok(column))=>column,
+            Ok(Err(e))=>{vector_failure(e);return empty;}
+            Err(_)=>{vector_failure("legacy result materialization panicked");return empty;}
+        };
+        cache.bytes+=column.bytes;cache.columns.insert(col,column);
+    }
+    cache.access=ResultAccess::Legacy;
+    let column=cache.columns.get_mut(&col).expect("published column");
+    let data=column.data.as_mut().filter(|v|!v.is_empty()).map_or(ptr::null_mut(),|v|v.as_mut_ptr().cast());
+    let mask=if column.nulls.is_empty(){ptr::null_mut()}else{column.nulls.as_mut_ptr()};
+    (data,mask)
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_column_data(result:*mut DuckResult,col:u64)->*mut c_void{
+    unsafe{legacy_column(result,col)}.0
+}
+#[no_mangle]pub unsafe extern "C" fn duckdb_nullmask_data(result:*mut DuckResult,col:u64)->*mut bool{
+    unsafe{legacy_column(result,col)}.1
+}
+
 fn result_chunk_count(r:&OwnedResult)->usize{
+    if r.borrowed_strings.lock().map_or(true,|c|c.access==ResultAccess::Legacy){return 0;}
     match r.rows.as_deref(){Some(ResultSet::Rows{rows,..})=>rows.len().div_ceil(C_VECTOR_SIZE),_=>0}
 }
 fn result_chunk(r:&OwnedResult,i:usize)->*mut DuckDataChunk{
@@ -1910,6 +2041,7 @@ fn result_chunk(r:&OwnedResult,i:usize)->*mut DuckDataChunk{
     let Some(ResultSet::Rows{rows,..})=r.rows.as_deref()else{return ptr::null_mut();};
     let Some(start)=i.checked_mul(C_VECTOR_SIZE)else{return ptr::null_mut();};
     if start>=rows.len(){return ptr::null_mut();}
+    if !claim_result_access(r,ResultAccess::Chunk){return ptr::null_mut();}
     let end=start.saturating_add(C_VECTOR_SIZE).min(rows.len());
     match DuckDataChunk::from_rows(&r.types,&rows[start..end]){
         Ok(c)=>Box::into_raw(Box::new(c)),
@@ -1925,6 +2057,7 @@ fn result_chunk(r:&OwnedResult,i:usize)->*mut DuckDataChunk{
 }
 #[no_mangle]pub unsafe extern "C" fn duckdb_fetch_chunk(r:DuckResult)->*mut DuckDataChunk{
     let Some(r)=(unsafe{result_state(&r)})else{return ptr::null_mut();};
+    if !claim_result_access(r,ResultAccess::Chunk){return ptr::null_mut();}
     #[cfg(feature="arrow")]
     if let Some(stream)=&r.stream{
         if r.chunk_error.get().is_some(){return ptr::null_mut();}
@@ -2099,6 +2232,69 @@ impl DuckVector{
     }
 }
 
+// An affine selection run is s(j)=a+j. On pointer-free, fixed-width
+// numeric domains, the observation at every output position is precisely
+// the source physical cell and its validity bit. No Value conversion,
+// intermediate row objects, or arithmetic on payloads is needed.
+fn raw_numeric(v:&DuckVector)->bool{
+    use T::*;
+    v.shape.kind==CVectorKind::Scalar&&matches!(v.shape.ty,TinyInt|SmallInt|Integer|BigInt|HugeInt|
+        UTinyInt|USmallInt|UInteger|UBigInt|UHugeInt|Float|Double)
+}
+fn copy_fixed_span(src:&DuckVector,dst:&mut DuckVector,start:usize,out:usize,len:usize){
+    let stride=src.shape.stride;
+    // Both vectors are independently owned, with admitted bounds and equal
+    // strides. All bit patterns in this restricted numeric family are valid
+    // physical representations, including exact floating-point payloads.
+    unsafe{ptr::copy_nonoverlapping(src.data.as_ptr().cast::<u8>().add(start*stride),
+        dst.data.as_mut_ptr().cast::<u8>().add(out*stride),len*stride);}
+    if src.validity.is_none()&&dst.validity.is_none(){return;}
+    dst.ensure_validity();
+    let target=dst.validity.as_mut().expect("validity allocated");
+    let mut left=len;let mut s=start;let mut d=out;
+    while left>0{
+        let n=left.min(64-d%64);
+        let word=match &src.validity{
+            None=>u64::MAX,
+            Some(mask)=>{
+                let shift=s%64;
+                let mut value=mask[s/64]>>shift;
+                if shift!=0{value|=mask.get(s/64+1).copied().unwrap_or(0)<<(64-shift);}
+                value
+            }
+        };
+        let low=if n==64{u64::MAX}else{(1u64<<n)-1};
+        let mask=low<<(d%64);
+        target[d/64]=(target[d/64]&!mask)|((word&low)<<(d%64));
+        s+=n;d+=n;left-=n;
+    }
+}
+fn fixed_gather(src:&DuckVector,dst:&mut DuckVector,indices:&[u32],offset:usize)->VectorResult<usize>{
+    if !raw_numeric(src)||src.shape.ty!=dst.shape.ty||
+        offset.checked_add(indices.len()).map_or(true,|end|end>dst.capacity)||
+        indices.iter().any(|&i|i as usize>=src.capacity){
+        return Err("selection destination or source mismatch");
+    }
+    // Validate all indices before any write. Decompose into maximal +1
+    // affine runs; repeated/reordered indices retain their multiplicity.
+    let mut at=0;let mut runs=0;
+    while at<indices.len(){
+        let start=indices[at] as usize;
+        let mut end=at+1;
+        while end<indices.len()&&indices[end] as usize==start+end-at{end+=1;}
+        copy_fixed_span(src,dst,start,offset+at,end-at);
+        at=end;runs+=1;
+    }
+    Ok(runs)
+}
+fn fixed_gather_in_place(v:&mut DuckVector,indices:&[u32],offset:usize)->VectorResult<()>{
+    if offset.checked_add(indices.len()).map_or(true,|end|end>v.capacity){return Err("selection destination mismatch");}
+    if indices.is_empty(){return Ok(());}
+    // Preserve snapshot semantics when source and destination alias.
+    let mut temporary=DuckVector::new(v.shape.clone(),indices.len(),false)?;
+    fixed_gather(v,&mut temporary,indices,0)?;
+    copy_fixed_span(&temporary,v,0,offset,indices.len());Ok(())
+}
 pub struct DuckSelection{indices:Vec<u32>}
 #[no_mangle]pub extern "C" fn duckdb_create_selection_vector(n:u64)->*mut DuckSelection{
     let Ok(n)=usize::try_from(n)else{return ptr::null_mut();};
@@ -2116,6 +2312,22 @@ pub struct DuckSelection{indices:Vec<u32>}
     let (Ok(count),Ok(offset),Ok(dst_offset))=(usize::try_from(src_count),usize::try_from(src_offset),usize::try_from(dst_offset))else{return;};
     let Some(sel)=(unsafe{sel.as_ref()})else{return;};
     if offset>count||count>sel.indices.len(){vector_failure("invalid selection range");return;}
+    let indices=&sel.indices[offset..count];
+    if src==dst{
+        if let Some(v)=unsafe{vector_mut(src)}{
+            if raw_numeric(v){
+                if let Err(e)=fixed_gather_in_place(v,indices,dst_offset){vector_failure(e);}
+                return;
+            }
+        }
+    }else if !src.is_null()&&src.is_aligned(){
+        let source=unsafe{&*src};
+        if raw_numeric(source){
+            let Some(target)=(unsafe{vector_mut(dst)})else{return;};
+            if let Err(e)=fixed_gather(source,target,indices,dst_offset){vector_failure(e);}
+            return;
+        }
+    }
     // Snapshot the selected values first, permitting src == dst.
     let values={
         let Some(src)=(unsafe{vector_mut(src)})else{return;};
@@ -2133,7 +2345,8 @@ pub struct DuckSelection{indices:Vec<u32>}
     // No dangling references to the selection object or overwritten data.
     let result=(||->VectorResult<DuckVector>{
         let mut out=DuckVector::new(v.shape.clone(),v.capacity,v.owned)?;
-        for (i,&index) in sel.indices[..len].iter().enumerate(){out.write_value(i,&v.read_value(index as usize)?)?;}
+        if raw_numeric(v){fixed_gather(v,&mut out,&sel.indices[..len],0)?;}
+        else{for (i,&index) in sel.indices[..len].iter().enumerate(){out.write_value(i,&v.read_value(index as usize)?)?;}}
         Ok(out)
     })();
     match result{Ok(out)=>*v=out,Err(e)=>vector_failure(e)}
@@ -3671,6 +3884,85 @@ mod tests{
             assert_eq!(duckdb_get_type_id(child),4);
             duckdb_destroy_logical_type(&mut scalar);duckdb_destroy_logical_type(&mut child);
             assert_eq!(duckdb_get_type_id(list),24);duckdb_destroy_logical_type(&mut list);
+        }
+    }
+}
+
+#[cfg(test)]
+mod legacy_and_affine_selection_tests{
+    use super::*;
+    #[test]fn affine_runs_preserve_bits_order_nulls_and_untouched_destination(){
+        let shape=VectorShape::new(T::BigInt).unwrap();
+        let mut src=DuckVector::new(shape.clone(),150,true).unwrap();
+        let mut dst=DuckVector::new(shape,160,true).unwrap();
+        for i in 0..150{src.write(i,i as i64-70).unwrap();if i%3==0{src.set_null(i).unwrap();}}
+        for i in 0..160{dst.write(i,999i64).unwrap();if i%7==0{dst.set_null(i).unwrap();}}
+        let mut indices:Vec<u32>=(29..123).collect();indices.extend([1,1,7,8,9,0]);
+        let before:Vec<_>=(0..160).map(|i|dst.read_value(i).unwrap()).collect();
+        let expected:Vec<_>=indices.iter().map(|&i|src.read_value(i as usize).unwrap()).collect();
+        assert_eq!(fixed_gather(&src,&mut dst,&indices,19).unwrap(),5);
+        for i in 0..160{
+            let expected=if i>=19&&i<19+indices.len(){&expected[i-19]}else{&before[i]};
+            assert_eq!(&dst.read_value(i).unwrap(),expected);
+        }
+        let before:Vec<_>=(0..160).map(|i|dst.read_value(i).unwrap()).collect();
+        assert!(fixed_gather(&src,&mut dst,&[0,150],0).is_err());
+        assert_eq!((0..160).map(|i|dst.read_value(i).unwrap()).collect::<Vec<_>>(),before);
+        fixed_gather_in_place(&mut dst,&[20,19,20,21,22],19).unwrap();
+        for (i,&j) in [20usize,19,20,21,22].iter().enumerate(){
+            assert_eq!(dst.read_value(19+i).unwrap(),before[j]);
+        }
+    }
+    #[test]fn raw_float_selection_preserves_nan_payload_and_signed_zero(){
+        let shape=VectorShape::new(T::Double).unwrap();
+        let mut src=DuckVector::new(shape.clone(),2,true).unwrap();
+        let mut dst=DuckVector::new(shape,2,true).unwrap();
+        let nan=0x7ff8_1234_5678_9abcu64;
+        src.write(0,nan).unwrap();src.write(1,(-0.0f64).to_bits()).unwrap();
+        fixed_gather(&src,&mut dst,&[1,0],0).unwrap();
+        assert_eq!(dst.read::<u64>(0).unwrap(),(-0.0f64).to_bits());
+        assert_eq!(dst.read::<u64>(1).unwrap(),nan);
+    }
+    fn fixture()->DuckResult{
+        let mut r=DuckResult::default();
+        let rows=vec![
+            vec![Value::Integer(-7),Value::Text("abc".into()),Value::Blob(vec![0,255].into()),Value::TimestampNs(-1234)],
+            vec![Value::Null,Value::Null,Value::Blob(Vec::new().into()),Value::TimestampNs(i64::MIN)],
+        ];
+        let names=vec!["id".into(),"name".into(),"bytes".into(),"time".into()];
+        publish_result(&mut r,OwnedResult{#[cfg(feature="arrow")]stream:None,
+            rows:Some(Arc::new(ResultSet::Rows{columns:names,rows})),types:Arc::new(vec![T::Integer,T::Varchar,T::Blob,T::TimestampNs]),
+            names:["id","name","bytes","time"].iter().map(|n|cstring(n)).collect(),error:None,
+            next_chunk:Mutex::new(0),chunk_error:OnceLock::new(),
+            borrowed_strings:Mutex::new(BorrowedStrings::default()),statement_kind:None});
+        r
+    }
+    #[test]fn legacy_columns_are_stable_and_have_distinct_c_layouts(){
+        unsafe{
+            let mut r=fixture();
+            let mask=duckdb_nullmask_data(&mut r,0);
+            let data=duckdb_column_data(&mut r,0).cast::<i32>();
+            assert!(!data.is_null()&&!mask.is_null());assert_eq!(*data,-7);
+            assert!(!*mask&&*mask.add(1));
+            let strings=duckdb_column_data(&mut r,1).cast::<*mut c_char>();
+            assert_eq!(CStr::from_ptr(*strings).to_bytes(),b"abc");assert!((*strings.add(1)).is_null());
+            let blobs=duckdb_column_data(&mut r,2).cast::<DuckBlob>();
+            assert_eq!(std::slice::from_raw_parts((*blobs).data.cast::<u8>(),2),&[0,255]);
+            assert_eq!((*blobs.add(1)).size,0);
+            let times=duckdb_column_data(&mut r,3).cast::<i64>();
+            assert_eq!(*times,-1);assert_eq!(*times.add(1),-i64::MAX);
+            assert_eq!(duckdb_column_data(&mut r,0),data.cast());
+            assert_eq!(duckdb_nullmask_data(&mut r,0),mask);
+            assert!(duckdb_column_data(&mut r,9).is_null());
+            assert_eq!(duckdb_result_chunk_count(std::ptr::read(&r)),0);
+            assert!(duckdb_result_get_chunk(std::ptr::read(&r),0).is_null());
+            duckdb_destroy_result(&mut r);
+            let mut r=fixture();
+            let mut chunk=duckdb_result_get_chunk(std::ptr::read(&r),0);
+            assert!(!chunk.is_null());
+            assert!(duckdb_column_data(&mut r,0).is_null());
+            assert!(duckdb_nullmask_data(&mut r,0).is_null());
+            duckdb_destroy_data_chunk(&mut chunk);duckdb_destroy_result(&mut r);
         }
     }
 }
