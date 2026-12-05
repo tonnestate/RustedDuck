@@ -830,6 +830,26 @@ pub(super) fn encode_sql_observation(sql:&str,snapshot:&VersionDigest,result:&cr
     }
     w.raw("]}")?;Ok(w.out.into_bytes())
 }
+/// Validate the observation envelope and bound the parser. The content
+/// address is verified by the caller before trusting the metadata.
+#[cfg(unix)]
+pub(super) fn decode_sql_observation(bytes:&[u8])->Result<(VersionDigest,String)>{
+    let input=std::str::from_utf8(bytes).map_err(|_|MemoryJsonError::Invalid("observation UTF-8"))?;
+    let node=json::parse(input).map_err(|e|match e{
+        json::Error::Limit=>MemoryJsonError::Limit("observation parser"),
+        _=>MemoryJsonError::Invalid("observation JSON"),
+    })?;
+    let f=Fields::parse(&node)?;
+    f.allow(&["format","sql_snapshot_digest","sql","columns","rows"])?;
+    if f.text("format")?!="rustedduck/sql-observation/v1"{return Err(MemoryJsonError::Invalid("observation format"));}
+    let columns=array(f.required("columns")?,usize::MAX)?;
+    for column in columns{text(column)?;}
+    for row in array(f.required("rows")?,usize::MAX)?{
+        if array(row,columns.len())?.len()!=columns.len(){return Err(MemoryJsonError::Invalid("observation row shape"));}
+    }
+    Ok((digest(f.text("sql_snapshot_digest")?)?,f.text("sql")?.to_owned()))
+}
+
 #[cfg(unix)]
 pub(super) fn sql_observation_reply(at:CommitId,revision:&Revision,created:bool,max:usize)->Result<String>{
     let mut w=Writer::new(max);
