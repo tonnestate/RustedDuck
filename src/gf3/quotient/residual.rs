@@ -390,6 +390,72 @@ impl ResidualPlan{
         // ID, establishes cache identity. It survives graph edits.
         self.cache=std::mem::take(&mut old.cache);
     }
+    /// Evaluate distinct projected targets by independent component
+    /// families. Unlike a bounded rolling memo, this grouping covers
+    /// the complete admitted batch. One component-local equation is
+    /// solved once, even if its targets are far apart in input order.
+    ///
+    /// None means exact infeasibility. In feasibility-only mode an
+    /// empty vector denotes success; otherwise it is a full residual
+    /// witness in original slot order. The public batch admission
+    /// bounds the product of target count and witness length.
+    pub(super) fn solve_family(&mut self,targets:&[TritVector],original_len:usize,retain:bool,
+        stats:&mut ReachStats,l:ReachLimits)->Result<Vec<Option<Vec<bool>>>,Gf3Error>{
+        stats.residual_components=self.components.len();
+        stats.independent_residual=true;
+        let mut results=Vec::with_capacity(targets.len());
+        tick(stats,l,targets.len())?;
+        for &target in targets{
+            if support(target)&!self.covered!=0{results.push(None);}
+            else if retain{
+                tick(stats,l,original_len)?;
+                results.push(Some(vec![false;original_len]));
+            }else{results.push(Some(Vec::new()));}
+        }
+        tick(stats,l,original_len)?;
+        let mut scratch=vec![false;original_len];
+        for component in &mut self.components{
+            stats.residual_rank+=component.rank;
+            stats.residual_nullity+=component.columns.len()-component.rank;
+            if component.columns.len()!=component.rank{stats.independent_residual=false;}
+            let mut local=BTreeMap::<TritVector,Vec<usize>>::new();
+            for (i,&target) in targets.iter().enumerate(){
+                tick(stats,l,1)?;
+                if results[i].is_none(){continue;}
+                let target=TritVector{ones:target.ones&component.mask,twos:target.twos&component.mask};
+                local.entry(target).or_default().push(i);
+            }
+            for (target,positions) in local{
+                let count=component.columns.len();
+                tick(stats,l,count)?;
+                // Direct basis witnesses need not write every free
+                // variable. Clear all local slots before each solve.
+                for c in &component.columns{scratch[c.index]=false;}
+                stats.batch_component_solves+=1;
+                stats.batch_component_reuses+=positions.len()-1;
+                if !component.solve(target,&mut scratch,stats,l,&mut self.cache)?{
+                    stats.batch_component_negative_classes+=1;
+                    tick(stats,l,positions.len())?;
+                    for i in positions{results[i]=None;}
+                    continue;
+                }
+                // Independent projected-coordinate verification,
+                // including feasibility-only batches.
+                tick(stats,l,count)?;
+                let sum=component.columns.iter().fold(TritVector::ZERO,|s,c|
+                    if scratch[c.index]{s.add(c.value)}else{s});
+                if sum!=target{return Err(Gf3Error::Invariant);}
+                if retain{
+                    for i in positions{
+                        tick(stats,l,count)?;
+                        let bits=results[i].as_mut().ok_or(Gf3Error::Invariant)?;
+                        for c in &component.columns{bits[c.index]=scratch[c.index];}
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
     pub(super) fn solve(&mut self,target:TritVector,selected:&mut [bool],
         stats:&mut ReachStats,l:ReachLimits)->Result<bool,Gf3Error>{
         stats.residual_components=self.components.len();
@@ -634,6 +700,29 @@ mod tests{
         assert_eq!(stats.quotient_delta_group_solves,1);
         assert_eq!(stats.quotient_delta_coordinates,2);
         assert!(verify_boolean(5,&values,target,&selected));
+    }
+
+    #[test]
+    fn component_families_factor_cartesian_target_products(){
+        let l=ReachLimits::default();let a=unit(0);let b=unit(1);
+        let c=unit(2);let d=unit(3);
+        let columns=cols(&[a,b,a.add(b),c,d,c.add(d)]);
+        let local=[TritVector::ZERO,a,b,a.add(b),a.neg().add(b.neg())];
+        let other=[TritVector::ZERO,c,d,c.add(d),c.neg().add(d.neg())];
+        let targets:Vec<_>=local.into_iter().flat_map(|x|other.into_iter().map(move|y|x.add(y))).collect();
+        let mut plan=ResidualPlan::build(&columns,None,&mut ReachStats::default(),l).unwrap();
+        let mut stats=ReachStats::default();
+        let actual=plan.solve_family(&targets,6,true,&mut stats,l).unwrap();
+        assert_eq!(stats.batch_component_solves,10);
+        assert_eq!(stats.batch_component_reuses,40);
+        let values:Vec<_>=columns.iter().map(|c|c.value).collect();
+        for (&target,bits) in targets.iter().zip(actual){
+            assert!(verify_boolean(4,&values,target,&bits.unwrap()));
+        }
+        let mut stats=ReachStats::default();
+        let checks=plan.solve_family(&targets,6,false,&mut stats,l).unwrap();
+        assert!(checks.iter().all(|r|r.as_ref().map_or(false,Vec::is_empty)));
+        assert_eq!(stats.batch_component_solves,10);
     }
 
     #[test]
