@@ -6,7 +6,7 @@ use crate::database::knowledge_view::PairedResultMemo;
 
 // Bump the format epoch whenever eligible query or fingerprint semantics
 // change incompatibly. Do not silently restore a different executor epoch.
-const MAGIC:&[u8;8]=b"RDRES001";
+const MAGIC:&[u8;8]=b"RDRES002";
 const NAME:&str="result.memo";
 const TEMP:&str=".result.memo.tmp";
 const MAX_PAYLOAD:usize=16*1024*1024;
