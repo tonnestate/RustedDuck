@@ -24,7 +24,9 @@ Original DuckDB extensions are **not loadable** by this implementation. The nati
 
 ## Upstream C v1 adapter
 
-The reference is DuckDB v2.0.1, including the 548 ordered slots in its full C v1 extension header (with deprecated API declarations). The source inventory in `src/bindings/duckdb_v1_layout.rs` tracks 89 implemented entrypoint names and 459 remaining slots. This is source-level coverage, not an ABI conformance certificate. The current native adapters cover database and connection lifecycle, queries, prepared statements, scalar results, and selected logical-type constructors and accessors. Individual semantics and memory ownership still require upstream conformance testing.
+The reference is DuckDB v2.0.1, including the 548 ordered slots in its full C v1 extension header (with deprecated API declarations). The source inventory in `src/bindings/duckdb_v1_layout.rs` tracks 103 implemented entrypoint names and 445 remaining slots. This is source-level coverage, not an ABI conformance certificate. The current native adapters cover database and connection lifecycle, queries, prepared statements, scalar results, and selected logical-type constructors and accessors. Individual semantics and memory ownership still require upstream conformance testing.
+
+The native prepared parameter bridge now backs the upstream DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL and BLOB bind calls. Scalar result accessors expose temporal values and the original DECIMAL coefficient, precision and scale. The C boundary explicitly translates the upstream negative-infinity sentinel (-MAX) to the native sentinel (MIN); an unrepresentable finite coordinate is not reported as infinity. Result streaming status remains false for materialized C query results. Cross-domain conversion coverage, upstream runtime validation and complete extension function-table negotiation remain outstanding.
 
 The shell provides `.extension_info FILE` for metadata inspection and `.extension_abi --missing` for the outstanding C v1 slot inventory. No incomplete upstream function table is exposed to extensions.
 
