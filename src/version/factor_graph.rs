@@ -398,3 +398,134 @@ impl VersionStore{
         self.publish_factor_graph(branch,expected,&keys,&recipe,plan,next,Some(stats),l)
     }
 }
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn source(name:&str)->ObjectKey{ObjectKey::new(ObjectKind::Source,name)}
+    fn state(name:&str)->ObjectKey{ObjectKey::new(ObjectKind::State,name)}
+    fn factor(scope:Vec<Var>,rows:Vec<(Vec<u64>,u128)>)->Vec<u8>{
+        dependency::encode_factor_payload(&crate::Factor::new(scope,rows).unwrap()).unwrap()
+    }
+    fn setup()->(VersionStore,CommitId,ObjectKey,ObjectKey,FactorGraphRecipe){
+        let mut s=VersionStore::new();
+        let a=source("a");let b=source("b");
+        let at=s.commit("main",s.genesis(),vec![
+            Edit::Put(a.clone(),factor(vec![0,1],(0..256).map(|k|(vec![k,k],2)).collect())),
+            Edit::Put(b.clone(),factor(vec![0,2],(0..256).map(|k|(vec![k,k+1000],3)).collect()))
+        ],"inputs").unwrap();
+        let graph=FactorGraphRecipe{nodes:vec![
+            FactorGraphNode::Input(s.revision(at,&a).unwrap()),
+            FactorGraphNode::Input(s.revision(at,&b).unwrap()),
+            FactorGraphNode::Contract{inputs:vec![0,1],variable:0},
+            FactorGraphNode::Project{input:2,retained:vec![]},
+        ],output:3};
+        (s,at,a,b,graph)
+    }
+    #[test]
+    fn stored_factor_graph_refresh_preserves_historical_result_and_delta_reuse(){
+        let (mut s,at,a,_,graph)=setup();let l=FactorGraphLimits::default();let output=state("count");
+        let first=s.materialize_factor_graph("main",at,&graph,output.clone(),l).unwrap();
+        let old=s.get(first.at,&output).unwrap().unwrap().to_vec();
+        assert_eq!(dependency::decode_factor_payload(&old).unwrap(),Value::scalar(1536));
+        assert_eq!(s.verify_factor_graph(first.at,&output,l).unwrap().result,first.result);
+        let mut a_new=dependency::decode_factor_payload(s.get(first.at,&a).unwrap().unwrap()).unwrap()
+            .rows().clone();
+        a_new.insert(vec![7,7],4);
+        let a_new=dependency::encode_factor_payload(&crate::Factor::new(vec![0,1],a_new).unwrap()).unwrap();
+        let changed=s.commit("main",first.at,vec![Edit::Put(a,a_new)],"one source weight").unwrap();
+        assert_eq!(s.audit_knowledge(changed,l.knowledge).unwrap().states[&output],ReviewState::NeedsReview);
+        assert!(s.verify_factor_graph(changed,&output,l).is_err());
+        let next=s.refresh_factor_graph("main",changed,first.at,&output,l).unwrap();
+        let stats=next.update.unwrap();
+        assert_eq!(stats.changed_sources,1);assert_eq!(stats.delta.contracted_keys,1);
+        assert_eq!(dependency::decode_factor_payload(s.get(next.at,&output).unwrap().unwrap()).unwrap(),Value::scalar(1542));
+        assert_eq!(s.get(first.at,&output).unwrap().unwrap(),old.as_slice());
+        assert_eq!(s.verify_factor_graph(next.at,&output,l).unwrap().result,next.result);
+        let no_op=s.refresh_factor_graph("main",next.at,next.at,&output,l).unwrap();
+        assert!(!no_op.created_commit);assert_eq!(no_op.at,next.at);
+        let archive=s.to_structural_archive().unwrap();
+        let reopened=VersionStore::from_archive(&archive,ArchiveLimits::default()).unwrap();
+        assert_eq!(reopened.verify_factor_graph(first.at,&output,l).unwrap().result,first.result);
+        assert_eq!(reopened.verify_factor_graph(next.at,&output,l).unwrap().result,next.result);
+    }
+
+    #[test]
+    fn factor_graph_rejects_stale_input_wrong_plan_and_forged_result(){
+        let (mut s,at,a,_,graph)=setup();let l=FactorGraphLimits::default();let output=state("out");
+        let mut stale=graph.clone();
+        let FactorGraphNode::Input(r)=&mut stale.nodes[0]else{panic!("input")};
+        r.digest=[0;32];
+        assert!(matches!(s.materialize_factor_graph("main",at,&stale,output.clone(),l),
+            Err(FactorGraphError::StaleRevision(_))));
+        assert_eq!(s.head("main").unwrap(),at);
+        let first=s.materialize_factor_graph("main",at,&graph,output.clone(),l).unwrap();
+        let names=keys(&output).unwrap();
+        let plan=s.get(first.at,&names[1]).unwrap().unwrap().to_vec();
+        let checkpoint=s.get(first.at,&names[2]).unwrap().unwrap().to_vec();
+        let forged=factor(vec![],vec![(vec![],1)]);
+        let declarations=edges(&graph,&names,&plan,&checkpoint,&forged).unwrap();
+        // Raw knowledge writes may forge matching digests and declarations.
+        // Freshness alone is not mathematical verification.
+        let forged_at=s.commit("main",first.at,vec![Edit::Put(output.clone(),forged),
+            declarations[0].clone(),declarations[1].clone()],"forged value").unwrap();
+        assert_eq!(s.audit_knowledge(forged_at,l.knowledge).unwrap().states[&output],ReviewState::Current);
+        assert!(matches!(s.verify_factor_graph(forged_at,&output,l),Err(FactorGraphError::Invalid("factor result mismatch"))));
+        let changed=s.commit("main",forged_at,vec![Edit::Put(a,factor(vec![0,1],vec![(vec![0,0],7)]))],"source edit").unwrap();
+        assert!(matches!(s.refresh_factor_graph("main",changed,first.at,&output,l),Err(FactorGraphError::Conflict(_))));
+        assert_eq!(s.head("main").unwrap(),changed);
+        assert!(s.verify_factor_graph(first.at,&output,l).is_ok());
+    }
+
+    #[test]
+    fn factor_graph_limits_and_shape_failure_never_publish(){
+        let (mut s,at,_,_,graph)=setup();let output=state("out");let l=FactorGraphLimits::default();
+        for limits in [
+            FactorGraphLimits{max_write_bytes:1,..l},
+            FactorGraphLimits{max_work:1,..l},
+            FactorGraphLimits{max_input_bytes:1,..l},
+            FactorGraphLimits{max_checkpoint_bytes:1,..l},
+        ]{
+            let before=(s.commit_count(),s.content_count());
+            assert!(s.materialize_factor_graph("main",at,&graph,output.clone(),limits).is_err());
+            assert_eq!(s.head("main").unwrap(),at);
+            assert_eq!((s.commit_count(),s.content_count()),before);
+        }
+        let mut duplicate=graph.clone();duplicate.nodes.push(graph.nodes[2].clone());
+        assert!(s.materialize_factor_graph("main",at,&duplicate,output.clone(),l).is_err());
+        let mut forward=graph.clone();forward.nodes[2]=FactorGraphNode::Join(2,1);
+        assert!(s.materialize_factor_graph("main",at,&forward,output.clone(),l).is_err());
+        let first=s.materialize_factor_graph("main",at,&graph,output.clone(),l).unwrap();
+        assert!(s.verify_factor_graph(first.at,&output,FactorGraphLimits{max_verify_work:1,..l}).is_err());
+        assert_eq!(s.head("main").unwrap(),first.at);
+    }
+
+    #[test]
+    fn typed_factor_json_roundtrip_and_batch_rollback(){
+        let mut s=VersionStore::new();let l=MemoryJsonLimits::default();
+        let put=r#"{"op":"put_factor","branch":"main","expected":"0","key":{"kind":"source","name":"a"},"factor":{"scope":["1"],"rows":[{"key":["2"],"weight":"3"},{"key":["4"],"weight":"5"}]}}"#;
+        s.execute_memory_json(put,l).unwrap();
+        let a=source("a");let output=state("total");
+        let pin=s.revision(CommitId(1),&a).unwrap().digest.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        let graph=format!(r#"{{"op":"materialize_factor_graph","branch":"main","expected":"1","output":{{"kind":"state","name":"total"}},"graph":{{"nodes":[{{"type":"input","revision":{{"key":{{"kind":"source","name":"a"}},"digest":"{pin}"}}}},{{"type":"project","input":"0","retained":[]}}],"output":"1"}}}}"#);
+        assert!(s.execute_batch_json(&[&graph,r#"{"op":"not_an_operation"}"#],BatchLimits::default()).is_err());
+        assert_eq!(s.head("main").unwrap(),CommitId(1));
+        assert!(s.get(CommitId(1),&output).unwrap().is_none());
+        s.execute_memory_json(&graph,l).unwrap();
+        let read=s.execute_memory_json(r#"{"op":"read_factor","at":"2","key":{"kind":"state","name":"total"}}"#,l).unwrap();
+        assert!(read.contains(r#""weight":"8""#));
+        let verify=s.execute_memory_json(r#"{"op":"verify_factor_graph","at":"2","output":{"kind":"state","name":"total"}}"#,l).unwrap();
+        assert!(verify.contains(r#""created_commit":false"#));
+        let update=put.replace(r#""expected":"0""#,r#""expected":"2""#).replace(r#""weight":"3""#,r#""weight":"7""#);
+        s.execute_memory_json(&update,l).unwrap();
+        let refresh=s.execute_memory_json(r#"{"op":"refresh_factor_graph","branch":"main","expected":"3","baseline":"2","output":{"kind":"state","name":"total"}}"#,l).unwrap();
+        assert!(refresh.contains(r#""changed_sources":"1""#));
+        let read=s.execute_memory_json(r#"{"op":"read_factor","at":"4","key":{"kind":"state","name":"total"}}"#,l).unwrap();
+        assert!(read.contains(r#""weight":"12""#));
+        let overwrite=update.replace(r#""expected":"2""#,r#""expected":"4""#)
+            .replace(r#""kind":"source","name":"a""#,r#""kind":"state","name":"total""#);
+        assert!(s.execute_memory_json(&overwrite,l).is_err());
+        assert_eq!(s.head("main").unwrap(),CommitId(4));
+    }
+}
