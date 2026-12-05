@@ -557,8 +557,11 @@ fn export_block(schema:SchemaRef,entry:&Entry,block:&crate::predicate::Predicate
     let mut arrays:Vec<ArrayRef>=Vec::with_capacity(entry.types.len());
     let mut bytes=0usize;let mut payload=0usize;
     for (i,&ty) in entry.types.iter().enumerate(){
-        let column=block.column(wide::start(&entry.types,i));
-        let shared=column.and_then(|c|c.arrow_native(ty)).filter(|a|{
+        let lane=wide::start(&entry.types,i);
+        let column=block.column(lane);
+        let shared=column.and_then(|c|{
+            if ty.is_wide(){c.shared_arrow_wide(block.column(lane+1)?,ty)}else{c.arrow_native(ty)}
+        }).filter(|a|{
             if a.data_type()!=schema.field(i).data_type(){return false;}
             // Native SQL canonicalizes signed zero and NaN payloads.
             // Reuse IEEE values only if their public representation agrees.
@@ -661,7 +664,12 @@ fn shared_import_blocks(batch:&RecordBatch,entry:&Entry,dictionary:&mut crate::t
                 columns.push(c);
             }else{
                 let a=batch.column(i);
-                if let Some(c)=Column::from_arrow_native(a.slice(start,len),ty).map_err(crate::query::QueryError::from)?{
+                let slice=a.slice(start,len);
+                if let Some(wide)=Column::from_arrow_wide(slice.clone(),ty).map_err(crate::query::QueryError::from)?{
+                    if required&&wide[0].has_nulls(){return Err(error("NOT NULL constraint violation"));}
+                    columns.extend(wide);continue;
+                }
+                if let Some(c)=Column::from_arrow_native(slice,ty).map_err(crate::query::QueryError::from)?{
                     if required&&c.has_nulls(){return Err(error("NOT NULL constraint violation"));}
                     columns.push(c);continue;
                 }
@@ -958,6 +966,43 @@ mod tests{
         assert_eq!(a.nulls().unwrap().inner().inner().as_ptr(),bits);
         assert_eq!(a.nulls().unwrap().inner().offset(),offset);
         assert_eq!(rows(&mut db,"SELECT x FROM t WHERE x IS NOT NULL"),vec![vec![Value::Integer(7)],vec![Value::Integer(91)],vec![Value::Integer(23)]]);
+    }
+    #[test]
+    fn wide_arrow_decimal_uuid_and_integer_roundtrip_share_producer_arrays(){
+        let mut db=Database::default();
+        let decimals=Decimal128Array::from(vec![Some(-10i128.pow(25)),None,Some(10i128.pow(25)+1)])
+            .with_precision_and_scale(30,4).unwrap();
+        let signed=Decimal256Array::from(vec![Some(i256::from_i128(i128::MIN)),None,Some(i256::from_i128(i128::MAX))])
+            .with_precision_and_scale(39,0).unwrap();
+        let mut builder=FixedSizeBinaryBuilder::new(16);
+        builder.append_value(0u128.to_be_bytes()).unwrap();builder.append_null();builder.append_value(u128::MAX.to_be_bytes()).unwrap();
+        let uuids=builder.finish();
+        let schema=Arc::new(Schema::new(vec![
+            field("d",LogicalType::Decimal(crate::numeric::DecimalType::new(30,4).unwrap()),true).unwrap(),
+            field("h",LogicalType::HugeInt,true).unwrap(),field("u",LogicalType::Uuid,true).unwrap()]));
+        let arrays:Vec<ArrayRef>=vec![Arc::new(decimals),Arc::new(signed),Arc::new(uuids)];
+        let batch=RecordBatch::try_new(schema.clone(),arrays.clone()).unwrap();
+        db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(batch)],schema),ImportMode::Create).unwrap();
+        let out=db.arrow_table("main","t").unwrap().next().unwrap().unwrap();
+        for (a,b) in arrays.iter().zip(out.columns()){
+            assert_eq!(a.to_data().buffers()[0].as_ptr(),b.to_data().buffers()[0].as_ptr());
+            assert_eq!(a.to_data(),b.to_data());
+        }
+        assert_eq!(rows(&mut db,"SELECT h FROM t WHERE h < 0"),vec![vec![Value::Integer(i128::MIN)]]);
+        assert_eq!(rows(&mut db,"SELECT u FROM t WHERE h IS NULL"),vec![vec![Value::Null]]);
+    }
+    #[test]
+    fn transformed_temporal_imports_are_exact_and_atomic(){
+        let mut db=Database::default();
+        let schema=Arc::new(Schema::new(vec![Field::new("x",DataType::Date64,true),Field::new("y",DataType::Time64(TimeUnit::Nanosecond),true)]));
+        let batch=|dates:Vec<i64>,times:Vec<i64>|RecordBatch::try_new(schema.clone(),vec![
+            Arc::new(Date64Array::from(dates)),Arc::new(Time64NanosecondArray::from(times))]).unwrap();
+        let input=batch(vec![0,-86_400_000],vec![1000,123_456_000]);
+        db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(input)],schema.clone()),ImportMode::Create).unwrap();
+        for input in [batch(vec![0,1],vec![1000,2000]),batch(vec![0,86_400_000],vec![1,2000]),batch(vec![0,86_400_000],vec![86_400_000_000_000,0])]{
+            assert!(db.import_arrow("main","t",RecordBatchIterator::new(vec![Ok(input)],schema.clone()),ImportMode::Append).is_err());
+        }
+        assert_eq!(rows(&mut db,"SELECT x,y FROM t"),vec![vec![Value::Date(0),Value::Time(1)],vec![Value::Date(-1),Value::Time(123456)]]);
     }
     #[test]
     fn narrow_arrow_arrays_keep_values_and_ordered_native_coordinates(){
