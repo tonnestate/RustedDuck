@@ -14,12 +14,15 @@ pub struct KnowledgeSearchLimits{
     pub max_term_bytes:usize,
     pub max_posting_visits:usize,
     pub max_candidates:usize,
+    pub max_path_edges:usize,
+    pub max_path_bytes:usize,
 }
 impl Default for KnowledgeSearchLimits{
     fn default()->Self{
         Self{knowledge:KnowledgeLimits::default(),association:AssociationLimits::default(),
             max_documents:100_000,max_document_bytes:1024*1024,max_scan_bytes:128*1024*1024,
-            max_postings:2_000_000,max_term_bytes:16*1024*1024,max_posting_visits:2_000_000,max_candidates:16384}
+            max_postings:2_000_000,max_term_bytes:16*1024*1024,max_posting_visits:2_000_000,max_candidates:16384,
+            max_path_edges:65536,max_path_bytes:32*1024*1024}
     }
 }
 #[derive(Debug)]
@@ -156,14 +159,29 @@ impl KnowledgeSearchIndex{
                 let seed=&self.documents[doc];
                 let recall=ix.recall(store,&seed.key,q.direction,q.label,q.graph_depth,q.graph_neighbors)?;
                 stats.graph_edge_visits=recall.edge_visits;
-                let mut paths=BTreeMap::<ObjectKey,Vec<AssociationHit>>::new();
+                let mut paths=BTreeMap::<ObjectKey,(Vec<AssociationHit>,usize)>::new();
+                let mut path_edges=0usize;let mut path_bytes=0usize;
                 for hit in recall.hits{
-                    let mut path=if hit.parent==seed.key{Vec::new()}else{
-                        paths.get(&hit.parent).cloned().ok_or(KnowledgeSearchError::Invalid("missing graph predecessor"))?
+                    let parent=if hit.parent==seed.key{None}else{
+                        Some(paths.get(&hit.parent).ok_or(KnowledgeSearchError::Invalid("missing graph predecessor"))?)
                     };
+                    let depth=parent.map_or(0,|(p,_)|p.len()).saturating_add(1);
+                    let edge_bytes=hit.revision.key.name.len().saturating_add(hit.parent.name.len())
+                        .saturating_add(hit.relation.key.name.len()).saturating_add(hit.label.len()).saturating_add(64);
+                    let bytes=parent.map_or(0,|(_,n)|*n).saturating_add(edge_bytes);
+                    // Bound duplicated paths before cloning them. Charge
+                    // both predecessor storage and returned search paths.
+                    let target=self.by_key.get(&hit.revision.key).copied();
+                    let copies=if target.is_some(){2}else{1};
+                    charge(&mut path_edges,depth.saturating_mul(copies),l.max_path_edges,"search path edges")?;
+                    let charge_bytes=bytes.saturating_mul(copies)
+                        .saturating_add(hit.revision.key.name.len())
+                        .saturating_add(if target.is_some(){seed.key.name.len()}else{0});
+                    charge(&mut path_bytes,charge_bytes,l.max_path_bytes,"search path bytes")?;
+                    let mut path=parent.map_or_else(Vec::new,|(p,_)|p.clone());
                     path.push(hit.clone());
-                    paths.insert(hit.revision.key.clone(),path.clone());
-                    if let Some(&target)=self.by_key.get(&hit.revision.key){
+                    paths.insert(hit.revision.key.clone(),(path.clone(),bytes));
+                    if let Some(target)=target{
                         add_match(&mut matches,target,l.max_candidates)?.path=Some(SearchPath{seed:seed.clone(),edges:path});
                     }
                 }
@@ -281,6 +299,8 @@ mod tests{
         let new=s.knowledge_search_index(d,l).unwrap();let next=s.association_index(d,l.association).unwrap();
         assert_eq!(new.search(&s,q(),Some(&next)).unwrap().hits.len(),1);
         assert_eq!(ix.search(&s,q(),Some(&ax)).unwrap().hits.len(),3);
+        let bounded=s.knowledge_search_index(c,KnowledgeSearchLimits{max_path_edges:1,..l}).unwrap();
+        assert!(matches!(bounded.search(&s,q(),Some(&ax)),Err(KnowledgeSearchError::Limit("search path edges"))));
         assert!(matches!(new.search(&s,q(),Some(&ax)),Err(KnowledgeSearchError::ForeignSnapshot)));
     }
 }
