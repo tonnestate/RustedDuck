@@ -147,15 +147,20 @@ fn logical_type_at(f:&Field,depth:usize)->Result<LogicalType,ArrowError>{
 }
 /// Validate the declared source without advancing its iterator.
 pub(super) fn registration_schema(schema:&Schema)->Result<(),DatabaseError>{
+    registration_columns(schema).map(|_|())
+}
+/// Bind declared column metadata without opening or consuming a source.
+pub(super) fn registration_columns(schema:&Schema)->Result<Vec<(String,LogicalType)>,DatabaseError>{
     if schema.fields().is_empty()||schema.fields().len()>256{return Err(error("Arrow import width limit"));}
-    let mut names=BTreeSet::new();let mut types=Vec::new();
+    let mut names=BTreeSet::new();let mut types=Vec::new();let mut columns=Vec::new();
     for field in schema.fields(){
         let name=field.name().to_ascii_lowercase();
-        if !sql::catalog_identifier(&name)||!names.insert(name){return Err(error("invalid or duplicate Arrow field name"));}
-        types.push(logical_type(field).map_err(arrow_error)?);
+        if !sql::catalog_identifier(&name)||!names.insert(name.clone()){return Err(error("invalid or duplicate Arrow field name"));}
+        let ty=logical_type(field).map_err(arrow_error)?;
+        types.push(ty);columns.push((name,ty));
     }
     if wide::width(&types)>256{return Err(error("Arrow native lane limit"));}
-    Ok(())
+    Ok(columns)
 }
 fn arrow_schema(names:&[String],types:&[LogicalType],nullable:&[bool])->Result<SchemaRef,ArrowError>{
     if names.len()!=types.len()||names.len()!=nullable.len()||names.is_empty(){return Err(invalid("Arrow schema width mismatch"));}
@@ -504,7 +509,10 @@ fn shared_bigint(column:&crate::predicate::Column)->Option<Int64Array>{
     use std::ptr::NonNull;
     let values=column.flat_values()?;
     if values.is_empty(){return None;}
-    let owner:Arc<dyn Allocation>=Arc::new(column.clone());
+    // flat_values() admits only immutable flat native/Arrow buffers.
+    // The owner is retained solely for lifetime management, not accessed
+    // or mutated by Arrow, including when a consumer unwinds.
+    let owner:Arc<dyn Allocation>=Arc::new(std::panic::AssertUnwindSafe(column.clone()));
     let ptr=NonNull::new(values.as_ptr() as *mut u8)?;
     let len=values.len().checked_mul(std::mem::size_of::<i64>())?;
     // SAFETY: the Flat clone retains the exact Arc<[i64]> allocation;
