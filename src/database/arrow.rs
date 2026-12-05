@@ -14,7 +14,7 @@ use std::sync::Arc;
 mod nested_bridge;
 #[path="arrow/scan.rs"]
 pub(super) mod scan;
-pub use scan::{ArrowScanPredicate,ArrowScanRequest,ArrowScanSource,ArrowSqlScan};
+pub use scan::{ArrowScanPredicate,ArrowScanRequest,ArrowScanSource,ArrowSqlScan,IpcScanSource};
 
 pub use arrow_array::{RecordBatch,RecordBatchReader};
 pub use arrow_schema::{DataType as ArrowDataType,Schema as ArrowSchema};
