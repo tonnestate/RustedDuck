@@ -5,6 +5,7 @@ use crate::database::{PreparedSql,ParameterValue};
 const MAX_PARAMETER_BYTES:usize=1_048_576;
 pub(super) struct PreparedHandle{
     connection:u64,template:PreparedSql,values:Vec<Option<ParameterValue>>,bytes:usize,
+    bound_types:Vec<Option<crate::types::LogicalType>>,
 }
 fn statement(id:u64)->Outcome<Arc<Mutex<PreparedHandle>>>{
     let r=registry().lock().map_err(|_|poisoned())?;
@@ -28,8 +29,11 @@ pub(super) fn parameter_index(id:u64,name:&str)->Outcome<usize>{
 pub(super) fn bound_parameter_type(id:u64,index:usize)->Outcome<Option<crate::types::LogicalType>>{
     use crate::types::LogicalType as T;
     let s=statement(id)?;let s=s.lock().map_err(|_|poisoned())?;
-    let value=s.values.get(index.checked_sub(1).ok_or_else(||argument("parameter index is one-based"))?)
-        .ok_or_else(||argument("parameter index out of range"))?;
+    connection(s.connection)?;
+    let index=index.checked_sub(1).ok_or_else(||argument("parameter index is one-based"))?;
+    let value=s.values.get(index).ok_or_else(||argument("parameter index out of range"))?;
+    // Exact C input types must not be reconstructed from their magnitude.
+    if let Some(t)=s.bound_types[index]{return Ok(Some(t));}
     Ok(match value{
         None|Some(ParameterValue::Null)=>None,
         Some(ParameterValue::Boolean(_))=>Some(T::Boolean),
@@ -47,7 +51,8 @@ pub(super) fn bound_parameter_type(id:u64,index:usize)->Outcome<Option<crate::ty
 pub(super) fn register_template(connection_id:u64,template:PreparedSql)->Outcome<u64>{
     connection(connection_id)?;
     let values=vec![None;template.parameter_count()];
-    let handle=PreparedHandle{connection:connection_id,template,values,bytes:0};
+    let bound_types=vec![None;values.len()];
+    let handle=PreparedHandle{connection:connection_id,template,values,bytes:0,bound_types};
     insert(Slot::Statement(Arc::new(Mutex::new(handle))))
 }
 pub(super) fn statement_kind(id:u64)->Outcome<crate::sql::StatementKind>{
@@ -89,12 +94,18 @@ pub unsafe extern "C" fn rd_parameter_name(id:u64,index:usize,dst:*mut u8,cap:us
 pub extern "C" fn rd_clear_bindings(id:u64)->i32{
     boundary(||{
         let s=statement(id)?;let mut s=s.lock().map_err(|_|poisoned())?;
-        s.values.fill(None);s.bytes=0;Ok(OK)
+        s.values.fill(None);s.bound_types.fill(None);s.bytes=0;Ok(OK)
     })
 }
 /// Bind copied values using the existing scalar wire tags.
 #[no_mangle]
 pub unsafe extern "C" fn rd_bind(id:u64,index:usize,kind:u32,data:*const u8,len:usize)->i32{
+    unsafe{bind_with_type(id,index,kind,data,len,None)}
+}
+/// Internal C-compatibility bridge. The declared input domain and value
+/// are updated under one lock, only after all admission checks succeed.
+pub(super) unsafe fn bind_with_type(id:u64,index:usize,kind:u32,data:*const u8,len:usize,
+    declared:Option<crate::types::LogicalType>)->i32{
     boundary(||{
         if len>MAX_PARAMETER_BYTES||len>isize::MAX as usize{return Err(argument("parameter byte limit"));}
         if len!=0&&data.is_null(){return Err(argument("null parameter buffer"));}
@@ -143,7 +154,7 @@ pub unsafe extern "C" fn rd_bind(id:u64,index:usize,kind:u32,data:*const u8,len:
         let previous=s.values[index-1].as_ref().map_or(0,ParameterValue::admission_bytes);
         let next=s.bytes.saturating_sub(previous).saturating_add(value.admission_bytes());
         if next>MAX_PARAMETER_BYTES{return Err(argument("bound parameter byte budget"));}
-        s.values[index-1]=Some(value);s.bytes=next;Ok(OK)
+        s.values[index-1]=Some(value);s.bound_types[index-1]=declared;s.bytes=next;Ok(OK)
     })
 }
 #[no_mangle]
