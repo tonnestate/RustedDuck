@@ -640,42 +640,41 @@ fn import_delimited(db:&mut rustedduck::database::SqlConnection,text:&str,table:
         return Err(invalid_cli("invalid import table name"));
     }
     let target=target.join(".");
-    let (types,_)=db.execute_typed(&format!("SELECT * FROM {target} LIMIT 0"))
-        .map_err(|e|io::Error::other(format!("{e:?}")))?;
     let mut rows=parse_delimited(text.strip_prefix('\u{feff}').unwrap_or(text),separator,csv,null_marker)?;
     if skip>rows.len(){return Err(invalid_cli("import skip exceeds record count"));}
     rows.drain(..skip);
     let count=rows.len();
-    let mut statements=Vec::with_capacity(count);
-    for (i,row) in rows.into_iter().enumerate(){
-        if row.len()!=types.len(){return Err(invalid_cli(format!("record {} has {} fields; expected {}",i+skip+1,row.len(),types.len())));}
-        let mut values=Vec::with_capacity(row.len());
-        for (value,ty) in row.into_iter().zip(types.iter().copied()){
-            let Some(v)=value else{values.push("NULL".into());continue;};
-            let literal=match ty{
-                T::Boolean=>match v.trim().to_ascii_lowercase().as_str(){
-                    "true"|"1"=>"1".into(),"false"|"0"=>"0".into(),
-                    _=>return Err(invalid_cli("invalid boolean field")),
-                },
-                T::TinyInt|T::SmallInt|T::Integer|T::BigInt|T::HugeInt=>
-                    v.trim().parse::<i128>().map_err(|_|invalid_cli("invalid signed integer field"))?.to_string(),
-                T::UTinyInt|T::USmallInt|T::UInteger|T::UBigInt|T::UHugeInt=>
-                    v.trim().parse::<u128>().map_err(|_|invalid_cli("invalid unsigned integer field"))?.to_string(),
-                _=>format!("'{}'",v.replace('\'',"''")),
-            };
-            values.push(literal);
-        }
-        statements.push(format!("INSERT INTO {target} VALUES ({})",values.join(",")));
-    }
     let map_error=|e:rustedduck::database::DatabaseError|io::Error::other(format!("{e:?}"));
+    // Bind the target schema inside the same snapshot used for every insert.
+    // A concurrent DROP/CREATE or ALTER must not reinterpret prebound fields.
     db.begin().map_err(map_error)?;
-    let result=(||->Result<(),rustedduck::database::DatabaseError>{
-        for statement in statements{db.execute(&statement)?;}
-        db.commit()
+    let result=(||->io::Result<()>{
+        let (types,_)=db.execute_typed(&format!("SELECT * FROM {target} LIMIT 0")).map_err(map_error)?;
+        for (i,row) in rows.into_iter().enumerate(){
+            if row.len()!=types.len(){return Err(invalid_cli(format!("record {} has {} fields; expected {}",i+skip+1,row.len(),types.len())));}
+            let mut values=Vec::with_capacity(row.len());
+            for (value,ty) in row.into_iter().zip(types.iter().copied()){
+                let Some(v)=value else{values.push("NULL".into());continue;};
+                let literal=match ty{
+                    T::Boolean=>match v.trim().to_ascii_lowercase().as_str(){
+                        "true"|"1"=>"1".into(),"false"|"0"=>"0".into(),
+                        _=>return Err(invalid_cli("invalid boolean field")),
+                    },
+                    T::TinyInt|T::SmallInt|T::Integer|T::BigInt|T::HugeInt=>
+                        v.trim().parse::<i128>().map_err(|_|invalid_cli("invalid signed integer field"))?.to_string(),
+                    T::UTinyInt|T::USmallInt|T::UInteger|T::UBigInt|T::UHugeInt=>
+                        v.trim().parse::<u128>().map_err(|_|invalid_cli("invalid unsigned integer field"))?.to_string(),
+                    _=>format!("'{}'",v.replace('\'',"''")),
+                };
+                values.push(literal);
+            }
+            db.execute(&format!("INSERT INTO {target} VALUES ({})",values.join(","))).map_err(map_error)?;
+        }
+        db.commit().map_err(map_error)
     })();
     if let Err(e)=result{
         if db.in_transaction(){db.rollback().map_err(map_error)?;}
-        return Err(map_error(e));
+        return Err(e);
     }
     Ok(count)
 }
@@ -1626,6 +1625,20 @@ mod sql_cli_tests {
         assert_eq!(import_delimited(&mut db,std::str::from_utf8(&out).unwrap(),"dst","\x1f",false,1,"NULL").unwrap(),2);
         assert_eq!(db.execute("SELECT * FROM dst ORDER BY id").unwrap(),db.execute("SELECT * FROM src ORDER BY id").unwrap());
         assert_eq!(parse_delimited("a\x1fb\x1ec\x1fd","\x1f",false,"NULL").unwrap().len(),2);
+    }
+    #[test]
+    fn import_binding_and_conversion_failures_close_private_transaction(){
+        let db=MvccDatabase::default();let mut c=db.connect();
+        c.execute("CREATE TABLE t(id INTEGER,s VARCHAR)").unwrap();
+        assert!(import_delimited(&mut c,"1,a","missing",",",true,0,"").is_err());
+        assert!(!c.in_transaction());
+        assert!(import_delimited(&mut c,"1,a\nnot_an_integer,b","t",",",true,0,"").is_err());
+        assert!(!c.in_transaction());
+        assert!(import_delimited(&mut c,"1,a\n2,b,extra","t",",",true,0,"").is_err());
+        assert!(!c.in_transaction());
+        let ResultSet::Rows{rows,..}=c.execute("SELECT * FROM t").unwrap()else{panic!("rows");};
+        assert!(rows.is_empty());
+        assert_eq!(import_delimited(&mut c,"3,ok","t",",",true,0,"").unwrap(),1);
     }
     #[test]
     fn csv_import_is_atomic_and_preserves_quoted_fields(){
