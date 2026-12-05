@@ -7,6 +7,7 @@ mod normal;
 use normal::NormalCache;
 pub mod incremental;
 mod quotient;
+pub mod symbolic;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Gf3Error{InvalidShape,WorkBudget,StateBudget,Invariant}
@@ -185,6 +186,11 @@ pub struct ReachStats{
     pub batch_component_solves:usize,
     pub batch_component_reuses:usize,
     pub batch_component_negative_classes:usize,
+    pub symbolic_factors:usize,
+    pub symbolic_boolean_dimensions:usize,
+    pub symbolic_full_dimensions:usize,
+    pub symbolic_nodes_built:usize,
+    pub symbolic_nodes_retained:usize,
     /// Peak number of states retained in any one residual component.
     pub retained_states:usize,
     pub independent_residual:bool,
