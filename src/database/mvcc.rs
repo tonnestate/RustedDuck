@@ -636,10 +636,18 @@ impl SqlConnection{
             self.shared.sql_checkpoint(force)?;
             return Ok(ResultSet::Affected(0));
         }
+        self.execute_parsed(text,|aliases|sql::parse_with_types(text,aliases))
+    }
+    /// Rebind against the active snapshot, without interpolating SQL.
+    pub fn execute_prepared(&mut self,statement:&sql::PreparedSql,values:&[sql::ParameterValue])->Result<ResultSet,DatabaseError>{
+        self.execute_parsed("",|aliases|statement.parse(values,aliases))
+    }
+    fn execute_parsed(&mut self,text:&str,parse:impl Fn(&BTreeMap<String,super::LogicalType>)->Result<Statement,String>)
+        ->Result<ResultSet,DatabaseError>{
         if self.active.is_some(){
             let parsed={
                 let tx=self.active.as_ref().expect("active");
-                sql::parse_with_types(text,&tx.view.type_aliases).map_err(DatabaseError::Sql)
+                parse(&tx.view.type_aliases).map_err(DatabaseError::Sql)
             };
             let stmt=match parsed{Ok(s)=>s,Err(e)=>{
                 self.active.as_mut().expect("active").failed=true;return Err(e);
@@ -665,7 +673,7 @@ impl SqlConnection{
             }
         }else{
             let mut tx=self.shared.start(self.random.clone())?;
-            let stmt=sql::parse_with_types(text,&tx.view.type_aliases).map_err(DatabaseError::Sql)?;
+            let stmt=parse(&tx.view.type_aliases).map_err(DatabaseError::Sql)?;
             match stmt{
                 Statement::Begin=>{self.active=Some(tx);Ok(ResultSet::Affected(0))},
                 Statement::Commit|Statement::Rollback=>Err(error("no active transaction")),

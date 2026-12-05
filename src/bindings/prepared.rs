@@ -1,0 +1,139 @@
+//! Native prepared statement handle lifecycle and scalar wire binding.
+use super::*;
+use crate::database::{PreparedSql,ParameterValue};
+
+const MAX_PARAMETER_BYTES:usize=1_048_576;
+pub(super) struct PreparedHandle{
+    connection:u64,template:PreparedSql,values:Vec<Option<ParameterValue>>,bytes:usize,
+}
+fn statement(id:u64)->Outcome<Arc<Mutex<PreparedHandle>>>{
+    let r=registry().lock().map_err(|_|poisoned())?;
+    match r.slots.get(&id){Some(Slot::Statement(s))=>Ok(s.clone()),_=>Err(invalid())}
+}
+#[no_mangle]
+pub unsafe extern "C" fn rd_prepare(connection_id:u64,sql:*const u8,len:usize,out:*mut u64)->i32{
+    boundary(||{
+        unsafe{put(out,0)?;}connection(connection_id)?;
+        let sql=unsafe{input(sql,len,MAX_PARAMETER_BYTES)?};
+        let template=PreparedSql::new(sql).map_err(|e|fault(ERROR,e))?;
+        let values=vec![None;template.parameter_count()];
+        let handle=PreparedHandle{connection:connection_id,template,values,bytes:0};
+        let id=insert(Slot::Statement(Arc::new(Mutex::new(handle))))?;
+        unsafe{put(out,id)?;}Ok(OK)
+    })
+}
+#[no_mangle]
+pub extern "C" fn rd_statement_close(id:u64)->i32{
+    boundary(||close(id,|v|matches!(v,Slot::Statement(_))))
+}
+#[no_mangle]
+pub unsafe extern "C" fn rd_parameter_count(id:u64,out:*mut usize)->i32{
+    boundary(||{
+        let s=statement(id)?;let s=s.lock().map_err(|_|poisoned())?;
+        unsafe{put(out,s.values.len())?;}Ok(OK)
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rd_parameter_name(id:u64,index:usize,dst:*mut u8,cap:usize,needed:*mut usize)->i32{
+    boundary(||{
+        let s=statement(id)?;let s=s.lock().map_err(|_|poisoned())?;
+        let name=index.checked_sub(1).and_then(|i|s.template.parameter_name(i))
+            .ok_or_else(||fault(OUT_OF_RANGE,"parameter index out of range (one-based)"))?;
+        unsafe{copy_bytes(name.as_bytes(),dst,cap,needed)}
+    })
+}
+#[no_mangle]
+pub extern "C" fn rd_clear_bindings(id:u64)->i32{
+    boundary(||{
+        let s=statement(id)?;let mut s=s.lock().map_err(|_|poisoned())?;
+        s.values.fill(None);s.bytes=0;Ok(OK)
+    })
+}
+/// Bind copied values using the existing scalar wire tags.
+#[no_mangle]
+pub unsafe extern "C" fn rd_bind(id:u64,index:usize,kind:u32,data:*const u8,len:usize)->i32{
+    boundary(||{
+        if len>MAX_PARAMETER_BYTES||len>isize::MAX as usize{return Err(argument("parameter byte limit"));}
+        if len!=0&&data.is_null(){return Err(argument("null parameter buffer"));}
+        let bytes=if len==0{&[][..]}else{unsafe{std::slice::from_raw_parts(data,len)}};
+        let value=match kind{
+            0 if bytes.is_empty()=>ParameterValue::Null,
+            1 if len==16=>ParameterValue::Signed(i128::from_le_bytes(bytes.try_into().expect("fixed payload"))),
+            2 if len==16=>ParameterValue::Unsigned(u128::from_le_bytes(bytes.try_into().expect("fixed payload"))),
+            4 if matches!(bytes,[0]|[1])=>ParameterValue::Boolean(bytes[0]!=0),
+            5 if len==8=>{
+                let n=f64::from_le_bytes(bytes.try_into().expect("fixed payload"));
+                if !n.is_finite(){return Err(argument("nonfinite prepared DOUBLE"));}
+                ParameterValue::Double(n)
+            }
+            6 if len==18=>{
+                let ty=crate::numeric::DecimalType::new(bytes[0],bytes[1])
+                    .map_err(|_|argument("invalid DECIMAL type"))?;
+                let n=i128::from_le_bytes(bytes[2..].try_into().expect("fixed payload"));
+                ParameterValue::Decimal(crate::numeric::Decimal::from_scaled(ty,n)
+                    .map_err(|_|argument("DECIMAL coefficient overflow"))?)
+            }
+            26=>ParameterValue::Text(std::str::from_utf8(bytes)
+                .map_err(|_|argument("parameter must be UTF-8"))?.to_owned()),
+            _=>return Err(argument("unsupported parameter kind or payload length")),
+        };
+        let s=statement(id)?;let mut s=s.lock().map_err(|_|poisoned())?;
+        if index==0||index>s.values.len(){return Err(fault(OUT_OF_RANGE,"parameter index out of range (one-based)"));}
+        connection(s.connection)?;
+        let previous=s.values[index-1].as_ref().map_or(0,ParameterValue::admission_bytes);
+        let next=s.bytes.saturating_sub(previous).saturating_add(value.admission_bytes());
+        if next>MAX_PARAMETER_BYTES{return Err(argument("bound parameter byte budget"));}
+        s.values[index-1]=Some(value);s.bytes=next;Ok(OK)
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn rd_execute_prepared(id:u64,out:*mut u64)->i32{
+    boundary(||{
+        unsafe{put(out,0)?;}
+        let s=statement(id)?;
+        let (connection_id,template,values)={
+            let s=s.lock().map_err(|_|poisoned())?;
+            let values=s.values.iter().cloned().collect::<Option<Vec<_>>>()
+                .ok_or_else(||argument("not all parameters are bound"))?;
+            (s.connection,s.template.clone(),values)
+        };
+        let c=connection(connection_id)?;
+        let reservation=Reservation::new()?;
+        let result=c.lock().map_err(|_|poisoned())?.execute_prepared(&template,&values).map_err(db_fault)?;
+        let result_id=reservation.publish(result)?;
+        unsafe{put(out,result_id)?;}Ok(OK)
+    })
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn prepared_handles_bind_reset_and_close(){unsafe{
+        let(mut db,mut a,mut b,mut s,mut r)=(0,0,0,0,0);
+        assert_eq!(rd_open(std::ptr::null(),0,&mut db),OK);
+        assert_eq!(rd_connect(db,&mut a),OK);assert_eq!(rd_connect(db,&mut b),OK);
+        let ddl="CREATE TABLE t(x BIGINT)";
+        assert_eq!(rd_execute(a,ddl.as_ptr(),ddl.len(),&mut r),OK);rd_result_close(r);
+        let sql="INSERT INTO t VALUES (?)";
+        assert_eq!(rd_prepare(a,sql.as_ptr(),sql.len(),&mut s),OK);
+        assert_eq!(rd_execute_prepared(s,&mut r),INVALID_ARGUMENT);assert_eq!(r,0);
+        let v=17i128.to_le_bytes();
+        assert_eq!(rd_bind(s,0,1,v.as_ptr(),v.len()),OUT_OF_RANGE);
+        assert_eq!(rd_bind(s,1,1,v.as_ptr(),v.len()),OK);
+        assert_eq!(rd_begin(a),OK);
+        assert_eq!(rd_execute_prepared(s,&mut r),OK);rd_result_close(r);
+        let q="SELECT COUNT(*) FROM t";
+        assert_eq!(rd_execute(b,q.as_ptr(),q.len(),&mut r),OK);
+        let(mut tag,mut n,mut bytes)=(0,0,[0u8;16]);
+        assert_eq!(rd_cell(r,0,0,&mut tag,bytes.as_mut_ptr(),16,&mut n),OK);
+        assert_eq!(u128::from_le_bytes(bytes),0);rd_result_close(r);
+        assert_eq!(rd_commit(a),OK);
+        assert_eq!(rd_clear_bindings(s),OK);
+        assert_eq!(rd_execute_prepared(s,&mut r),INVALID_ARGUMENT);
+        assert_eq!(rd_bind(s,1,1,v.as_ptr(),v.len()),OK);
+        assert_eq!(rd_connection_close(a),OK);
+        assert_eq!(rd_execute_prepared(s,&mut r),INVALID_HANDLE);
+        assert_eq!(rd_statement_close(s),OK);rd_connection_close(b);rd_database_close(db);
+    }}
+}

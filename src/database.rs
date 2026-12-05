@@ -36,6 +36,7 @@ use crate::text::Dictionary;
 pub use journal::DurableDatabase;
 mod mvcc;
 pub use mvcc::{MvccDatabase,SqlConnection};
+pub use crate::sql::{PreparedSql,ParameterValue,MAX_PREPARED_PARAMETERS};
 
 #[derive(Debug)]
 pub enum DatabaseError {Sql(String),Query(QueryError),Io(std::io::Error)}

@@ -39,10 +39,13 @@ fn boundary(f:impl FnOnce()->Outcome<i32>)->i32{
     LAST_ERROR.with(|v|*v.borrow_mut()=message);status
 }
 
+mod prepared;
+pub use prepared::*;
 enum Slot{
     Database(MvccDatabase),
     Connection(Arc<Mutex<SqlConnection>>),
     Result(Arc<ResultSet>),
+    Statement(Arc<Mutex<prepared::PreparedHandle>>),
     Pending,
 }
 struct Registry{next:u64,slots:BTreeMap<u64,Slot>}

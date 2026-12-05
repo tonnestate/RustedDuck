@@ -470,7 +470,10 @@ pub(crate) fn checkpoint_command(sql:&str)->Result<Option<bool>,String>{
     }
 }
 
-fn lex(sql:&str)->Result<Vec<Token>,String> {
+mod prepared;
+pub use prepared::{PreparedSql,ParameterValue,MAX_PREPARED_PARAMETERS};
+fn lex(sql:&str)->Result<Vec<Token>,String>{lex_mode(sql,false)}
+fn lex_mode(sql:&str,parameters:bool)->Result<Vec<Token>,String> {
     if sql.len()>1_048_576 {return Err("statement too large".into());}
     let b=sql.as_bytes();let mut i=0;let mut out=Vec::new();
     while i<b.len() {
@@ -498,6 +501,13 @@ fn lex(sql:&str)->Result<Vec<Token>,String> {
         }
         let start=i;i+=1;
         let t=match c {
+            b'?' if parameters=>Token::Word("\0param:?".into()),
+            b'$' if parameters=>{
+                let begin=i;
+                while i<b.len()&&(b[i].is_ascii_alphanumeric()||b[i]==b'_'){i+=1;}
+                if begin==i{return Err("empty parameter name".into());}
+                Token::Word(format!("\0param:{}",sql[begin..i].to_ascii_lowercase()))
+            }
             b'a'..=b'z'|b'A'..=b'Z'|b'_'|0x80..=0xff=>{
                 while i<b.len() && (b[i].is_ascii_alphanumeric()||b[i]==b'_'||b[i]==b'$'||b[i]>=0x80){i+=1;}
                 let name=sql[start..i].to_ascii_lowercase();
@@ -2856,7 +2866,10 @@ pub(crate) fn parse(sql:&str)->Result<Statement,String>{
     parse_with_types(sql,&std::collections::BTreeMap::new())
 }
 pub(crate) fn parse_with_types(sql:&str,aliases:&std::collections::BTreeMap<String,LogicalType>)->Result<Statement,String>{
-    let mut p=Parser{tokens:lex(sql)?,at:0,boolean_nodes:0,scalar_nodes:0,values_nodes:0,with_depth:0,aliases,having_aggregates:None};
+    parse_tokens(lex(sql)?,aliases)
+}
+fn parse_tokens(tokens:Vec<Token>,aliases:&std::collections::BTreeMap<String,LogicalType>)->Result<Statement,String>{
+    let mut p=Parser{tokens,at:0,boolean_nodes:0,scalar_nodes:0,values_nodes:0,with_depth:0,aliases,having_aggregates:None};
     let mut s=p.statement()?;
     if p.eat("returning"){
         if !matches!(&s,Statement::Insert(..)|Statement::InsertSelect(..)|Statement::Update(..)|Statement::Delete(..)){

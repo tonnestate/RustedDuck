@@ -118,3 +118,33 @@ streaming vectors are also separate unfinished obligations.
 No language package, JNI library, ODBC driver or DuckDB C ABI compatibility
 is claimed by this commit. Rust source tests are included, but build and
 execution verification are still required.
+
+
+## Prepared statements (ABI v1 additive extension)
+
+| Symbol | Arguments | Return |
+|---|---|---|
+| rd_prepare | connection, SQL bytes, length, uint64_t* statement | status |
+| rd_statement_close | statement | status |
+| rd_parameter_count | statement, size_t* count | status |
+| rd_parameter_name | statement, one-based index, writable bytes, capacity, size_t* needed | status |
+| rd_bind | statement, one-based index, uint32_t kind, payload bytes, length | status |
+| rd_clear_bindings | statement | status |
+| rd_execute_prepared | statement, uint64_t* result | status |
+
+Supports positional ?, contiguous numbered $1..$N and case-folded named
+$name (repeated names share one slot). Mixing styles is rejected.
+Preparation checks lexical structure and statement kind; full parsing
+and semantic binding run against each execution's snapshot.
+Only query and supported INSERT/UPDATE/DELETE forms are admitted.
+This is a reusable token template, not a cached physical plan.
+
+Bind tags 0,1,2,4,5,6,26 use the scalar cell wire formats above.
+Nonfinite DOUBLE and other parameter kinds are not admitted yet.
+Numeric values follow native SQL literal inference and contextual
+coercion; declared precision and parameter type metadata are not
+guaranteed for untyped projections. NULL is distinct from an unbound
+slot. Bindings persist until replaced, cleared or closed. The statement
+does not keep its connection alive. Maximum 1024 parameters and a
+conservative 1 MiB expanded byte budget. The native Rust entry points
+are PreparedSql, ParameterValue, and SqlConnection::execute_prepared.
