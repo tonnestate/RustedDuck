@@ -360,6 +360,8 @@ enum ColumnStorage {
     ArrowFlat(arrow_buffer::ScalarBuffer<i64>),
     #[cfg(feature="arrow")]
     ArrowNative(arrow_array::ArrayRef,crate::types::LogicalType),
+    #[cfg(feature="arrow")]
+    ArrowWide(arrow_array::ArrayRef,crate::types::LogicalType,u8),
     Constant(i64),
     Affine { base: i64, step: i64 },
     Quadratic { base:i64, first:i64, second:i64 },
@@ -456,6 +458,28 @@ impl Column {
     // Interpret each value in the native ordered coordinate only when
     // consumed by an operator. No widened or transformed value vector.
     #[cfg(feature="arrow")]
+    fn arrow_exact_micros(v:i64,unit:&arrow_schema::TimeUnit)->Option<i64>{
+        use arrow_schema::TimeUnit::*;
+        match unit{Second=>v.checked_mul(1_000_000),Millisecond=>v.checked_mul(1000),Microsecond=>Some(v),Nanosecond if v%1000==0=>Some(v/1000),Nanosecond=>None}
+    }
+    #[cfg(feature="arrow")]
+    fn arrow_decimal_coefficient(a:&dyn arrow_array::Array,row:usize)->Option<i128>{
+        use arrow_array::*;
+        use arrow_schema::DataType as D;
+        Some(match a.data_type(){
+            D::Decimal32(..)=>i128::from(a.as_any().downcast_ref::<Decimal32Array>()?.value(row)),
+            D::Decimal64(..)=>i128::from(a.as_any().downcast_ref::<Decimal64Array>()?.value(row)),
+            D::Decimal128(..)=>a.as_any().downcast_ref::<Decimal128Array>()?.value(row),
+            D::Decimal256(..)=>{
+                let bytes=a.as_any().downcast_ref::<Decimal256Array>()?.value(row).to_le_bytes();
+                let n=i128::from_le_bytes(bytes[..16].try_into().ok()?);
+                if bytes[16..].iter().any(|&b|b!=if n<0{255}else{0}){return None;}
+                n
+            }
+            _=>return None,
+        })
+    }
+    #[cfg(feature="arrow")]
     fn arrow_coordinate(a:&dyn arrow_array::Array,t:crate::types::LogicalType,row:usize)->Option<i64>{
         use arrow_array::*;
         use crate::types::LogicalType as T;
@@ -470,10 +494,22 @@ impl Column {
             (T::UBigInt,arrow_schema::DataType::UInt64)=>(read!(UInt64Array)^ (1u64<<63)) as i64,
             (T::Boolean,arrow_schema::DataType::Boolean)=>i64::from(u8::from(read!(BooleanArray))),
             (T::Date,arrow_schema::DataType::Date32)=>i64::from(read!(Date32Array)),
+            (T::Date,arrow_schema::DataType::Date64)=>{let n=read!(Date64Array);if n%86_400_000!=0{return None;}i64::from(i32::try_from(n/86_400_000).ok()?)},
+            (T::Float,arrow_schema::DataType::Float16)=>crate::numeric::float_key(read!(Float16Array).to_f32()),
+            (T::Time,arrow_schema::DataType::Time32(arrow_schema::TimeUnit::Second))=>i64::from(read!(Time32SecondArray)).checked_mul(1_000_000)?,
+            (T::Time,arrow_schema::DataType::Time32(arrow_schema::TimeUnit::Millisecond))=>i64::from(read!(Time32MillisecondArray)).checked_mul(1000)?,
+            (T::Time,arrow_schema::DataType::Time64(arrow_schema::TimeUnit::Nanosecond))=>Self::arrow_exact_micros(read!(Time64NanosecondArray),&arrow_schema::TimeUnit::Nanosecond)?,
+            (T::TimestampTz,arrow_schema::DataType::Timestamp(unit,Some(_)))=>{
+                let n=match unit{arrow_schema::TimeUnit::Second=>read!(TimestampSecondArray),arrow_schema::TimeUnit::Millisecond=>read!(TimestampMillisecondArray),arrow_schema::TimeUnit::Microsecond=>read!(TimestampMicrosecondArray),arrow_schema::TimeUnit::Nanosecond=>read!(TimestampNanosecondArray)};
+                Self::arrow_exact_micros(n,unit)?
+            },
             (T::Float,arrow_schema::DataType::Float32)=>crate::numeric::float_key(read!(Float32Array)),
             (T::Double,arrow_schema::DataType::Float64)=>crate::numeric::double_key(read!(Float64Array)),
-            (T::Decimal(d),arrow_schema::DataType::Decimal32(p,s)) if !t.is_wide()&&d.width()==*p&&i8::try_from(d.scale()).ok()==Some(*s)=>i64::from(read!(Decimal32Array)),
-            (T::Decimal(d),arrow_schema::DataType::Decimal64(p,s)) if !t.is_wide()&&d.width()==*p&&i8::try_from(d.scale()).ok()==Some(*s)=>read!(Decimal64Array),
+            (T::Decimal(d),arrow_schema::DataType::Decimal32(p,s)|arrow_schema::DataType::Decimal64(p,s)|arrow_schema::DataType::Decimal128(p,s)|arrow_schema::DataType::Decimal256(p,s)) if !t.is_wide()&&d.width()==*p&&i8::try_from(d.scale()).ok()==Some(*s)=>{
+                let n=Self::arrow_decimal_coefficient(a,row)?;
+                crate::numeric::Decimal::from_scaled(d,n).ok()?;
+                i64::try_from(n).ok()?
+            },
             _=>return None,
         })
     }
@@ -484,9 +520,11 @@ impl Column {
         let supported=match (t,a.data_type()){
             (T::TinyInt,D::Int8)|(T::SmallInt,D::Int16)|(T::Integer,D::Int32)|
             (T::UTinyInt,D::UInt8)|(T::USmallInt,D::UInt16)|(T::UInteger,D::UInt32)|
-            (T::UBigInt,D::UInt64)|(T::Boolean,D::Boolean)|(T::Date,D::Date32)|
-            (T::Float,D::Float32)|(T::Double,D::Float64)=>true,
-            (T::Decimal(d),D::Decimal32(p,s)|D::Decimal64(p,s))=>!t.is_wide()&&d.width()==*p&&i8::try_from(d.scale()).ok()==Some(*s),
+            (T::UBigInt,D::UInt64)|(T::Boolean,D::Boolean)|(T::Date,D::Date32|D::Date64)|
+            (T::Float,D::Float16|D::Float32)|(T::Double,D::Float64)|
+            (T::Time,D::Time32(arrow_schema::TimeUnit::Second|arrow_schema::TimeUnit::Millisecond)|D::Time64(arrow_schema::TimeUnit::Nanosecond))|
+            (T::TimestampTz,D::Timestamp(_,Some(_)))=>true,
+            (T::Decimal(d),D::Decimal32(p,s)|D::Decimal64(p,s)|D::Decimal128(p,s)|D::Decimal256(p,s))=>!t.is_wide()&&d.width()==*p&&i8::try_from(d.scale()).ok()==Some(*s),
             _=>false,
         };
         if !supported{return Ok(None);}
@@ -498,7 +536,7 @@ impl Column {
             let v=Self::arrow_coordinate(a.as_ref(),t,row).ok_or(PredicateError::SchemaWidth)?;
             range=extend_range(range,v);
         }
-        if !t.accepts(range){return Err(PredicateError::ArithmeticOverflow);}
+        if !t.accepts(range)||t==T::Time&&range.is_some_and(|(_,hi)|hi>=crate::temporal::MICROS_PER_DAY){return Err(PredicateError::ArithmeticOverflow);}
         let storage=match range{
             None=>ColumnStorage::Constant(0),
             Some((lo,hi)) if lo==hi=>ColumnStorage::Constant(lo),
@@ -510,6 +548,78 @@ impl Column {
     pub(crate) fn arrow_native(&self,t:crate::types::LogicalType)->Option<arrow_array::ArrayRef>{
         match &self.storage{
             ColumnStorage::ArrowNative(a,ty) if *ty==t=>Some(a.clone()),
+            _=>None,
+        }
+    }
+    // Wide logical values occupy two ordered native lanes, but both
+    // lanes can retain the same immutable Arrow allocation. Every
+    // non-NULL input is validated before either lane is admitted.
+    #[cfg(feature="arrow")]
+    fn arrow_wide_pair(a:&dyn arrow_array::Array,t:crate::types::LogicalType,row:usize)->Option<(i64,i64)>{
+        use arrow_array::*;
+        use arrow_schema::{DataType as D,TimeUnit,IntervalUnit};
+        use crate::types::LogicalType as T;
+        use crate::wide::{self,Integer};
+        macro_rules! read{($a:ty)=>{a.as_any().downcast_ref::<$a>()?.value(row)};}
+        match (t,a.data_type()){
+            (T::Decimal(d),D::Decimal32(..)|D::Decimal64(..)|D::Decimal128(..)|D::Decimal256(..))=>{
+                let n=Self::arrow_decimal_coefficient(a,row)?;
+                crate::numeric::Decimal::from_scaled(d,n).ok()?;
+                wide::split(T::HugeInt,Integer::Signed(n))
+            }
+            (T::HugeInt,D::Decimal256(39,0))=>wide::split(t,Integer::Signed(Self::arrow_decimal_coefficient(a,row)?)),
+            (T::UHugeInt,D::Decimal256(39,0))=>{
+                let bytes=read!(Decimal256Array).to_le_bytes();
+                if bytes[16..].iter().any(|&b|b!=0){return None;}
+                wide::split(t,Integer::Unsigned(u128::from_le_bytes(bytes[..16].try_into().ok()?)))
+            }
+            (T::Uuid,D::FixedSizeBinary(16))=>wide::split(t,Integer::Unsigned(u128::from_be_bytes(read!(FixedSizeBinaryArray).try_into().ok()?))),
+            (T::Interval,D::Interval(unit))=>{
+                use crate::temporal::Interval as I;
+                let n=match unit{
+                    IntervalUnit::YearMonth=>I{months:read!(IntervalYearMonthArray),days:0,micros:0},
+                    IntervalUnit::DayTime=>{let v=read!(IntervalDayTimeArray);I{months:0,days:v.days,micros:i64::from(v.milliseconds)*1000}},
+                    IntervalUnit::MonthDayNano=>{let v=read!(IntervalMonthDayNanoArray);I{months:v.months,days:v.days,micros:Self::arrow_exact_micros(v.nanoseconds,&TimeUnit::Nanosecond)?}},
+                };
+                Some(n.lanes())
+            }
+            (T::Interval,D::Duration(unit))=>{
+                let v=match unit{TimeUnit::Second=>read!(DurationSecondArray),TimeUnit::Millisecond=>read!(DurationMillisecondArray),TimeUnit::Microsecond=>read!(DurationMicrosecondArray),TimeUnit::Nanosecond=>read!(DurationNanosecondArray)};
+                Some((0,Self::arrow_exact_micros(v,unit)?))
+            }
+            _=>None,
+        }
+    }
+    #[cfg(feature="arrow")]
+    pub(crate) fn from_arrow_wide(a:arrow_array::ArrayRef,t:crate::types::LogicalType)->Result<Option<[Self;2]>,PredicateError>{
+        use arrow_schema::DataType as D;
+        use crate::types::LogicalType as T;
+        let supported=match (t,a.data_type()){
+            (T::Decimal(d),D::Decimal32(p,s)|D::Decimal64(p,s)|D::Decimal128(p,s)|D::Decimal256(p,s))=>t.is_wide()&&d.width()==*p&&i8::try_from(d.scale()).ok()==Some(*s),
+            (T::HugeInt|T::UHugeInt,D::Decimal256(39,0))|(T::Uuid,D::FixedSizeBinary(16))|
+            (T::Interval,D::Interval(_)|D::Duration(_))=>true,
+            _=>false,
+        };
+        if !supported{return Ok(None);}
+        let len=a.len();
+        let validity=a.nulls().filter(|n|n.null_count()!=0).map(retained_arrow_validity);
+        let mut high=None;let mut low=None;
+        for row in 0..len{
+            if a.is_null(row){continue;}
+            let (h,l)=Self::arrow_wide_pair(a.as_ref(),t,row).ok_or(PredicateError::ArithmeticOverflow)?;
+            high=extend_range(high,h);low=extend_range(low,l);
+        }
+        // Keep both source descriptors even when one lane is constant,
+        // so an exact roundtrip can reuse the original wide array.
+        Ok(Some([
+            Self{storage:ColumnStorage::ArrowWide(a.clone(),t,0),len,validity:validity.clone(),range:high},
+            Self{storage:ColumnStorage::ArrowWide(a,t,1),len,validity,range:low},
+        ]))
+    }
+    #[cfg(feature="arrow")]
+    pub(crate) fn shared_arrow_wide(&self,other:&Self,t:crate::types::LogicalType)->Option<arrow_array::ArrayRef>{
+        match (&self.storage,&other.storage){
+            (ColumnStorage::ArrowWide(a,x,0),ColumnStorage::ArrowWide(b,y,1)) if *x==t&&*y==t&&Arc::ptr_eq(a,b)=>Some(a.clone()),
             _=>None,
         }
     }
@@ -653,6 +763,8 @@ impl Column {
             ColumnStorage::ArrowFlat(values)=>[1,values.as_ptr() as u64,self.len as u64,vk,0,0],
             #[cfg(feature="arrow")]
             ColumnStorage::ArrowNative(a,t)=>[6,Arc::as_ptr(a) as *const () as u64,self.len as u64,vk,u64::from(t.tag()),0],
+            #[cfg(feature="arrow")]
+            ColumnStorage::ArrowWide(a,t,l)=>[7,Arc::as_ptr(a) as *const () as u64,self.len as u64,vk,u64::from(t.tag()),u64::from(*l)],
             ColumnStorage::Dictionary{values,codes}=>[2,values.as_ptr() as u64,codes.as_ptr() as u64,vk,self.len as u64,0],
             ColumnStorage::Constant(v)=>[3,*v as u64,self.len as u64,vk,0,0],
             ColumnStorage::Affine{base,step}=>[4,*base as u64,*step as u64,self.len as u64,vk,0],
@@ -680,7 +792,7 @@ impl Column {
             #[cfg(feature="arrow")]
             ColumnStorage::ArrowFlat(_) => Encoding::Flat,
             #[cfg(feature="arrow")]
-            ColumnStorage::ArrowNative(..)=>Encoding::Flat,
+            ColumnStorage::ArrowNative(..)|ColumnStorage::ArrowWide(..)=>Encoding::Flat,
             ColumnStorage::Constant(_) => Encoding::Constant,
             ColumnStorage::Affine { .. } => Encoding::Affine,
             ColumnStorage::Quadratic { .. } => Encoding::Quadratic,
@@ -758,6 +870,8 @@ impl Column {
             (ArrowFlat(a),ArrowFlat(b))=>a.as_ptr()==b.as_ptr(),
             #[cfg(feature="arrow")]
             (ArrowNative(a,t),ArrowNative(b,u))=>t==u&&Arc::ptr_eq(a,b),
+            #[cfg(feature="arrow")]
+            (ArrowWide(a,t,l),ArrowWide(b,u,m))=>t==u&&l==m&&Arc::ptr_eq(a,b),
             (Constant(a),Constant(b))=>a==b,
             (Affine{base:a,step:x},Affine{base:b,step:y})=>a==b&&x==y,
             (Quadratic{base:a,first:x,second:y},Quadratic{base:b,first:u,second:v})=>a==b&&x==u&&y==v,
@@ -776,6 +890,8 @@ impl Column {
             ColumnStorage::ArrowFlat(values)=>values[row],
             #[cfg(feature="arrow")]
             ColumnStorage::ArrowNative(a,t)=>Self::arrow_coordinate(a.as_ref(),*t,row).expect("validated Arrow coordinate"),
+            #[cfg(feature="arrow")]
+            ColumnStorage::ArrowWide(a,t,l)=>{let pair=Self::arrow_wide_pair(a.as_ref(),*t,row).expect("validated Arrow wide coordinate");if *l==0{pair.0}else{pair.1}},
             ColumnStorage::Constant(value) => *value,
             ColumnStorage::Affine { base, step } => {
                 // Constructor proves endpoint and intermediate bounds.
@@ -988,6 +1104,14 @@ impl Column {
                 ColumnStorage::ArrowNative(a,t)=>{
                     if rows.windows(2).all(|w|w[0].checked_add(1)==Some(w[1])){
                         ColumnStorage::ArrowNative(a.slice(rows[0],len),*t)
+                    }else{
+                        ColumnStorage::Flat{values:Arc::from(rows.iter().map(|&row|self.get(row).unwrap_or(0)).collect::<Vec<_>>()),offset:0}
+                    }
+                }
+                #[cfg(feature="arrow")]
+                ColumnStorage::ArrowWide(a,t,l)=>{
+                    if rows.windows(2).all(|w|w[0].checked_add(1)==Some(w[1])){
+                        ColumnStorage::ArrowWide(a.slice(rows[0],len),*t,*l)
                     }else{
                         ColumnStorage::Flat{values:Arc::from(rows.iter().map(|&row|self.get(row).unwrap_or(0)).collect::<Vec<_>>()),offset:0}
                     }
