@@ -1,0 +1,456 @@
+//! Optional Apache Arrow boundary. The native SQL catalog and compressed
+//! execution blocks remain authoritative; no Arrow engine is embedded.
+use super::{Database,DatabaseError,Entry,LogicalType,ResultSet,Value,error,insert_input_from_value};
+use crate::{sql,wide};
+use arrow_array::*;
+use arrow_array::builder::FixedSizeBinaryBuilder;
+use arrow_array::types::IntervalMonthDayNanoType;
+use arrow_buffer::{i256,NullBuffer,OffsetBuffer,ScalarBuffer};
+use arrow_schema::{ArrowError,DataType,Field,IntervalUnit,Schema,SchemaRef,TimeUnit};
+use std::collections::{BTreeSet,HashMap};
+use std::io::{Read,Seek,Write};
+use std::sync::Arc;
+
+pub use arrow_array::{RecordBatch,RecordBatchReader};
+pub use arrow_schema::{DataType as ArrowDataType,Schema as ArrowSchema};
+
+const MAX_CELLS:usize=8_388_608;
+const MAX_BATCH_BYTES:usize=256*1024*1024;
+const MAX_BATCHES:usize=1_048_576;
+const LOGICAL:&str="rustedduck.logical_type";
+const EXTENSION:&str="ARROW:extension:name";
+
+fn invalid(s:impl Into<String>)->ArrowError{ArrowError::InvalidArgumentError(s.into())}
+fn db_error(e:DatabaseError)->ArrowError{invalid(format!("RustedDuck: {e:?}"))}
+fn arrow_error(e:ArrowError)->DatabaseError{error(format!("Arrow: {e}"))}
+fn mismatch()->ArrowError{invalid("logical value does not match Arrow field")}
+
+fn sequence_element(t:LogicalType)->Option<LogicalType>{
+    use LogicalType::*;
+    Some(match t{
+        BigIntList|BigIntArray(_)=>BigInt,UBigIntList|UBigIntArray(_)=>UBigInt,
+        TextList|TextArray(_)=>Varchar,BoolList|BoolArray(_)=>Boolean,
+        FloatList|FloatArray(_)=>Float,DoubleList|DoubleArray(_)=>Double,
+        DecimalList(d)|DecimalArray(d,_)=>Decimal(d),_=>return None,
+    })
+}
+fn sequence_type(t:LogicalType,n:Option<u32>)->Result<LogicalType,ArrowError>{
+    use LogicalType::*;
+    if n.is_some_and(|x|x==0||x as usize>crate::list::MAX_ELEMENTS){return Err(invalid("Arrow fixed list width limit"));}
+    Ok(match (t,n){
+        (BigInt,None)=>BigIntList,(BigInt,Some(n))=>BigIntArray(n),
+        (UBigInt,None)=>UBigIntList,(UBigInt,Some(n))=>UBigIntArray(n),
+        (Varchar,None)=>TextList,(Varchar,Some(n))=>TextArray(n),
+        (Boolean,None)=>BoolList,(Boolean,Some(n))=>BoolArray(n),
+        (Float,None)=>FloatList,(Float,Some(n))=>FloatArray(n),
+        (Double,None)=>DoubleList,(Double,Some(n))=>DoubleArray(n),
+        (Decimal(d),None)=>DecimalList(d),(Decimal(d),Some(n))=>DecimalArray(d,n),
+        _=>return Err(invalid("unsupported Arrow list child type")),
+    })
+}
+fn field(name:&str,t:LogicalType,nullable:bool)->Result<Field,ArrowError>{
+    use LogicalType::*;
+    let mut metadata=HashMap::new();
+    let data_type=match t{
+        TinyInt=>DataType::Int8,SmallInt=>DataType::Int16,Integer=>DataType::Int32,BigInt=>DataType::Int64,
+        UTinyInt=>DataType::UInt8,USmallInt=>DataType::UInt16,UInteger=>DataType::UInt32,UBigInt=>DataType::UInt64,
+        HugeInt|UHugeInt=>{
+            metadata.insert(LOGICAL.to_owned(),if t==HugeInt{"hugeint"}else{"uhugeint"}.to_owned());
+            DataType::Decimal256(39,0)
+        }
+        Boolean=>DataType::Boolean,Float=>DataType::Float32,Double=>DataType::Float64,
+        Decimal(d)=>DataType::Decimal128(d.width(),d.scale() as i8),
+        Varchar=>DataType::Utf8,Blob=>DataType::Binary,
+        Date=>DataType::Date32,Time=>DataType::Time64(TimeUnit::Microsecond),
+        TimestampS=>DataType::Timestamp(TimeUnit::Second,None),
+        TimestampMs=>DataType::Timestamp(TimeUnit::Millisecond,None),
+        Timestamp=>DataType::Timestamp(TimeUnit::Microsecond,None),
+        TimestampNs=>DataType::Timestamp(TimeUnit::Nanosecond,None),
+        TimestampTz=>DataType::Timestamp(TimeUnit::Microsecond,Some("UTC".into())),
+        Interval=>DataType::Interval(IntervalUnit::MonthDayNano),
+        Uuid=>{metadata.insert(EXTENSION.to_owned(),"arrow.uuid".to_owned());DataType::FixedSizeBinary(16)}
+        t if sequence_element(t).is_some()=>{
+            let child=Arc::new(field("item",sequence_element(t).unwrap(),true)?);
+            match t.array_length(){Some(n)=>DataType::FixedSizeList(child,i32::try_from(n).map_err(|_|invalid("fixed list width"))?),
+                None=>DataType::List(child)}
+        }
+        _=>return Err(invalid(format!("unsupported RustedDuck Arrow type {t:?}"))),
+    };
+    Ok(Field::new(name,data_type,nullable).with_metadata(metadata))
+}
+fn logical_type(f:&Field)->Result<LogicalType,ArrowError>{
+    use LogicalType::*;
+    if let Some(ext)=f.metadata().get(EXTENSION){
+        if ext=="arrow.uuid"&&f.data_type()==&DataType::FixedSizeBinary(16){return Ok(Uuid);}
+        return Err(invalid(format!("unsupported Arrow extension {ext}")));
+    }
+    if let Some(tag)=f.metadata().get(LOGICAL){
+        return match (tag.as_str(),f.data_type()){
+            ("hugeint",DataType::Decimal256(39,0))=>Ok(HugeInt),
+            ("uhugeint",DataType::Decimal256(39,0))=>Ok(UHugeInt),
+            _=>Err(invalid("inconsistent RustedDuck Arrow type metadata")),
+        };
+    }
+    Ok(match f.data_type(){
+        DataType::Int8=>TinyInt,DataType::Int16=>SmallInt,DataType::Int32=>Integer,DataType::Int64=>BigInt,
+        DataType::UInt8=>UTinyInt,DataType::UInt16=>USmallInt,DataType::UInt32=>UInteger,DataType::UInt64=>UBigInt,
+        DataType::Boolean=>Boolean,DataType::Float32=>Float,DataType::Float64=>Double,
+        DataType::Decimal128(p,s)=>Decimal(crate::numeric::DecimalType::new(*p,u8::try_from(*s).map_err(|_|invalid("negative decimal scale"))?)
+            .map_err(|_|invalid("unsupported decimal precision/scale"))?),
+        DataType::Utf8|DataType::LargeUtf8=>Varchar,
+        DataType::Binary|DataType::LargeBinary=>Blob,
+        DataType::Date32=>Date,DataType::Time64(TimeUnit::Microsecond)=>Time,
+        DataType::Timestamp(TimeUnit::Second,None)=>TimestampS,
+        DataType::Timestamp(TimeUnit::Millisecond,None)=>TimestampMs,
+        DataType::Timestamp(TimeUnit::Microsecond,None)=>Timestamp,
+        DataType::Timestamp(TimeUnit::Nanosecond,None)=>TimestampNs,
+        DataType::Timestamp(TimeUnit::Microsecond,Some(tz)) if tz.as_ref()=="UTC"=>TimestampTz,
+        DataType::Interval(IntervalUnit::MonthDayNano)=>Interval,
+        DataType::List(child)|DataType::LargeList(child)=>sequence_type(logical_type(child)?,None)?,
+        DataType::FixedSizeList(child,n)=>sequence_type(logical_type(child)?,Some(u32::try_from(*n).map_err(|_|invalid("invalid fixed list width"))?))?,
+        t=>return Err(invalid(format!("unsupported Arrow type {t:?}"))),
+    })
+}
+fn arrow_schema(names:&[String],types:&[LogicalType],nullable:&[bool])->Result<SchemaRef,ArrowError>{
+    if names.len()!=types.len()||names.len()!=nullable.len()||names.is_empty(){return Err(invalid("Arrow schema width mismatch"));}
+    Ok(Arc::new(Schema::new(names.iter().zip(types).zip(nullable).map(|((n,t),v)|field(n,*t,*v)).collect::<Result<Vec<_>,_>>()?)))
+}
+fn signed(v:&Value)->Result<i128,ArrowError>{
+    match v{Value::Integer(n)=>Ok(*n),Value::Count(n)|Value::Unsigned(n)=>i128::try_from(*n).map_err(|_|mismatch()),_=>Err(mismatch())}
+}
+fn unsigned(v:&Value)->Result<u128,ArrowError>{
+    match v{Value::Count(n)|Value::Unsigned(n)=>Ok(*n),Value::Integer(n)=>u128::try_from(*n).map_err(|_|mismatch()),_=>Err(mismatch())}
+}
+fn nullable_values<T>(values:&[Value],mut f:impl FnMut(&Value)->Result<T,ArrowError>)->Result<Vec<Option<T>>,ArrowError>{
+    values.iter().map(|v|if *v==Value::Null{Ok(None)}else{f(v).map(Some)}).collect()
+}
+fn flatten(v:&Value,t:LogicalType)->Result<Vec<Value>,ArrowError>{
+    Ok(match (v,t){
+        (Value::BigIntList(x),LogicalType::BigInt)=>x.iter().map(|v|v.map_or(Value::Null,|n|Value::Integer(n as i128))).collect(),
+        (Value::UBigIntList(x),LogicalType::UBigInt)=>x.iter().map(|v|v.map_or(Value::Null,|n|Value::Unsigned(n as u128))).collect(),
+        (Value::TextList(x),LogicalType::Varchar)=>x.iter().map(|v|v.clone().map_or(Value::Null,Value::Text)).collect(),
+        (Value::BoolList(x),LogicalType::Boolean)=>x.iter().map(|v|v.map_or(Value::Null,Value::Boolean)).collect(),
+        (Value::FloatList(x),LogicalType::Float|LogicalType::Double)=>x.iter().map(|v|v.map_or(Value::Null,Value::Float)).collect(),
+        (Value::DecimalList(x),LogicalType::Decimal(_))=>x.iter().map(|v|v.map_or(Value::Null,Value::Decimal)).collect(),
+        _=>return Err(mismatch()),
+    })
+}
+fn array(t:LogicalType,values:&[Value])->Result<ArrayRef,ArrowError>{
+    use LogicalType::*;
+    macro_rules! int {($a:ty,$f:ident,$n:ty)=>{Arc::new(<$a>::from(nullable_values(values,|v|<$n>::try_from($f(v)?).map_err(|_|mismatch()))?))};}
+    macro_rules! val {($a:ty,$p:pat=>$e:expr)=>{Arc::new(<$a>::from(nullable_values(values,|v|match v{$p=>Ok($e),_=>Err(mismatch())})?))};}
+    let result:ArrayRef=match t{
+        TinyInt=>int!(Int8Array,signed,i8),SmallInt=>int!(Int16Array,signed,i16),Integer=>int!(Int32Array,signed,i32),BigInt=>int!(Int64Array,signed,i64),
+        UTinyInt=>int!(UInt8Array,unsigned,u8),USmallInt=>int!(UInt16Array,unsigned,u16),UInteger=>int!(UInt32Array,unsigned,u32),UBigInt=>int!(UInt64Array,unsigned,u64),
+        HugeInt|UHugeInt=>{
+            let nums=nullable_values(values,|v|if t==HugeInt{Ok(i256::from_i128(signed(v)?))}else{
+                let mut b=[0;32];b[..16].copy_from_slice(&unsigned(v)?.to_le_bytes());Ok(i256::from_le_bytes(b))
+            })?;
+            Arc::new(Decimal256Array::from(nums).with_precision_and_scale(39,0)?)
+        }
+        Boolean=>val!(BooleanArray,Value::Boolean(v)=>*v),
+        Float=>Arc::new(Float32Array::from(nullable_values(values,|v|v.as_float().map(|n|n as f32).ok_or_else(mismatch))?)),
+        Double=>Arc::new(Float64Array::from(nullable_values(values,|v|v.as_float().ok_or_else(mismatch))?)),
+        Decimal(d)=>Arc::new(Decimal128Array::from(nullable_values(values,|v|match v{
+            Value::Decimal(n) if n.ty().scale()==d.scale()=>Ok(n.coefficient()),_=>Err(mismatch())
+        })?).with_precision_and_scale(d.width(),d.scale() as i8)?),
+        Varchar=>{let mut b=arrow_array::builder::StringBuilder::new();for v in values{match v{
+            Value::Null=>b.append_null(),Value::Text(s)=>b.append_value(s.as_ref()),_=>return Err(mismatch())
+        }}Arc::new(b.finish())}
+        Blob=>{let mut b=arrow_array::builder::BinaryBuilder::new();for v in values{match v{
+            Value::Null=>b.append_null(),Value::Blob(s)=>b.append_value(s.as_ref()),_=>return Err(mismatch())
+        }}Arc::new(b.finish())}
+        Date=>val!(Date32Array,Value::Date(v)=>*v),
+        Time=>Arc::new(Time64MicrosecondArray::from(nullable_values(values,|v|match v{
+            Value::Time(n) if (0..crate::temporal::MICROS_PER_DAY).contains(n)=>Ok(*n),_=>Err(mismatch())
+        })?)),
+        TimestampS=>val!(TimestampSecondArray,Value::TimestampS(v)=>*v),
+        TimestampMs=>val!(TimestampMillisecondArray,Value::TimestampMs(v)=>*v),
+        Timestamp=>val!(TimestampMicrosecondArray,Value::Timestamp(v)=>*v),
+        TimestampNs=>val!(TimestampNanosecondArray,Value::TimestampNs(v)=>*v),
+        TimestampTz=>Arc::new(TimestampMicrosecondArray::from(nullable_values(values,|v|match v{
+            Value::TimestampTz(n)=>Ok(*n),_=>Err(mismatch())
+        })?).with_timezone_utc()),
+        Interval=>Arc::new(IntervalMonthDayNanoArray::from(nullable_values(values,|v|match v{
+            Value::Interval(n)=>Ok(IntervalMonthDayNanoType::make_value(n.months,n.days,n.micros.checked_mul(1000).ok_or_else(||invalid("interval nanosecond overflow"))?)),_=>Err(mismatch())
+        })?)),
+        Uuid=>{let mut b=FixedSizeBinaryBuilder::new(16);for v in values{match v{
+            Value::Null=>b.append_null(),Value::Uuid(n)=>b.append_value(n.to_be_bytes())?,_=>return Err(mismatch())
+        }}Arc::new(b.finish())}
+        t if sequence_element(t).is_some()=>{
+            let child=sequence_element(t).unwrap();
+            let child_field=Arc::new(field("item",child,true)?);
+            let mut flat=Vec::new();let mut offsets=vec![0i32];let mut valid=Vec::with_capacity(values.len());
+            let fixed=t.array_length().map(|n|n as usize);
+            for v in values{
+                let is_null=*v==Value::Null;valid.push(!is_null);
+                let items=if is_null{vec![Value::Null;fixed.unwrap_or(0)]}else{flatten(v,child)?};
+                if fixed.is_some_and(|n|n!=items.len())||items.len()>crate::list::MAX_ELEMENTS{return Err(mismatch());}
+                if items.len()>MAX_CELLS.saturating_sub(flat.len()){return Err(invalid("Arrow list cell limit"));}
+                flat.extend(items);offsets.push(i32::try_from(flat.len()).map_err(|_|invalid("Arrow list offset overflow"))?);
+            }
+            let child_array=array(child,&flat)?;
+            let nulls=Some(NullBuffer::from(valid));
+            if let Some(n)=fixed{Arc::new(FixedSizeListArray::try_new(child_field,n as i32,child_array,nulls)?)}else{
+                Arc::new(ListArray::try_new(child_field,OffsetBuffer::new(ScalarBuffer::from(offsets)),child_array,nulls)?)
+            }
+        }
+        _=>return Err(invalid(format!("unsupported RustedDuck Arrow type {t:?}"))),
+    };
+    Ok(result)
+}
+fn down<A:Array+'static>(a:&dyn Array)->Result<&A,ArrowError>{a.as_any().downcast_ref::<A>().ok_or_else(mismatch)}
+fn value(a:&dyn Array,t:LogicalType,i:usize)->Result<Value,ArrowError>{
+    use LogicalType::*;
+    if a.is_null(i){return Ok(Value::Null);}
+    macro_rules! signed {($a:ty)=>{Value::Integer(down::<$a>(a)?.value(i) as i128)};}
+    macro_rules! unsigned {($a:ty)=>{Value::Unsigned(down::<$a>(a)?.value(i) as u128)};}
+    macro_rules! val {($a:ty,$v:path)=>{$v(down::<$a>(a)?.value(i))};}
+    Ok(match t{
+        TinyInt=>signed!(Int8Array),SmallInt=>signed!(Int16Array),Integer=>signed!(Int32Array),BigInt=>signed!(Int64Array),
+        UTinyInt=>unsigned!(UInt8Array),USmallInt=>unsigned!(UInt16Array),UInteger=>unsigned!(UInt32Array),UBigInt=>unsigned!(UInt64Array),
+        HugeInt|UHugeInt=>{
+            let b=down::<Decimal256Array>(a)?.value(i).to_le_bytes();
+            let low:[u8;16]=b[..16].try_into().unwrap();
+            if t==HugeInt{
+                let n=i128::from_le_bytes(low);
+                let fill=if n<0{255}else{0};
+                if b[16..].iter().any(|x|*x!=fill){return Err(invalid("HUGEINT overflow"));}
+                Value::Integer(n)
+            }else{
+                if b[16..].iter().any(|x|*x!=0){return Err(invalid("UHUGEINT overflow"));}
+                Value::Unsigned(u128::from_le_bytes(low))
+            }
+        }
+        Boolean=>val!(BooleanArray,Value::Boolean),
+        Float=>Value::float(down::<Float32Array>(a)?.value(i) as f64),
+        Double=>Value::float(down::<Float64Array>(a)?.value(i)),
+        Decimal(d)=>Value::Decimal(crate::numeric::Decimal::from_scaled(d,down::<Decimal128Array>(a)?.value(i)).map_err(|_|invalid("decimal coefficient overflow"))?),
+        Varchar=>Value::Text(match a.data_type(){DataType::LargeUtf8=>Arc::from(down::<LargeStringArray>(a)?.value(i)),_=>Arc::from(down::<StringArray>(a)?.value(i))}),
+        Blob=>Value::Blob(match a.data_type(){DataType::LargeBinary=>Arc::from(down::<LargeBinaryArray>(a)?.value(i)),_=>Arc::from(down::<BinaryArray>(a)?.value(i))}),
+        Date=>val!(Date32Array,Value::Date),
+        Time=>{let n=down::<Time64MicrosecondArray>(a)?.value(i);if !(0..crate::temporal::MICROS_PER_DAY).contains(&n){return Err(invalid("invalid Arrow time"));}Value::Time(n)}
+        TimestampS=>val!(TimestampSecondArray,Value::TimestampS),
+        TimestampMs=>val!(TimestampMillisecondArray,Value::TimestampMs),
+        Timestamp=>val!(TimestampMicrosecondArray,Value::Timestamp),
+        TimestampNs=>val!(TimestampNanosecondArray,Value::TimestampNs),
+        TimestampTz=>val!(TimestampMicrosecondArray,Value::TimestampTz),
+        Interval=>{let n=down::<IntervalMonthDayNanoArray>(a)?.value(i);if n.nanoseconds%1000!=0{return Err(invalid("interval loses sub-microsecond precision"));}
+            Value::Interval(crate::temporal::Interval{months:n.months,days:n.days,micros:n.nanoseconds/1000})}
+        Uuid=>Value::Uuid(u128::from_be_bytes(down::<FixedSizeBinaryArray>(a)?.value(i).try_into().map_err(|_|mismatch())?)),
+        t if sequence_element(t).is_some()=>{
+            let element=sequence_element(t).unwrap();
+            let items=match a.data_type(){
+                DataType::List(_)=>down::<ListArray>(a)?.value(i),
+                DataType::LargeList(_)=>down::<LargeListArray>(a)?.value(i),
+                DataType::FixedSizeList(..)=>down::<FixedSizeListArray>(a)?.value(i),
+                _=>return Err(mismatch()),
+            };
+            if items.len()>crate::list::MAX_ELEMENTS{return Err(invalid("Arrow list element limit"));}
+            let decoded=(0..items.len()).map(|i|value(items.as_ref(),element,i)).collect::<Result<Vec<_>,_>>()?;
+            macro_rules! list {($v:path,$p:pat=>$e:expr)=>{$v(decoded.into_iter().map(|v|match v{
+                Value::Null=>Ok(None),$p=>Ok(Some($e)),_=>Err(mismatch())
+            }).collect::<Result<Vec<_>,ArrowError>>()?.into())};}
+            match element{
+                BigInt=>list!(Value::BigIntList,Value::Integer(n)=>i64::try_from(n).map_err(|_|mismatch())?),
+                UBigInt=>list!(Value::UBigIntList,Value::Unsigned(n)=>u64::try_from(n).map_err(|_|mismatch())?),
+                Varchar=>list!(Value::TextList,Value::Text(n)=>n),
+                Boolean=>list!(Value::BoolList,Value::Boolean(n)=>n),
+                Float|Double=>list!(Value::FloatList,Value::Float(n)=>n),
+                Decimal(_)=>list!(Value::DecimalList,Value::Decimal(n)=>n),
+                _=>return Err(mismatch()),
+            }
+        }
+        _=>return Err(invalid("unsupported Arrow conversion")),
+    })
+}
+
+fn batch_from_rows(schema:SchemaRef,types:&[LogicalType],rows:&[Vec<Value>])->Result<RecordBatch,ArrowError>{
+    if types.len()!=schema.fields().len()||rows.iter().any(|r|r.len()!=types.len())||
+        rows.len().saturating_mul(types.len())>MAX_CELLS{return Err(invalid("Arrow result shape or cell limit"));}
+    let mut columns=Vec::with_capacity(types.len());let mut bytes=0usize;
+    for (i,t) in types.iter().enumerate(){
+        let column=array(*t,&rows.iter().map(|r|r[i].clone()).collect::<Vec<_>>())?;
+        bytes=bytes.saturating_add(column.get_array_memory_size());
+        if bytes>MAX_BATCH_BYTES{return Err(invalid("Arrow batch byte limit"));}
+        columns.push(column);
+    }
+    RecordBatch::try_new(schema,columns)
+}
+
+/// One native storage block per Arrow batch. Views borrow the catalog,
+/// so no SQL mutation can occur while a reader is live.
+pub struct ArrowTableReader<'a>{entry:&'a Entry,schema:SchemaRef,block:usize,failed:bool}
+impl Iterator for ArrowTableReader<'_>{
+    type Item=Result<RecordBatch,ArrowError>;
+    fn next(&mut self)->Option<Self::Item>{
+        if self.failed||self.block>=self.entry.table.block_count(){return None;}
+        let result=(||{
+            let block=self.entry.table.block_at(self.block).map_err(|e|db_error(e.into()))?;
+            let mut output=super::returning::Output::bind(self.entry,"",Some(vec![sql::ReturnItem::Star]),block.row_count()).map_err(db_error)?;
+            for row in 0..block.row_count(){
+                output.push(&self.entry.dictionary,|lane|block.column(lane).and_then(|c|c.get(row))).map_err(db_error)?;
+            }
+            let ResultSet::Rows{rows,..}=output.finish(0)else{return Err(invalid("invalid native block output"));};
+            batch_from_rows(self.schema.clone(),&self.entry.types,&rows)
+        })();
+        self.block+=1;if result.is_err(){self.failed=true;}
+        Some(result)
+    }
+}
+impl RecordBatchReader for ArrowTableReader<'_>{fn schema(&self)->SchemaRef{self.schema.clone()}}
+
+/// The mode is explicit: CREATE never replaces a table, APPEND never
+/// changes its schema. Both are atomic over the complete reader.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ImportMode{Create,Append}
+impl Database{
+    pub fn arrow_table(&self,schema:&str,table:&str)->Result<ArrowTableReader<'_>,DatabaseError>{
+        let key=sql::object_key(&schema.to_ascii_lowercase(),&table.to_ascii_lowercase());
+        let entry=self.catalog.get(&key).ok_or_else(||error("unknown Arrow export table"))?;
+        let nullable=entry.not_null.iter().map(|n|!*n).collect::<Vec<_>>();
+        let schema=arrow_schema(&entry.names,&entry.types,&nullable).map_err(arrow_error)?;
+        Ok(ArrowTableReader{entry,schema,block:0,failed:false})
+    }
+    /// Typed SELECT, including empty/all-NULL results. Native SQL
+    /// result limits still apply; use arrow_table for large base scans.
+    pub fn query_arrow(&mut self,query:&str)->Result<RecordBatch,DatabaseError>{
+        let stmt=sql::parse_with_types(query,&self.type_aliases).map_err(DatabaseError::Sql)?;
+        let sql::Statement::Select(source)=stmt else{return Err(error("Arrow query requires SELECT"));};
+        let (types,result)=self.select_typed(source)?;
+        let ResultSet::Rows{columns,rows}=result else{return Err(error("Arrow query requires rows"));};
+        let schema=arrow_schema(&columns,&types,&vec![true;types.len()]).map_err(arrow_error)?;
+        batch_from_rows(schema,&types,&rows).map_err(arrow_error)
+    }
+    pub fn import_arrow<R:RecordBatchReader>(&mut self,schema:&str,table:&str,reader:R,mode:ImportMode)->Result<usize,DatabaseError>{
+        let schema=schema.to_ascii_lowercase();let table=table.to_ascii_lowercase();
+        let key=sql::object_key(&schema,&table);
+        self.require_object_schema(&key)?;
+        let input=reader.schema();
+        if input.fields().is_empty()||input.fields().len()>256{return Err(error("Arrow import width limit"));}
+        let mut names=Vec::new();let mut types=Vec::new();let mut unique=BTreeSet::new();
+        for f in input.fields(){
+            let name=f.name().to_ascii_lowercase();
+            if !sql::catalog_identifier(&name)||!unique.insert(name.clone()){return Err(error("invalid or duplicate Arrow field name"));}
+            names.push(name);types.push(logical_type(f).map_err(arrow_error)?);
+        }
+        if wide::width(&types)>256{return Err(error("Arrow native lane limit"));}
+        // Stage shared immutable native blocks. A malformed late batch,
+        // constraint violation, or reader error leaves the original
+        // table and the enclosing transaction completely unchanged.
+        let mut staged=super::mvcc::snapshot(self)?;
+        match mode{
+            ImportMode::Create=>{
+                let columns=names.iter().zip(&types).zip(input.fields()).map(|((n,t),f)|(n.clone(),*t,None,!f.is_nullable())).collect();
+                staged.execute_statement(sql::Statement::Create(key.clone(),columns,Vec::new(),Vec::new(),Vec::new()))?;
+            }
+            ImportMode::Append=>{
+                let entry=staged.catalog.get(&key).ok_or_else(||error("unknown Arrow append table"))?;
+                if entry.names!=names||entry.types!=types{return Err(error("Arrow append schema mismatch"));}
+            }
+        }
+        let existing=staged.catalog[&key].rows;
+        let mut total=0usize;
+        for (index,next) in reader.enumerate(){
+            if index>=MAX_BATCHES{return Err(error("Arrow batch count limit"));}
+            let batch=next.map_err(arrow_error)?;
+            if batch.schema().as_ref()!=input.as_ref(){return Err(error("Arrow reader schema changed"));}
+            if batch.num_rows().saturating_mul(types.len())>MAX_CELLS||
+                batch.get_array_memory_size()>MAX_BATCH_BYTES{return Err(error("Arrow batch resource limit"));}
+            total=total.checked_add(batch.num_rows()).ok_or_else(||error("Arrow row count overflow"))?;
+            if total>self.limits.max_table_rows.saturating_sub(existing){return Err(error("Arrow table row limit"));}
+            if batch.num_rows()==0{continue;}
+            // Do not turn the entire input into SQL text. Native insertion
+            // validates logical values, NOT NULL, keys and foreign keys.
+            let rows=(0..batch.num_rows()).map(|i|{
+                types.iter().enumerate().map(|(j,t)|{
+                    let a=batch.column(j);
+                    if !input.field(j).is_nullable()&&a.is_null(i){return Err(error("Arrow non-nullable field contains NULL"));}
+                    let v=value(a.as_ref(),*t,i).map_err(arrow_error)?;
+                    insert_input_from_value(v)
+                }).collect::<Result<Vec<_>,DatabaseError>>()
+            }).collect::<Result<Vec<_>,_>>()?;
+            staged.execute_statement(sql::Statement::Insert(key.clone(),None,rows,sql::ConflictAction::Error))?;
+        }
+        let entry=staged.catalog.remove(&key).ok_or_else(||error("missing staged Arrow table"))?;
+        self.catalog.insert(key,entry);
+        Ok(total)
+    }
+    pub fn import_arrow_file<R:Read+Seek>(&mut self,schema:&str,table:&str,input:R,mode:ImportMode)->Result<usize,DatabaseError>{
+        let reader=arrow_ipc::reader::FileReader::try_new(input,None).map_err(arrow_error)?;
+        self.import_arrow(schema,table,reader,mode)
+    }
+    pub fn import_arrow_stream<R:Read>(&mut self,schema:&str,table:&str,input:R,mode:ImportMode)->Result<usize,DatabaseError>{
+        let reader=arrow_ipc::reader::StreamReader::try_new(input,None).map_err(arrow_error)?;
+        self.import_arrow(schema,table,reader,mode)
+    }
+}
+
+/// Write standard Arrow IPC without accumulating all record batches.
+pub fn write_arrow_file<W:Write,R:RecordBatchReader>(output:W,reader:R)->Result<(),ArrowError>{
+    let schema=reader.schema();let mut w=arrow_ipc::writer::FileWriter::try_new(output,&schema)?;
+    for batch in reader{let batch=batch?;if batch.schema().as_ref()!=schema.as_ref(){return Err(invalid("Arrow reader schema changed"));}w.write(&batch)?;}
+    w.finish()
+}
+pub fn write_arrow_stream<W:Write,R:RecordBatchReader>(output:W,reader:R)->Result<(),ArrowError>{
+    let schema=reader.schema();let mut w=arrow_ipc::writer::StreamWriter::try_new(output,&schema)?;
+    for batch in reader{let batch=batch?;if batch.schema().as_ref()!=schema.as_ref(){return Err(invalid("Arrow reader schema changed"));}w.write(&batch)?;}
+    w.finish()
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use arrow_array::RecordBatchIterator;
+    use std::io::Cursor;
+    fn rows(db:&mut Database,q:&str)->Vec<Vec<Value>>{
+        let ResultSet::Rows{rows,..}=db.execute(q).unwrap()else{panic!("rows");};rows
+    }
+    #[test]
+    fn typed_query_keeps_empty_schema_and_nullable_values(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(x BIGINT, y VARCHAR, d DECIMAL(20,4))").unwrap();
+        let empty=db.query_arrow("SELECT x,y,d FROM t").unwrap();
+        assert_eq!(empty.num_rows(),0);
+        assert_eq!(empty.schema().field(2).data_type(),&DataType::Decimal128(20,4));
+        db.execute("INSERT INTO t VALUES (7,'hello',12.3400),(NULL,NULL,NULL)").unwrap();
+        let batch=db.query_arrow("SELECT x,y,d FROM t").unwrap();
+        assert_eq!(batch.num_rows(),2);assert_eq!(batch.column(0).null_count(),1);
+    }
+    #[test]
+    fn arrow_file_and_stream_roundtrip_preserves_types_and_values(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE t(x HUGEINT,u UHUGEINT,b BOOLEAN,d DECIMAL(38,4),s VARCHAR,a BIGINT[],f BIGINT[2],ts TIMESTAMP_NS)").unwrap();
+        db.execute("INSERT INTO t VALUES (170141183460469231731687303715884105727,340282366920938463463374607431768211455,true,12.3400,'a','[1,NULL,3]','[4,5]','2024-01-02 03:04:05.123456789'),(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)").unwrap();
+        let expected=rows(&mut db,"SELECT * FROM t");
+        let mut file=Vec::new();write_arrow_file(&mut file,db.arrow_table("main","t").unwrap()).unwrap();
+        let mut stream=Vec::new();write_arrow_stream(&mut stream,db.arrow_table("main","t").unwrap()).unwrap();
+        assert_eq!(db.import_arrow_file("main","file_copy",Cursor::new(file),ImportMode::Create).unwrap(),2);
+        assert_eq!(db.import_arrow_stream("main","stream_copy",stream.as_slice(),ImportMode::Create).unwrap(),2);
+        assert_eq!(rows(&mut db,"SELECT * FROM file_copy"),expected);
+        assert_eq!(rows(&mut db,"SELECT * FROM stream_copy"),expected);
+    }
+    #[test]
+    fn failed_late_batch_is_atomic_and_append_checks_constraints(){
+        let schema=Arc::new(Schema::new(vec![Field::new("x",DataType::Int64,false)]));
+        let batch=RecordBatch::try_new(schema.clone(),vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
+        let reader=RecordBatchIterator::new(vec![Ok(batch.clone()),Err(invalid("late failure"))],schema.clone());
+        let mut db=Database::default();
+        assert!(db.import_arrow("main","broken",reader,ImportMode::Create).is_err());
+        assert!(db.column_types("broken").is_none());
+        db.execute("CREATE TABLE t(x BIGINT PRIMARY KEY)").unwrap();
+        let reader=RecordBatchIterator::new(vec![Ok(batch.clone()),Ok(batch)],schema);
+        assert!(db.import_arrow("main","t",reader,ImportMode::Append).is_err());
+        assert!(rows(&mut db,"SELECT * FROM t").is_empty());
+    }
+    #[test]
+    fn empty_table_stream_and_transaction_rollback(){
+        let mut db=Database::default();
+        db.execute("CREATE TABLE empty(x INTEGER NOT NULL)").unwrap();
+        let mut bytes=Vec::new();write_arrow_stream(&mut bytes,db.arrow_table("main","empty").unwrap()).unwrap();
+        db.execute("BEGIN").unwrap();
+        assert_eq!(db.import_arrow_stream("main","copy",bytes.as_slice(),ImportMode::Create).unwrap(),0);
+        assert_eq!(db.column_types("copy"),Some(&[LogicalType::Integer][..]));
+        db.execute("ROLLBACK").unwrap();assert!(db.column_types("copy").is_none());
+    }
+}

@@ -11,6 +11,8 @@ use std::cell::RefCell;
 
 pub(crate) mod storage;
 mod journal;
+#[cfg(feature="arrow")]
+pub mod arrow;
 mod mutation;
 mod foreign;
 mod conflict;
