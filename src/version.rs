@@ -24,7 +24,8 @@ mod knowledge;
 mod association;
 mod search;
 pub use search::{KnowledgeSearchLimits, KnowledgeSearchError, KnowledgeSearchIndex, KnowledgeSearchIndexStats,
-    SearchMatch, KnowledgeSearchQuery, SearchPath, KnowledgeSearchHit, KnowledgeSearchStats, KnowledgeSearchResult};
+    SearchMatch, KnowledgeSearchQuery, SearchPath, KnowledgeSearchHit, KnowledgeSearchStats, KnowledgeSearchResult,
+    SearchCompileLimits, SearchCompileError, SearchCompileResult};
 pub use association::{Association, AssociationDirection, AssociationLimits, AssociationError, AssociationWriteReceipt,
     AssociationIndex, AssociationIndexStats, AssociationHit, AssociationRecall};
 mod work_state;
